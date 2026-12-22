@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Review\Application\Schedule;
 
+use App\Shared\Infrastructure\Persistence\PostgresNotificationListener;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -14,11 +15,13 @@ use Throwable;
 use function sleep;
 use function sprintf;
 use function time;
+use function usleep;
 
 /**
- * Live DB-backed cron scheduler loop (managed by supervisord). Evaluates
- * `cron_schedules` every 30s so edits in Settings take effect immediately
- * without restarting containers.
+ * Live DB-backed cron scheduler loop (managed by supervisord). Listens on
+ * PostgreSQL `NOTIFY cr_cron_schedules` so schedule edits in Settings wake
+ * the scheduler immediately (~0ms), with a 15-second fallback wait so minute
+ * boundaries and health recovery are always evaluated promptly.
  */
 #[AsCommand(
     name: 'app:scheduler',
@@ -26,12 +29,16 @@ use function time;
 )]
 final class SchedulerCommand extends Command
 {
-    private const TICK_SLEEP_SECONDS = 30;
+    private const LISTEN_TIMEOUT_MS = 15_000;
+    private const FALLBACK_SLEEP_SECONDS = 15;
+    private const RECONNECT_BACKOFF_MICROSECONDS = 500_000;
 
     private bool $running = true;
 
-    public function __construct(private readonly CronScheduler $scheduler)
-    {
+    public function __construct(
+        private readonly CronScheduler $scheduler,
+        private readonly null|PostgresNotificationListener $listener = null,
+    ) {
         parent::__construct();
     }
 
@@ -48,6 +55,11 @@ final class SchedulerCommand extends Command
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $once = (bool) $input->getOption('once');
+        $useListen = !$once && $this->listener !== null && $this->listener->isSupported();
+        if ($useListen) {
+            $this->listener->listen(PostgresNotificationListener::CHANNEL_CRON_SCHEDULES);
+            $output->writeln('[scheduler] started with PostgreSQL LISTEN/NOTIFY (cr_cron_schedules)');
+        }
 
         while ($this->running) {
             try {
@@ -67,8 +79,18 @@ final class SchedulerCommand extends Command
                 break;
             }
 
-            sleep(self::TICK_SLEEP_SECONDS);
+            if ($useListen && $this->listener !== null) {
+                $started = time();
+                $note = $this->listener->wait(self::LISTEN_TIMEOUT_MS);
+                if ($note === null && (time() - $started) < 1) {
+                    usleep(self::RECONNECT_BACKOFF_MICROSECONDS);
+                }
+            } else {
+                sleep(self::FALLBACK_SLEEP_SECONDS);
+            }
         }
+
+        $this->listener?->close();
 
         return Command::SUCCESS;
     }

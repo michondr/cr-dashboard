@@ -6,6 +6,10 @@ namespace App\Metrics;
 
 use App\Config\AppConfig;
 use App\ReadModel\Dataset;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
+use Doctrine\DBAL\Connection;
+use LogicException;
 
 use function abs;
 use function array_key_exists;
@@ -13,9 +17,12 @@ use function array_sum;
 use function count;
 use function floor;
 use function gmdate;
+use function json_encode;
 use function min;
 use function sort;
 use function strcmp;
+use function strtolower;
+use function trim;
 use function usort;
 
 use const DATE_ATOM;
@@ -24,6 +31,12 @@ use const DATE_ATOM;
  * Computes 30-day rolling Leaderboard rankings across the 7 directional metrics
  * (with explicit better-direction ranking) and 3 separated neutral metrics,
  * supporting both `mean` and `median` aggregation.
+ *
+ * Production requests execute {@see computeFromDatabase()} directly inside
+ * PostgreSQL using `AVG()`, `percentile_cont(0.5)`, `FILTER (WHERE ...)`,
+ * `DISTINCT ON`, `v_mr_current_sizes`, and `RANK() OVER (...)` so no large MR,
+ * commit, approval, or discussion arrays are hydrated into PHP memory.
+ * {@see compute()} remains available for pure in-memory unit tests.
  */
 final class LeaderboardCalculator
 {
@@ -127,7 +140,437 @@ final class LeaderboardCalculator
         ],
     ];
 
+    public function __construct(private readonly null|Connection $connection = null)
+    {
+    }
+
     /**
+     * Computes all 10 Leaderboard cards directly in PostgreSQL using CTEs,
+     * `percentile_cont(0.5)` / `AVG()`, `FILTER (WHERE ...)`, `RANK() OVER`,
+     * and SQL-level `?exclude_users` filtering.
+     *
+     * @param list<string> $excludeUsers
+     *
+     * @return array{
+     *   window_days: int,
+     *   mode: string,
+     *   generated_at: string,
+     *   directional: list<array<string, mixed>>,
+     *   neutral: list<array<string, mixed>>
+     * }
+     */
+    public function computeFromDatabase(
+        int $now,
+        string $mode = self::MODE_MEAN,
+        array $excludeUsers = [],
+        null|Connection $connection = null,
+    ): array {
+        $conn = $connection ?? $this->connection;
+        if ($conn === null) {
+            throw new LogicException('LeaderboardCalculator::computeFromDatabase() requires a DBAL Connection.');
+        }
+
+        $resolvedMode = $mode === self::MODE_MEDIAN ? self::MODE_MEDIAN : self::MODE_MEAN;
+        $windowStart = $now - (self::WINDOW_DAYS * 86400);
+        $staleThreshold = $now - (AppConfig::STALE_DAYS * 86400);
+
+        $aggExpr = $resolvedMode === self::MODE_MEDIAN
+            ? 'percentile_cont(0.5) WITHIN GROUP (ORDER BY sample_val)::double precision'
+            : 'AVG(sample_val)::double precision';
+
+        $excludeTokens = [];
+        foreach ($excludeUsers as $raw) {
+            $token = strtolower(trim($raw));
+            if ($token !== '') {
+                $excludeTokens[] = $token;
+            }
+        }
+
+        $sql = <<<SQL
+            WITH exclude_tokens AS (
+                SELECT LOWER(TRIM(val)) AS tok
+                FROM jsonb_array_elements_text(CAST(:exclude_json AS JSONB)) AS e(val)
+                WHERE TRIM(val) <> ''
+            ),
+            excluded_users AS (
+                SELECT u.id
+                FROM users u
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM exclude_tokens et
+                    WHERE et.tok = CAST(u.id AS TEXT)
+                       OR (COALESCE(u.username, '') <> '' AND et.tok = LOWER(TRIM(u.username)))
+                )
+                UNION
+                SELECT CAST(et.tok AS INTEGER) AS id
+                FROM exclude_tokens et
+                WHERE et.tok ~ '^[0-9]+$'
+                  AND CAST(et.tok AS BIGINT) > 0
+                  AND CAST(et.tok AS BIGINT) <= 2147483647
+            ),
+            kept_users AS (
+                SELECT u.id, u.name, u.username, u.avatar_url, u.mr_count
+                FROM users u
+                WHERE NOT EXISTS (SELECT 1 FROM excluded_users eu WHERE eu.id = u.id)
+            ),
+            kept_mrs AS (
+                SELECT m.id, m.author_id, m.state, m.created_at, m.merged_at
+                FROM merge_requests m
+                WHERE NOT EXISTS (SELECT 1 FROM excluded_users eu WHERE eu.id = m.author_id)
+            ),
+            kept_approvals AS (
+                SELECT a.merge_request_id, a.user_id, a.created_at
+                FROM approvals a
+                JOIN kept_mrs m ON m.id = a.merge_request_id
+                WHERE NOT EXISTS (SELECT 1 FROM excluded_users eu WHERE eu.id = a.user_id)
+            ),
+            kept_discussions AS (
+                SELECT d.merge_request_id, d.user_id, d.created_at
+                FROM discussions d
+                JOIN kept_mrs m ON m.id = d.merge_request_id
+                WHERE NOT EXISTS (SELECT 1 FROM excluded_users eu WHERE eu.id = d.user_id)
+            ),
+            opened_30d AS (
+                SELECT m.id
+                FROM kept_mrs m
+                WHERE m.created_at > CAST(:window_start AS TIMESTAMP)
+                  AND m.created_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            coverage_rows AS (
+                SELECT
+                    'coverage'::text AS metric_key,
+                    ku.id AS user_id,
+                    (
+                        COUNT(DISTINCT o.id) FILTER (
+                            WHERE EXISTS (
+                                SELECT 1 FROM kept_approvals ka
+                                WHERE ka.merge_request_id = o.id AND ka.user_id = ku.id
+                            ) OR EXISTS (
+                                SELECT 1 FROM kept_discussions kd
+                                WHERE kd.merge_request_id = o.id AND kd.user_id = ku.id
+                            )
+                        )::double precision
+                        / NULLIF((SELECT COUNT(*) FROM opened_30d), 0)::double precision
+                    ) * 100.0 AS val,
+                    FALSE AS is_int,
+                    FALSE AS lower_is_better
+                FROM kept_users ku
+                CROSS JOIN opened_30d o
+                GROUP BY ku.id
+            ),
+            review_first_events AS (
+                SELECT
+                    ev.merge_request_id,
+                    ev.user_id,
+                    MIN(ev.created_at) AS first_at
+                FROM (
+                    SELECT merge_request_id, user_id, created_at FROM kept_approvals
+                    UNION ALL
+                    SELECT merge_request_id, user_id, created_at FROM kept_discussions
+                ) ev
+                GROUP BY ev.merge_request_id, ev.user_id
+            ),
+            time_to_review_samples AS (
+                SELECT
+                    rfe.user_id,
+                    EXTRACT(EPOCH FROM (rfe.first_at - m.created_at))::double precision AS sample_val
+                FROM review_first_events rfe
+                JOIN kept_mrs m ON m.id = rfe.merge_request_id
+                WHERE rfe.first_at > CAST(:window_start AS TIMESTAMP)
+                  AND rfe.first_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            time_to_review_rows AS (
+                SELECT
+                    'time_to_review'::text AS metric_key,
+                    user_id,
+                    {$aggExpr} AS val,
+                    FALSE AS is_int,
+                    TRUE AS lower_is_better
+                FROM time_to_review_samples
+                GROUP BY user_id
+            ),
+            stale_count_rows AS (
+                SELECT
+                    'stale_count'::text AS metric_key,
+                    u_ids.user_id,
+                    COUNT(m.id) FILTER (
+                        WHERE m.state = 'opened'
+                          AND m.created_at < CAST(:stale_threshold AS TIMESTAMP)
+                    )::double precision AS val,
+                    TRUE AS is_int,
+                    TRUE AS lower_is_better
+                FROM (
+                    SELECT id AS user_id FROM kept_users
+                    UNION
+                    SELECT author_id AS user_id
+                    FROM kept_mrs
+                    WHERE state = 'opened' AND created_at < CAST(:stale_threshold AS TIMESTAMP)
+                ) u_ids
+                LEFT JOIN kept_mrs m ON m.author_id = u_ids.user_id
+                GROUP BY u_ids.user_id
+            ),
+            first_approvals AS (
+                SELECT DISTINCT ON (ka.merge_request_id)
+                    ka.merge_request_id,
+                    ka.user_id,
+                    ka.created_at
+                FROM kept_approvals ka
+                ORDER BY ka.merge_request_id, ka.created_at ASC
+            ),
+            time_to_first_approve_samples AS (
+                SELECT
+                    fa.user_id,
+                    EXTRACT(EPOCH FROM (fa.created_at - m.created_at))::double precision AS sample_val
+                FROM first_approvals fa
+                JOIN kept_mrs m ON m.id = fa.merge_request_id
+                WHERE fa.created_at > CAST(:window_start AS TIMESTAMP)
+                  AND fa.created_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            time_to_first_approve_rows AS (
+                SELECT
+                    'time_to_first_approve'::text AS metric_key,
+                    user_id,
+                    {$aggExpr} AS val,
+                    FALSE AS is_int,
+                    TRUE AS lower_is_better
+                FROM time_to_first_approve_samples
+                GROUP BY user_id
+            ),
+            time_to_merge_samples AS (
+                SELECT
+                    m.author_id AS user_id,
+                    EXTRACT(EPOCH FROM (m.merged_at - m.created_at))::double precision AS sample_val
+                FROM kept_mrs m
+                WHERE m.state = 'merged'
+                  AND m.merged_at IS NOT NULL
+                  AND m.merged_at > CAST(:window_start AS TIMESTAMP)
+                  AND m.merged_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            time_to_merge_rows AS (
+                SELECT
+                    'time_to_merge'::text AS metric_key,
+                    user_id,
+                    {$aggExpr} AS val,
+                    FALSE AS is_int,
+                    TRUE AS lower_is_better
+                FROM time_to_merge_samples
+                GROUP BY user_id
+            ),
+            first_discussions AS (
+                SELECT
+                    kd.merge_request_id,
+                    kd.user_id,
+                    MIN(kd.created_at) AS first_at
+                FROM kept_discussions kd
+                GROUP BY kd.merge_request_id, kd.user_id
+            ),
+            first_response_time_samples AS (
+                SELECT
+                    fd.user_id,
+                    EXTRACT(EPOCH FROM (fd.first_at - m.created_at))::double precision AS sample_val
+                FROM first_discussions fd
+                JOIN kept_mrs m ON m.id = fd.merge_request_id
+                WHERE fd.first_at > CAST(:window_start AS TIMESTAMP)
+                  AND fd.first_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            first_response_time_rows AS (
+                SELECT
+                    'first_response_time'::text AS metric_key,
+                    user_id,
+                    {$aggExpr} AS val,
+                    FALSE AS is_int,
+                    TRUE AS lower_is_better
+                FROM first_response_time_samples
+                GROUP BY user_id
+            ),
+            merged_count_rows AS (
+                SELECT
+                    'merged_count'::text AS metric_key,
+                    u_ids.user_id,
+                    COUNT(m.id) FILTER (
+                        WHERE m.state = 'merged'
+                          AND m.merged_at IS NOT NULL
+                          AND m.merged_at > CAST(:window_start AS TIMESTAMP)
+                          AND m.merged_at <= CAST(:now_ts AS TIMESTAMP)
+                    )::double precision AS val,
+                    TRUE AS is_int,
+                    FALSE AS lower_is_better
+                FROM (
+                    SELECT id AS user_id FROM kept_users
+                    UNION
+                    SELECT author_id AS user_id
+                    FROM kept_mrs
+                    WHERE state = 'merged'
+                      AND merged_at IS NOT NULL
+                      AND merged_at > CAST(:window_start AS TIMESTAMP)
+                      AND merged_at <= CAST(:now_ts AS TIMESTAMP)
+                ) u_ids
+                LEFT JOIN kept_mrs m ON m.author_id = u_ids.user_id
+                GROUP BY u_ids.user_id
+            ),
+            approvals_given_rows AS (
+                SELECT
+                    'approvals_given'::text AS metric_key,
+                    u_ids.user_id,
+                    COUNT(ka.merge_request_id) FILTER (
+                        WHERE ka.created_at > CAST(:window_start AS TIMESTAMP)
+                          AND ka.created_at <= CAST(:now_ts AS TIMESTAMP)
+                    )::double precision AS val,
+                    TRUE AS is_int,
+                    FALSE AS lower_is_better
+                FROM (
+                    SELECT id AS user_id FROM kept_users
+                    UNION
+                    SELECT user_id
+                    FROM kept_approvals
+                    WHERE created_at > CAST(:window_start AS TIMESTAMP)
+                      AND created_at <= CAST(:now_ts AS TIMESTAMP)
+                ) u_ids
+                LEFT JOIN kept_approvals ka ON ka.user_id = u_ids.user_id
+                GROUP BY u_ids.user_id
+            ),
+            discussions_started_rows AS (
+                SELECT
+                    'discussions_started'::text AS metric_key,
+                    u_ids.user_id,
+                    COUNT(kd.merge_request_id) FILTER (
+                        WHERE kd.created_at > CAST(:window_start AS TIMESTAMP)
+                          AND kd.created_at <= CAST(:now_ts AS TIMESTAMP)
+                    )::double precision AS val,
+                    TRUE AS is_int,
+                    FALSE AS lower_is_better
+                FROM (
+                    SELECT id AS user_id FROM kept_users
+                    UNION
+                    SELECT user_id
+                    FROM kept_discussions
+                    WHERE created_at > CAST(:window_start AS TIMESTAMP)
+                      AND created_at <= CAST(:now_ts AS TIMESTAMP)
+                ) u_ids
+                LEFT JOIN kept_discussions kd ON kd.user_id = u_ids.user_id
+                GROUP BY u_ids.user_id
+            ),
+            mr_size_samples AS (
+                SELECT
+                    m.author_id AS user_id,
+                    sz.line_count AS sample_val
+                FROM kept_mrs m
+                JOIN v_mr_current_sizes sz ON sz.merge_request_id = m.id
+                WHERE m.created_at > CAST(:window_start AS TIMESTAMP)
+                  AND m.created_at <= CAST(:now_ts AS TIMESTAMP)
+            ),
+            mr_size_rows AS (
+                SELECT
+                    'mr_size'::text AS metric_key,
+                    user_id,
+                    {$aggExpr} AS val,
+                    FALSE AS is_int,
+                    FALSE AS lower_is_better
+                FROM mr_size_samples
+                GROUP BY user_id
+            ),
+            all_metrics AS (
+                SELECT * FROM coverage_rows
+                UNION ALL SELECT * FROM time_to_review_rows
+                UNION ALL SELECT * FROM stale_count_rows
+                UNION ALL SELECT * FROM time_to_first_approve_rows
+                UNION ALL SELECT * FROM time_to_merge_rows
+                UNION ALL SELECT * FROM first_response_time_rows
+                UNION ALL SELECT * FROM merged_count_rows
+                UNION ALL SELECT * FROM approvals_given_rows
+                UNION ALL SELECT * FROM discussions_started_rows
+                UNION ALL SELECT * FROM mr_size_rows
+            )
+            SELECT
+                am.metric_key,
+                am.user_id,
+                am.val,
+                am.is_int,
+                COALESCE(u.name, 'Unknown') AS user_name,
+                COALESCE(u.username, '') AS username,
+                u.avatar_url,
+                RANK() OVER (
+                    PARTITION BY am.metric_key
+                    ORDER BY
+                        CASE
+                            WHEN am.lower_is_better THEN ROUND(am.val::numeric, 9)
+                            ELSE -ROUND(am.val::numeric, 9)
+                        END ASC
+                ) AS rank
+            FROM all_metrics am
+            LEFT JOIN users u ON u.id = am.user_id
+            ORDER BY
+                am.metric_key ASC,
+                rank ASC,
+                COALESCE(u.mr_count, 0) DESC,
+                COALESCE(u.name, 'Unknown') ASC
+            SQL;
+
+        $rows = DbRows::list($conn, $sql, [
+            'exclude_json' => json_encode($excludeTokens) ?: '[]',
+            'window_start' => PortableTimestamp::toStorage($windowStart),
+            'now_ts' => PortableTimestamp::toStorage($now),
+            'stale_threshold' => PortableTimestamp::toStorage($staleThreshold),
+        ]);
+
+        /** @var array<string, list<array{rank: int, user: array{id: int, name: string, username: string, avatar_url: null|string}, value: float|int}>> $entriesByMetric */
+        $entriesByMetric = [];
+        foreach ($rows as $row) {
+            $key = (string) $row['metric_key'];
+            $isInt = (int) $row['is_int'] === 1;
+            $entriesByMetric[$key][] = [
+                'rank' => (int) $row['rank'],
+                'user' => [
+                    'id' => (int) $row['user_id'],
+                    'name' => (string) $row['user_name'],
+                    'username' => (string) $row['username'],
+                    'avatar_url' => $row['avatar_url'] === null ? null : (string) $row['avatar_url'],
+                ],
+                'value' => $isInt ? (int) $row['val'] : (float) $row['val'],
+            ];
+        }
+
+        $directional = [];
+        foreach (self::DIRECTIONAL_META as $meta) {
+            $directional[] = [
+                'key' => $meta['key'],
+                'title' => $meta['title'],
+                'unit' => $meta['unit'],
+                'category' => $meta['category'],
+                'direction' => $meta['direction'],
+                'direction_label' => $meta['direction_label'],
+                'supports_mean_median' => $meta['supports_mean_median'],
+                'entries' => $entriesByMetric[$meta['key']] ?? [],
+            ];
+        }
+
+        $neutral = [];
+        foreach (self::NEUTRAL_META as $meta) {
+            $neutral[] = [
+                'key' => $meta['key'],
+                'title' => $meta['title'],
+                'unit' => $meta['unit'],
+                'category' => $meta['category'],
+                'direction' => $meta['direction'],
+                'direction_label' => $meta['direction_label'],
+                'supports_mean_median' => $meta['supports_mean_median'],
+                'entries' => $entriesByMetric[$meta['key']] ?? [],
+            ];
+        }
+
+        return [
+            'window_days' => self::WINDOW_DAYS,
+            'mode' => $resolvedMode,
+            'generated_at' => gmdate(DATE_ATOM, $now),
+            'directional' => $directional,
+            'neutral' => $neutral,
+        ];
+    }
+
+    /**
+     * Pure in-memory computation over a {@see Dataset} (kept for deterministic
+     * unit tests and offline fixture generation).
+     *
      * @return array{
      *   window_days: int,
      *   mode: string,

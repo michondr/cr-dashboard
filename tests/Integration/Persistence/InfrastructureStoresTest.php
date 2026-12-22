@@ -58,7 +58,37 @@ final class InfrastructureStoresTest extends TestCase
                 state TEXT NOT NULL DEFAULT \'queued\',
                 requests_done INTEGER NOT NULL DEFAULT 0,
                 requests_expected INTEGER NOT NULL DEFAULT 4,
-                enqueued_at BIGINT NOT NULL
+                enqueued_at BIGINT NOT NULL,
+                fetching_started_at BIGINT NULL
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE active_watchers (
+                client_id VARCHAR(64) PRIMARY KEY,
+                user_id INTEGER NULL,
+                username VARCHAR(128) NULL,
+                hidden_users_json TEXT NOT NULL DEFAULT \'[]\',
+                last_seen_at BIGINT NOT NULL
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE user_review_states (
+                merge_request_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                requested_changes_at TIMESTAMP NULL,
+                requested_changes_sha VARCHAR(64) NULL,
+                discussion_at TIMESTAMP NULL,
+                discussion_sha VARCHAR(64) NULL,
+                approved_at TIMESTAMP NULL,
+                updated_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (merge_request_id, user_id)
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE standup_clears (
+                user_id INTEGER PRIMARY KEY,
+                cleared_at TIMESTAMP NOT NULL,
+                cleared_mr_ids TEXT NOT NULL DEFAULT \'[]\'
             )',
         );
     }

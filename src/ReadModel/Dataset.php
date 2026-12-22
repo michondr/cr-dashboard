@@ -141,8 +141,8 @@ final class Dataset
         $keptDiscussions = [];
         foreach ($this->discussions as $discussion) {
             $mrId = (int) ($discussion['merge_request_id'] ?? 0);
-            $authorId = (int) ($discussion['author_id'] ?? 0);
-            if (!array_key_exists($mrId, $keptMrIds) || array_key_exists($authorId, $excludedIds)) {
+            $userId = (int) ($discussion['user_id'] ?? $discussion['author_id'] ?? 0);
+            if (!array_key_exists($mrId, $keptMrIds) || array_key_exists($userId, $excludedIds)) {
                 continue;
             }
             $keptDiscussions[] = $discussion;

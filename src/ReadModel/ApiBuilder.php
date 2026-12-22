@@ -12,6 +12,7 @@ use App\Metrics\PipelineIndicator;
 use App\Review\Infrastructure\Persistence\StandupClearStore;
 use App\Review\Infrastructure\Persistence\UserReviewStateStore;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
+use Doctrine\DBAL\Connection;
 
 use function array_key_exists;
 use function count;
@@ -46,6 +47,7 @@ final class ApiBuilder
         private readonly null|UserReviewStateStore $reviewStates = null,
         private readonly null|StandupClearStore $standupClears = null,
         null|KanbanClassifier $kanbanClassifier = null,
+        private readonly null|Connection $connection = null,
     ) {
         $this->kanbanClassifier = $kanbanClassifier ?? new KanbanClassifier();
     }
@@ -66,8 +68,12 @@ final class ApiBuilder
         $fullDataset = $this->dataset->load();
         $dataset = $fullDataset->excludingUsers($excludeUsers);
 
+        $metricResults = $this->connection !== null
+            ? $this->calculator->allFromDatabase($this->connection, $granularity, $now, $excludeUsers)
+            : $this->calculator->all($dataset, $granularity, $now);
+
         $metrics = [];
-        foreach ($this->calculator->all($dataset, $granularity, $now) as $name => $result) {
+        foreach ($metricResults as $name => $result) {
             $metrics[$name] = $result->toApiArray();
         }
 

@@ -12,6 +12,7 @@ use Doctrine\DBAL\Schema\Schema;
 use Doctrine\Migrations\AbstractMigration;
 use DoctrineMigrations\Version20261222000001;
 use DoctrineMigrations\Version20261222000002;
+use DoctrineMigrations\Version20261222000003;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -52,6 +53,10 @@ final class TestSchema
         $watchers = new Version20261222000002($connection, new NullLogger());
         $watchers->up(new Schema());
         self::executeQueries($connection, $watchers);
+
+        $pgEnhancements = new Version20261222000003($connection, new NullLogger());
+        $pgEnhancements->up(new Schema());
+        self::executeQueries($connection, $pgEnhancements);
 
         $connection->close();
     }

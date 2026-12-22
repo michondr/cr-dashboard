@@ -272,7 +272,15 @@ final class RefreshWorker
 
     private function processNextJob(int $now): bool
     {
-        $job = $this->queue->nextQueuedJob($this->queue->activeUserId(), $now);
+        // Drop any cached MRs whose authors became universally hidden mid-cycle
+        // during an incremental refresh before claiming the next row.
+        if ($this->queue->activeMode() === RefreshQueueStore::MODE_INCREMENTAL) {
+            foreach ($this->queue->dropUniversallyHiddenQueued($now) as $droppedMrId) {
+                $this->publish('refresh', ['type' => 'done', 'mr_id' => $droppedMrId]);
+            }
+        }
+
+        $job = $this->queue->claimNextJob($this->queue->activeUserId(), $now);
         if ($job === null) {
             $status = $this->queue->status();
             if ($this->cycleFullFetchedIds !== null) {
@@ -310,8 +318,8 @@ final class RefreshWorker
         $mr = $this->cyclePayloads[$mrId] ?? null;
         $ref = $this->cycleCachedRefs[$mrId] ?? null;
 
-        // If active watchers hid this MR's author mid-cycle during an
-        // incremental refresh, drop it from the queue without calling GitLab.
+        // Also drop brand-new (not yet cached in merge_requests) MRs whose
+        // author became universally hidden mid-cycle without calling GitLab.
         if ($this->queue->activeMode() === RefreshQueueStore::MODE_INCREMENTAL) {
             $hiddenAuthors = $this->queue->universallyHiddenAuthors($now);
             $isHidden = $hiddenAuthors !== [] && (
@@ -325,8 +333,6 @@ final class RefreshWorker
                 return true;
             }
         }
-
-        $this->queue->markFetching($mrId);
 
         if ($mr === null && $ref === null) {
             $this->queue->markFailed($mrId);

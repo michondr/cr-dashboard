@@ -21,7 +21,7 @@ use function is_string;
 final class DbRows
 {
     /**
-     * @param list<int|float|string|null> $params
+     * @param array<int<0, max>|string, int|float|string|null> $params
      *
      * @return list<array<string, int|float|string|null>>
      */
@@ -36,7 +36,7 @@ final class DbRows
     }
 
     /**
-     * @param list<int|float|string|null> $params
+     * @param array<int<0, max>|string, int|float|string|null> $params
      *
      * @return null|array<string, int|float|string|null>
      */

@@ -4,31 +4,29 @@ declare(strict_types=1);
 
 namespace App\Review\Infrastructure\Persistence;
 
-use App\ReadModel\Dataset;
-use App\ReadModel\DbalDatasetRepository;
-use App\ReadModel\KanbanClassifier;
+use App\Config\AppConfig;
 use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 
 use function array_intersect_key;
 use function array_key_exists;
+use function array_keys;
 use function array_map;
 use function ctype_digit;
 use function is_array;
 use function is_scalar;
 use function json_decode;
 use function json_encode;
-use function min;
 use function strtolower;
 use function time;
 use function trim;
-use function usort;
 
 /**
  * Persists the DB-backed refresh cycle/queue state in `refresh_queue` plus a
- * handful of `sync_state` keys, and dynamically prioritizes queued MRs on every
- * dequeue according to currently active watchers:
+ * handful of `sync_state` keys, and atomically claims/prioritizes queued MRs
+ * directly in PostgreSQL using `FOR UPDATE OF rq SKIP LOCKED` + SQL CTEs:
  *
  *  - Tier 1 (0): Brand-new MRs discovered in GitLab not yet cached (`is_new = true`)
  *  - Tier 2 (10..11): Open MRs authored by any active watcher (non-stale, then stale)
@@ -44,24 +42,16 @@ final class RefreshQueueStore
     public const MODE_INCREMENTAL = 'incremental';
     public const MODE_FULL = 'full';
 
+    /** Fetching claims older than 5 minutes are assumed orphaned by a crashed worker. */
+    public const STALE_LOCK_SECONDS = 300;
+
     private readonly ActiveWatcherStore $watcherStore;
-    private readonly DbalDatasetRepository $datasetRepository;
-    private readonly UserReviewStateStore $reviewStateStore;
-    private readonly StandupClearStore $standupClearStore;
-    private readonly KanbanClassifier $kanbanClassifier;
 
     public function __construct(
         private readonly Connection $connection,
         null|ActiveWatcherStore $watcherStore = null,
-        null|UserReviewStateStore $reviewStateStore = null,
-        null|StandupClearStore $standupClearStore = null,
-        null|KanbanClassifier $kanbanClassifier = null,
     ) {
         $this->watcherStore = $watcherStore ?? new ActiveWatcherStore($connection);
-        $this->datasetRepository = new DbalDatasetRepository($connection);
-        $this->reviewStateStore = $reviewStateStore ?? new UserReviewStateStore($connection);
-        $this->standupClearStore = $standupClearStore ?? new StandupClearStore($connection);
-        $this->kanbanClassifier = $kanbanClassifier ?? new KanbanClassifier();
     }
 
     /**
@@ -95,10 +85,12 @@ final class RefreshQueueStore
             return ['accepted' => true, 'reason' => 'merged', 'mode' => $normalizedMode];
         }
 
-        $this->setState('refresh_requested', '1');
         $this->setState('refresh_requested_user', $userId === null ? '' : (string) $userId);
         $this->setState('refresh_requested_mode', $normalizedMode);
         $this->setState('refresh_requested_exclude_users', $encodedExcludes);
+        // Write `refresh_requested = '1'` last so its PostgreSQL NOTIFY trigger
+        // fires only after user/mode/exclude_users are committed.
+        $this->setState('refresh_requested', '1');
 
         return ['accepted' => true, 'reason' => 'queued', 'mode' => $normalizedMode];
     }
@@ -188,7 +180,8 @@ final class RefreshQueueStore
     public function enqueue(int $mrId, bool $isNew, int $now): void
     {
         $this->connection->executeStatement(
-            "INSERT INTO refresh_queue (mr_id, is_new, state, enqueued_at) VALUES (?, ?, 'queued', ?)
+            "INSERT INTO refresh_queue (mr_id, is_new, state, enqueued_at, fetching_started_at)
+             VALUES (?, ?, 'queued', ?, NULL)
              ON CONFLICT (mr_id) DO NOTHING",
             [$mrId, $isNew, $now],
             [ParameterType::INTEGER, ParameterType::BOOLEAN, ParameterType::INTEGER],
@@ -196,38 +189,132 @@ final class RefreshQueueStore
     }
 
     /**
-     * Dynamically picks the highest-priority queued job for the active watcher(s)
-     * (falling back to `$userId` when no active watchers are registered).
+     * Resets orphaned `fetching` locks older than `$staleAfterSeconds` back to
+     * `queued` so a crashed worker never strands an MR indefinitely.
+     */
+    public function reclaimStaleLocks(int $now, int $staleAfterSeconds = self::STALE_LOCK_SECONDS): int
+    {
+        $cutoff = $now - $staleAfterSeconds;
+
+        return (int) $this->connection->executeStatement(
+            "UPDATE refresh_queue
+             SET state = 'queued', fetching_started_at = NULL
+             WHERE state = 'fetching'
+               AND fetching_started_at IS NOT NULL
+               AND fetching_started_at <= ?",
+            [$cutoff],
+            [ParameterType::INTEGER],
+        );
+    }
+
+    /**
+     * Atomically claims the highest-priority queued job inside a PostgreSQL
+     * transaction using `FOR UPDATE OF rq SKIP LOCKED` and transitions it to
+     * `fetching` in a single `UPDATE ... RETURNING` statement.
+     *
+     * @return null|array{mr_id: int, is_new: bool}
+     */
+    public function claimNextJob(null|int $userId, null|int $now = null): null|array
+    {
+        $clock = $now ?? time();
+
+        /** @var null|array{mr_id: int, is_new: bool} $claimed */
+        $claimed = $this->connection->transactional(function () use ($userId, $clock): null|array {
+            $this->reclaimStaleLocks($clock);
+
+            $sql = $this->rankedQueueCteSql() . <<<'SQL'
+                ,
+                picked AS (
+                    SELECT rq.mr_id, rq.is_new
+                    FROM refresh_queue rq
+                    JOIN ranked r ON r.mr_id = rq.mr_id
+                    WHERE rq.state = 'queued'
+                    ORDER BY r.rank ASC, r.sort_updated_at DESC, r.enqueued_at ASC, rq.mr_id ASC
+                    FOR UPDATE OF rq SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE refresh_queue rq
+                SET state = 'fetching', fetching_started_at = :claim_now
+                FROM picked p
+                WHERE rq.mr_id = p.mr_id
+                RETURNING rq.mr_id, rq.is_new
+                SQL;
+
+            $params = $this->rankedQueueParams($userId, $clock);
+            $params['claim_now'] = $clock;
+
+            $row = DbRows::first($this->connection, $sql, $params);
+            if ($row === null) {
+                return null;
+            }
+
+            return [
+                'mr_id' => (int) $row['mr_id'],
+                'is_new' => (int) $row['is_new'] === 1,
+            ];
+        });
+
+        return $claimed;
+    }
+
+    /**
+     * Non-mutating SQL peek of the highest-priority queued job for the active
+     * watcher(s), using the exact same PostgreSQL 4-tier ranking CTE as
+     * {@see claimNextJob()}.
      *
      * @return null|array{mr_id: int, is_new: bool}
      */
     public function nextQueuedJob(null|int $userId, null|int $now = null): null|array
     {
-        $rows = $this->fetchOrderedQueuedRows($userId, $now);
-        if ($rows === []) {
+        $clock = $now ?? time();
+        $sql = $this->rankedQueueCteSql() . <<<'SQL'
+            SELECT r.mr_id, r.is_new
+            FROM ranked r
+            ORDER BY r.rank ASC, r.sort_updated_at DESC, r.enqueued_at ASC, r.mr_id ASC
+            LIMIT 1
+            SQL;
+
+        $row = DbRows::first($this->connection, $sql, $this->rankedQueueParams($userId, $clock));
+        if ($row === null) {
             return null;
         }
 
-        return ['mr_id' => (int) $rows[0]['mr_id'], 'is_new' => (bool) $rows[0]['is_new']];
+        return [
+            'mr_id' => (int) $row['mr_id'],
+            'is_new' => (int) $row['is_new'] === 1,
+        ];
     }
 
     /**
-     * Snapshot of every currently-queued job's mr_id, ordered exactly as
-     * `nextQueuedJob()` would pop them.
+     * Snapshot of every currently-queued job's mr_id, ordered purely in
+     * PostgreSQL identically to {@see claimNextJob()}.
      *
      * @return list<int>
      */
     public function orderedQueuedMrIds(null|int $userId, null|int $now = null): array
     {
+        $clock = $now ?? time();
+        $sql = $this->rankedQueueCteSql() . <<<'SQL'
+            SELECT r.mr_id
+            FROM ranked r
+            ORDER BY r.rank ASC, r.sort_updated_at DESC, r.enqueued_at ASC, r.mr_id ASC
+            SQL;
+
+        $rows = DbRows::list($this->connection, $sql, $this->rankedQueueParams($userId, $clock));
+
         return array_map(
             static fn (array $row): int => (int) $row['mr_id'],
-            $this->fetchOrderedQueuedRows($userId, $now),
+            $rows,
         );
     }
 
-    public function markFetching(int $mrId): void
+    public function markFetching(int $mrId, null|int $now = null): void
     {
-        $this->connection->executeStatement("UPDATE refresh_queue SET state = 'fetching' WHERE mr_id = ?", [$mrId]);
+        $this->connection->executeStatement(
+            "UPDATE refresh_queue SET state = 'fetching', fetching_started_at = ? WHERE mr_id = ?",
+            [$now ?? time(), $mrId],
+            [ParameterType::INTEGER, ParameterType::INTEGER],
+        );
     }
 
     public function recordProgress(int $mrId, int $done, int $expected): void
@@ -240,20 +327,68 @@ final class RefreshQueueStore
 
     public function markDone(int $mrId): void
     {
-        $this->connection->executeStatement("UPDATE refresh_queue SET state = 'done' WHERE mr_id = ?", [$mrId]);
+        $this->connection->executeStatement(
+            "UPDATE refresh_queue SET state = 'done', fetching_started_at = NULL WHERE mr_id = ?",
+            [$mrId],
+        );
     }
 
     public function markFailed(int $mrId): void
     {
-        $this->connection->executeStatement("UPDATE refresh_queue SET state = 'failed' WHERE mr_id = ?", [$mrId]);
+        $this->connection->executeStatement(
+            "UPDATE refresh_queue SET state = 'failed', fetching_started_at = NULL WHERE mr_id = ?",
+            [$mrId],
+        );
     }
 
     public function removeQueued(int $mrId): void
     {
         $this->connection->executeStatement(
-            "DELETE FROM refresh_queue WHERE mr_id = ? AND state = 'queued'",
+            "DELETE FROM refresh_queue WHERE mr_id = ? AND state IN ('queued', 'fetching')",
             [$mrId],
         );
+    }
+
+    /**
+     * Atomically removes any queued MRs whose cached author is universally
+     * hidden across all currently active watchers, returning their MR IDs.
+     *
+     * @return list<int>
+     */
+    public function dropUniversallyHiddenQueued(int $now): array
+    {
+        $hidden = $this->universallyHiddenAuthors($now);
+        if ($hidden === []) {
+            return [];
+        }
+
+        $tokens = array_map(static fn (int|string $k): string => (string) $k, array_keys($hidden));
+        $rows = DbRows::list(
+            $this->connection,
+            <<<'SQL'
+            WITH hidden_tokens AS (
+                SELECT LOWER(TRIM(val)) AS tok
+                FROM jsonb_array_elements_text(CAST(:hidden_json AS JSONB)) AS h(val)
+                WHERE TRIM(val) <> ''
+            )
+            DELETE FROM refresh_queue rq
+            USING merge_requests m
+            LEFT JOIN users au ON au.id = m.author_id
+            WHERE rq.mr_id = m.id
+              AND rq.state = 'queued'
+              AND (
+                  EXISTS (SELECT 1 FROM hidden_tokens ht WHERE ht.tok = CAST(m.author_id AS TEXT))
+                  OR (
+                      COALESCE(au.username, '') <> ''
+                      AND EXISTS (SELECT 1 FROM hidden_tokens ht WHERE ht.tok = LOWER(TRIM(au.username)))
+                  )
+              )
+            RETURNING rq.mr_id
+            SQL,
+            ['hidden_json' => json_encode($tokens) ?: '[]'],
+        );
+
+        return array_map(static fn (array $row): int => (int) $row['mr_id'], $rows);
     }
 
     /**
@@ -357,212 +492,244 @@ final class RefreshQueueStore
     }
 
     /**
-     * @return list<array{mr_id: int, is_new: bool, enqueued_at: int, updated_at: int, rank: int}>
+     * Pure PostgreSQL CTE computing the 4-tier watcher-aware priority rank for
+     * every currently `queued` row in `refresh_queue`, mirroring
+     * {@see \App\ReadModel\KanbanClassifier} precedence directly in SQL.
      */
-    private function fetchOrderedQueuedRows(null|int $fallbackUserId, null|int $now = null): array
+    private function rankedQueueCteSql(): string
     {
-        $rawRows = DbRows::list(
-            $this->connection,
-            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new, rq.enqueued_at AS enqueued_at
-             FROM refresh_queue rq
-             WHERE rq.state = 'queued'",
-        );
-        if ($rawRows === []) {
-            return [];
-        }
-
-        $clock = $now ?? time();
-        $dataset = $this->datasetRepository->load();
-
-        $mrsById = [];
-        foreach ($dataset->mrs as $mr) {
-            $mrsById[(int) $mr['id']] = $mr;
-        }
-        $usernamesById = [];
-        foreach ($dataset->users as $user) {
-            $usernamesById[(int) $user['id']] = strtolower((string) ($user['username'] ?? ''));
-        }
-
-        $watchers = $this->resolveEffectiveWatchers($fallbackUserId, $clock);
-
-        $watcherContexts = [];
-        foreach ($watchers as $watcher) {
-            $uid = $watcher['user_id'];
-            $hiddenSet = [];
-            foreach ($watcher['hidden_users'] as $entry) {
-                $norm = strtolower(trim($entry));
-                if ($norm !== '') {
-                    $hiddenSet[$norm] = true;
-                }
-            }
-            $watcherContexts[] = [
-                'user_id' => $uid,
-                'hidden' => $hiddenSet,
-                'review_states' => $this->reviewStateStore->forUser($uid),
-                'standup_clear' => $this->standupClearStore->getForUser($uid),
-            ];
-        }
-
-        $items = [];
-        foreach ($rawRows as $row) {
-            $mrId = (int) $row['mr_id'];
-            $isNew = (bool) $row['is_new'];
-            $enqueuedAt = (int) $row['enqueued_at'];
-            $mr = $mrsById[$mrId] ?? null;
-            $updatedAt = $mr !== null && $mr['updated_at'] !== null
-                ? (int) $mr['updated_at']
-                : $enqueuedAt;
-
-            $rank = $this->computePriorityRank(
-                $isNew,
-                $mr,
-                $dataset,
-                $usernamesById,
-                $watcherContexts,
-                $clock,
-            );
-
-            $items[] = [
-                'mr_id' => $mrId,
-                'is_new' => $isNew,
-                'enqueued_at' => $enqueuedAt,
-                'updated_at' => $updatedAt,
-                'rank' => $rank,
-            ];
-        }
-
-        usort($items, static function (array $a, array $b): int {
-            if ($a['rank'] !== $b['rank']) {
-                return $a['rank'] <=> $b['rank'];
-            }
-            if ($a['updated_at'] !== $b['updated_at']) {
-                return $b['updated_at'] <=> $a['updated_at'];
-            }
-            if ($a['enqueued_at'] !== $b['enqueued_at']) {
-                return $a['enqueued_at'] <=> $b['enqueued_at'];
-            }
-
-            return $a['mr_id'] <=> $b['mr_id'];
-        });
-
-        return $items;
+        return <<<'SQL'
+            WITH active_watchers_raw AS (
+                SELECT
+                    COALESCE(aw.user_id, u_lookup.id) AS user_id,
+                    aw.hidden_users_json
+                FROM active_watchers aw
+                LEFT JOIN users u_lookup
+                    ON aw.user_id IS NULL
+                   AND aw.username IS NOT NULL
+                   AND aw.username <> ''
+                   AND LOWER(u_lookup.username) = LOWER(aw.username)
+                WHERE aw.last_seen_at >= :watcher_cutoff
+                  AND COALESCE(aw.user_id, u_lookup.id) IS NOT NULL
+                  AND COALESCE(aw.user_id, u_lookup.id) > 0
+            ),
+            effective_watchers AS (
+                SELECT user_id, hidden_users_json FROM active_watchers_raw
+                UNION ALL
+                SELECT CAST(:fallback_user_id AS INTEGER) AS user_id, '[]'::text AS hidden_users_json
+                WHERE CAST(:fallback_user_id AS INTEGER) > 0
+                  AND NOT EXISTS (SELECT 1 FROM active_watchers_raw)
+            ),
+            queued_mrs AS (
+                SELECT
+                    rq.mr_id,
+                    rq.is_new,
+                    rq.enqueued_at,
+                    m.id AS existing_mr_id,
+                    m.author_id,
+                    au.username AS author_username,
+                    m.state AS mr_state,
+                    CASE
+                        WHEN m.updated_at IS NOT NULL
+                            THEN EXTRACT(EPOCH FROM (m.updated_at AT TIME ZONE 'UTC'))::bigint
+                        ELSE rq.enqueued_at
+                    END AS sort_updated_at,
+                    COALESCE(
+                        NULLIF(m.head_sha, ''),
+                        (
+                            SELECT c.sha
+                            FROM commits c
+                            WHERE c.merge_request_id = m.id
+                              AND c.current = TRUE
+                              AND c.sha <> ''
+                            ORDER BY c.committed_date DESC NULLS LAST, c.id DESC
+                            LIMIT 1
+                        )
+                    ) AS head_sha,
+                    (m.state = 'opened') AS is_open,
+                    (
+                        m.state = 'opened'
+                        AND m.created_at IS NOT NULL
+                        AND EXTRACT(EPOCH FROM (CAST(:now_ts AS TIMESTAMP) - m.created_at)) > :stale_seconds
+                    ) AS is_stale
+                FROM refresh_queue rq
+                LEFT JOIN merge_requests m ON m.id = rq.mr_id
+                LEFT JOIN users au ON au.id = m.author_id
+                WHERE rq.state = 'queued'
+            ),
+            watcher_signals AS (
+                SELECT
+                    qm.mr_id,
+                    qm.author_id,
+                    qm.mr_state,
+                    qm.is_open,
+                    qm.is_stale,
+                    qm.head_sha,
+                    w.user_id AS watcher_user_id,
+                    CASE WHEN qm.is_open AND NOT qm.is_stale THEN 40 ELSE 45 END AS fallback_rank,
+                    EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements_text(
+                            CASE
+                                WHEN w.hidden_users_json ~ '^\s*\[' THEN w.hidden_users_json::jsonb
+                                ELSE '[]'::jsonb
+                            END
+                        ) AS h(val)
+                        WHERE LOWER(TRIM(h.val)) <> ''
+                          AND LOWER(TRIM(h.val)) IN (
+                              CAST(qm.author_id AS TEXT),
+                              LOWER(TRIM(COALESCE(qm.author_username, '')))
+                          )
+                    ) AS is_hidden_for_watcher,
+                    GREATEST(
+                        (
+                            SELECT MAX(a.created_at)
+                            FROM approvals a
+                            WHERE a.merge_request_id = qm.mr_id AND a.user_id = w.user_id
+                        ),
+                        urs.approved_at
+                    ) AS effective_approved_at,
+                    sc.user_id AS standup_user_id,
+                    sc.cleared_at AS standup_cleared_at,
+                    sc.cleared_mr_ids AS standup_cleared_mr_ids,
+                    urs.requested_changes_at,
+                    urs.requested_changes_sha,
+                    urs.discussion_at,
+                    urs.discussion_sha,
+                    (
+                        SELECT COUNT(*)
+                        FROM discussions d
+                        WHERE d.merge_request_id = qm.mr_id
+                          AND d.user_id = w.user_id
+                          AND d.resolved = FALSE
+                    ) AS unresolved_count,
+                    (
+                        SELECT MAX(d.created_at)
+                        FROM discussions d
+                        WHERE d.merge_request_id = qm.mr_id
+                          AND d.user_id = w.user_id
+                          AND d.resolved = FALSE
+                    ) AS latest_unresolved_at
+                FROM queued_mrs qm
+                CROSS JOIN effective_watchers w
+                LEFT JOIN user_review_states urs
+                    ON urs.merge_request_id = qm.mr_id AND urs.user_id = w.user_id
+                LEFT JOIN standup_clears sc
+                    ON sc.user_id = w.user_id
+                WHERE NOT qm.is_new AND qm.existing_mr_id IS NOT NULL
+            ),
+            watcher_anchors AS (
+                SELECT
+                    ws.*,
+                    CASE
+                        WHEN ws.requested_changes_at IS NOT NULL
+                             AND (ws.latest_unresolved_at IS NULL OR ws.requested_changes_at >= ws.latest_unresolved_at)
+                            THEN ws.requested_changes_at
+                        ELSE ws.latest_unresolved_at
+                    END AS anchor_at,
+                    CASE
+                        WHEN ws.requested_changes_at IS NOT NULL
+                             AND (ws.latest_unresolved_at IS NULL OR ws.requested_changes_at >= ws.latest_unresolved_at)
+                            THEN ws.requested_changes_sha
+                        WHEN ws.discussion_sha IS NOT NULL
+                             AND (ws.discussion_at IS NULL OR ws.discussion_at = ws.latest_unresolved_at)
+                            THEN ws.discussion_sha
+                        ELSE NULL
+                    END AS anchor_sha,
+                    (
+                        ws.standup_user_id IS NOT NULL
+                        AND ws.effective_approved_at IS NOT NULL
+                        AND ws.effective_approved_at <= ws.standup_cleared_at
+                        AND (
+                            ws.mr_state = 'merged'
+                            OR EXISTS (
+                                SELECT 1
+                                FROM jsonb_array_elements_text(
+                                    CASE
+                                        WHEN ws.standup_cleared_mr_ids ~ '^\s*\['
+                                            THEN ws.standup_cleared_mr_ids::jsonb
+                                        ELSE '[]'::jsonb
+                                    END
+                                ) AS cid(val)
+                                WHERE cid.val = CAST(ws.mr_id AS TEXT)
+                            )
+                        )
+                    ) AS is_cleared_standup
+                FROM watcher_signals ws
+            ),
+            watcher_ranks AS (
+                SELECT
+                    wa.mr_id,
+                    CASE
+                        WHEN wa.is_open AND wa.author_id = wa.watcher_user_id
+                            THEN CASE WHEN wa.is_stale THEN 11 ELSE 10 END
+                        WHEN wa.is_hidden_for_watcher
+                            THEN wa.fallback_rank
+                        WHEN wa.effective_approved_at IS NOT NULL
+                            THEN CASE
+                                WHEN wa.is_cleared_standup THEN wa.fallback_rank
+                                WHEN wa.is_stale THEN 29
+                                ELSE 24
+                            END
+                        WHEN NOT wa.is_open
+                            THEN wa.fallback_rank
+                        WHEN wa.requested_changes_at IS NOT NULL OR wa.unresolved_count > 0
+                            THEN CASE
+                                WHEN (
+                                    (
+                                        wa.head_sha IS NOT NULL
+                                        AND wa.anchor_sha IS NOT NULL
+                                        AND wa.head_sha <> wa.anchor_sha
+                                    )
+                                    OR (
+                                        wa.anchor_at IS NOT NULL
+                                        AND EXISTS (
+                                            SELECT 1
+                                            FROM commits c
+                                            WHERE c.merge_request_id = wa.mr_id
+                                              AND c.current = TRUE
+                                              AND c.committed_date IS NOT NULL
+                                              AND c.committed_date > wa.anchor_at
+                                        )
+                                    )
+                                )
+                                    THEN CASE WHEN wa.is_stale THEN 27 ELSE 22 END
+                                ELSE CASE WHEN wa.is_stale THEN 26 ELSE 20 END
+                            END
+                        ELSE CASE WHEN wa.is_stale THEN 28 ELSE 23 END
+                    END AS watcher_rank
+                FROM watcher_anchors wa
+            ),
+            ranked AS (
+                SELECT
+                    qm.mr_id,
+                    qm.is_new,
+                    qm.enqueued_at,
+                    qm.sort_updated_at,
+                    CASE
+                        WHEN qm.is_new THEN 0
+                        WHEN qm.existing_mr_id IS NULL THEN 45
+                        ELSE COALESCE(
+                            (SELECT MIN(wr.watcher_rank) FROM watcher_ranks wr WHERE wr.mr_id = qm.mr_id),
+                            CASE WHEN qm.is_open AND NOT qm.is_stale THEN 40 ELSE 45 END
+                        )
+                    END AS rank
+                FROM queued_mrs qm
+            )
+            SQL;
     }
 
     /**
-     * @return list<array{user_id: int, hidden_users: list<string>}>
+     * @return array<string, int|string>
      */
-    private function resolveEffectiveWatchers(null|int $fallbackUserId, int $clock): array
+    private function rankedQueueParams(null|int $fallbackUserId, int $clock): array
     {
-        $active = $this->watcherStore->activeWatchers($clock);
-        $resolved = [];
-        foreach ($active as $watcher) {
-            if ($watcher['user_id'] !== null && $watcher['user_id'] > 0) {
-                $resolved[] = [
-                    'user_id' => $watcher['user_id'],
-                    'hidden_users' => $watcher['hidden_users'],
-                ];
-            }
-        }
-
-        if ($resolved === [] && $fallbackUserId !== null && $fallbackUserId > 0) {
-            $resolved[] = [
-                'user_id' => $fallbackUserId,
-                'hidden_users' => [],
-            ];
-        }
-
-        return $resolved;
-    }
-
-    /**
-     * @param null|array<string, int|float|string|null> $mr
-     * @param array<int, string> $usernamesById
-     * @param list<array{
-     *   user_id: int,
-     *   hidden: array<string, true>,
-     *   review_states: array<int, array{
-     *     merge_request_id: int,
-     *     user_id: int,
-     *     requested_changes_at: null|int,
-     *     requested_changes_sha: null|string,
-     *     discussion_at: null|int,
-     *     discussion_sha: null|string,
-     *     approved_at: null|int,
-     *     updated_at: int
-     *   }>,
-     *   standup_clear: null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>}
-     * }> $watcherContexts
-     */
-    private function computePriorityRank(
-        bool $isNew,
-        null|array $mr,
-        Dataset $dataset,
-        array $usernamesById,
-        array $watcherContexts,
-        int $clock,
-    ): int {
-        // Tier 1: brand-new MRs not yet loaded on the dashboard
-        if ($isNew) {
-            return 0;
-        }
-        if ($mr === null) {
-            return 45;
-        }
-
-        $isOpen = (string) ($mr['state'] ?? '') === 'opened';
-        $isStale = KanbanClassifier::isStale($mr, $clock);
-        $fallbackRank = $isOpen && !$isStale ? 40 : 45;
-
-        if ($watcherContexts === []) {
-            return $fallbackRank;
-        }
-
-        $mrId = (int) $mr['id'];
-        $authorId = (int) ($mr['author_id'] ?? 0);
-        $authorUsername = $usernamesById[$authorId] ?? '';
-        $bestRank = $fallbackRank;
-
-        foreach ($watcherContexts as $ctx) {
-            $watcherUserId = $ctx['user_id'];
-
-            // Tier 2: open MRs authored by a currently watching user (non-stale first, then stale)
-            if ($isOpen && $authorId === $watcherUserId) {
-                $bestRank = min($bestRank, $isStale ? 11 : 10);
-                continue;
-            }
-
-            // Hidden authors for this watcher drop to Tier 4 for this watcher
-            if (
-                array_key_exists((string) $authorId, $ctx['hidden'])
-                || ($authorUsername !== '' && array_key_exists($authorUsername, $ctx['hidden']))
-            ) {
-                continue;
-            }
-
-            // Tier 3: MRs visible on this watcher's Kanban board left-to-right
-            $classified = $this->kanbanClassifier->classify(
-                $mr,
-                $dataset,
-                $watcherUserId,
-                $ctx['review_states'][$mrId] ?? null,
-                $ctx['standup_clear'],
-                $clock,
-                true,
-            );
-
-            $watcherRank = match ($classified['bucket']) {
-                KanbanClassifier::BUCKET_REJECTED => $isStale ? 26 : 20,
-                KanbanClassifier::BUCKET_NEEDS_REVIEW => $classified['returned_after_changes']
-                    ? ($isStale ? 27 : 22)
-                    : ($isStale ? 28 : 23),
-                KanbanClassifier::BUCKET_APPROVED => $isStale ? 29 : 24,
-                default => $fallbackRank,
-            };
-
-            $bestRank = min($bestRank, $watcherRank);
-        }
-
-        return $bestRank;
+        return [
+            'watcher_cutoff' => $clock - ActiveWatcherStore::TTL_SECONDS,
+            'fallback_user_id' => $fallbackUserId !== null && $fallbackUserId > 0 ? $fallbackUserId : 0,
+            'now_ts' => PortableTimestamp::toStorage($clock),
+            'stale_seconds' => AppConfig::STALE_DAYS * 86400,
+        ];
     }
 
     /**

@@ -7,6 +7,7 @@ namespace App\Controller;
 use App\Metrics\LeaderboardCalculator;
 use App\ReadModel\Dataset;
 use App\ReadModel\DatasetRepository;
+use Doctrine\DBAL\Connection;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
@@ -16,13 +17,14 @@ use function time;
 /**
  * Serves 30-day rolling Leaderboard rankings across the 7 directional metrics
  * and 3 separated neutral metrics, supporting `mean` and `median` modes and
- * optional per-browser `exclude_users` filtering.
+ * optional per-browser `exclude_users` filtering directly in PostgreSQL.
  */
 final class LeaderboardController
 {
     public function __construct(
         private readonly DatasetRepository $dataset,
         private readonly LeaderboardCalculator $calculator,
+        private readonly null|Connection $connection = null,
     ) {
     }
 
@@ -34,6 +36,12 @@ final class LeaderboardController
             ? LeaderboardCalculator::MODE_MEDIAN
             : LeaderboardCalculator::MODE_MEAN;
         $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
+
+        if ($this->connection !== null) {
+            return new JsonResponse(
+                $this->calculator->computeFromDatabase(time(), $mode, $excludeUsers, $this->connection),
+            );
+        }
 
         return new JsonResponse(
             $this->calculator->compute($this->dataset->load()->excludingUsers($excludeUsers), time(), $mode),
