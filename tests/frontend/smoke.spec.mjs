@@ -1046,13 +1046,26 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
 
     // 7. Approved (Standup) (right):
-    //    - MR 204 (approved by user 2 WITH 1 unresolved discussion -> approval takes precedence!)
+    //    - MR 204 (approved by user 2 WITH 1 unresolved discussion -> approval takes precedence, plus CI: running pill!)
     //    - MR 213 (already MERGED -> retained for standup with Merged badge!)
     const colApproved = page.locator('.kanban-col[data-col="approved"]');
     await expect(colApproved.locator('.k-card[data-mr-id="204"]')).toHaveCount(1);
     await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-purple')).toContainText('Approved');
+    await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-ci-running')).toHaveText('CI: running');
     await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(1);
     await expect(colApproved.locator('.k-card[data-mr-id="213"] .pill-merged')).toContainText('Merged');
+
+    // Kanban cards show CI pills (CI: pass on MR 211), right-aligned author avatar, and NO card-level Approve/Reject buttons
+    const card211 = colRejected.locator('.k-card[data-mr-id="211"]');
+    await expect(card211.locator('.pill-ci-pass')).toHaveText('CI: pass');
+    await expect(page.locator('#kanban-grid .k-action-approve')).toHaveCount(0);
+    await expect(page.locator('#kanban-grid .k-action-request-changes')).toHaveCount(0);
+    const avatarOnRight = await card211.evaluate((card) => {
+        const main = card.querySelector('.k-card-main').getBoundingClientRect();
+        const aside = card.querySelector('.k-card-aside').getBoundingClientRect();
+        return aside.left >= main.right - 1;
+    });
+    expect(avatarOnRight).toBe(true);
 
     // 8. Clear approved empties Approved (Standup) (including merged MR 213) and persists across reload
     await page.locator('#btn-clear-approved').click();
@@ -1060,12 +1073,17 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await page.reload();
     await expect(page.locator('.kanban-col[data-col="approved"] .k-card')).toHaveCount(0);
 
-    // 9. Inline Approve on MR 207 with Personal PAT moves it into Approved (Standup) live
+    // 9. Opening MR 207 from Kanban into CR Viewer and approving moves it into Approved (Standup) live
     await page.evaluate(() => {
         window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
     });
     const card207 = page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]');
-    await card207.locator('.k-action-approve').click();
+    await card207.click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await page.locator('#btn-toggl-skip').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
     await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1);
     await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
 

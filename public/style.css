@@ -1020,15 +1020,25 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     margin-top: 14px;
 }
 
-/* Kanban MR Card (compact high-density layout) */
+/* Kanban MR Card (compact high-density layout with right-aligned author avatar & CI pill) */
+@property --ci-border-angle {
+    syntax: '<angle>';
+    initial-value: 0deg;
+    inherits: false;
+}
+@keyframes ciBorderSpin {
+    to { --ci-border-angle: 360deg; }
+}
+
 .k-card {
     background: var(--panel);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
-    padding: 7px 9px;
+    padding: 6px 8px;
     display: flex;
-    flex-direction: column;
-    gap: 4px;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
     cursor: pointer;
     transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
 }
@@ -1048,12 +1058,43 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     opacity: 0.82;
 }
 
+.k-card-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.k-card-aside {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+}
+.k-card-author-avatar,
+.k-card-author-avatar-fallback {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: #ffffff;
+    background: var(--accent);
+    border: 1.5px solid var(--border);
+    object-fit: cover;
+    flex-shrink: 0;
+}
+
 .k-card-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    min-height: 18px;
+    min-height: 16px;
 }
 .k-card-ids {
     display: flex;
@@ -1070,16 +1111,10 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 }
 .k-card .project-avatar,
 .k-card .project-avatar-fallback {
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
     border-radius: 3px;
-    font-size: 8.5px;
-}
-.k-card .avatar,
-.k-card .avatar-fallback {
-    width: 17px;
-    height: 17px;
-    font-size: 8.5px;
+    font-size: 8px;
 }
 .k-jira-link {
     color: var(--accent);
@@ -1092,7 +1127,7 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     margin: 0;
     font-size: 12.5px;
     font-weight: 600;
-    line-height: 1.26;
+    line-height: 1.25;
     color: var(--text);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -1108,50 +1143,63 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     display: flex;
     flex-wrap: wrap;
     gap: 3px;
+    align-items: center;
 }
 .k-card-badges .status-pill {
     padding: 1px 6px;
     font-size: 10.5px;
     line-height: 15px;
 }
-.k-card-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding-top: 4px;
-    border-top: 1px solid var(--border-subtle);
+.pill-ci {
+    text-decoration: none;
 }
-.k-card-author {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-    flex: 1;
+a.pill-ci:hover {
+    filter: brightness(1.12);
 }
-.k-card-author-name {
-    font-size: 11.5px;
-    color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.pill-ci-pass {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+    border-color: color-mix(in srgb, var(--ok) 44%, transparent);
 }
-.k-card-stats {
-    display: flex;
-    align-items: center;
-    gap: 5px;
+.pill-ci-fail {
+    background: color-mix(in srgb, var(--fail) 16%, transparent);
+    color: var(--fail);
+    border-color: color-mix(in srgb, var(--fail) 44%, transparent);
 }
-.k-card-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
+.pill-ci-pending {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 44%, transparent);
 }
-.k-card-actions .btn-xs {
-    height: 22px;
-    padding: 0 7px;
-    font-size: 11px;
-    line-height: 1;
+.pill-ci-muted {
+    background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+    color: var(--text-muted);
+    border-color: color-mix(in srgb, var(--text-muted) 32%, transparent);
+}
+.pill-ci-running {
+    color: var(--accent);
+    border: 1.5px solid transparent;
+    background:
+        linear-gradient(
+            color-mix(in srgb, var(--accent) 13%, var(--panel)),
+            color-mix(in srgb, var(--accent) 13%, var(--panel))
+        ) padding-box,
+        conic-gradient(
+            from var(--ci-border-angle),
+            color-mix(in srgb, var(--accent) 20%, transparent) 0deg,
+            color-mix(in srgb, var(--accent) 20%, transparent) 215deg,
+            var(--accent) 295deg,
+            color-mix(in srgb, var(--accent) 55%, #ffffff) 345deg,
+            color-mix(in srgb, var(--accent) 20%, transparent) 360deg
+        ) border-box;
+    animation: ciBorderSpin 1.4s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    .pill-ci-running {
+        animation: none;
+        background: color-mix(in srgb, var(--accent) 16%, transparent);
+        border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    }
 }
 
 /* Avatars, Project Chips & Status Pills */

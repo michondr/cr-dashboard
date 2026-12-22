@@ -378,15 +378,45 @@ function formatClockMini(seconds) {
     return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+/**
+ * Formats a GitLab pipeline summary into a compact Kanban CI status pill.
+ * Returns null when the MR has no pipeline yet.
+ */
+export function formatCiPill(pipeline) {
+    if (!pipeline || typeof pipeline !== 'object') {
+        return null;
+    }
+    const status = String(pipeline.status || '').trim().toLowerCase();
+    const indicator = String(pipeline.indicator || '').trim().toLowerCase();
+    if (!status && (!indicator || indicator === 'none')) {
+        return null;
+    }
+    if (status === 'success' || (!status && indicator === 'check')) {
+        return { label: 'CI: pass', cls: 'pill-ci-pass', running: false };
+    }
+    if (status === 'failed' || (!status && indicator === 'cross')) {
+        return { label: 'CI: fail', cls: 'pill-ci-fail', running: false };
+    }
+    if (status === 'running' || status === 'preparing' || (!status && indicator === 'spinner')) {
+        return { label: 'CI: running', cls: 'pill-ci-running', running: true };
+    }
+    if (status === 'pending' || status === 'created' || status === 'waiting_for_resource' || status === 'scheduled') {
+        return { label: 'CI: pending', cls: 'pill-ci-pending', running: false };
+    }
+    if (status === 'canceled' || status === 'cancelled') {
+        return { label: 'CI: canceled', cls: 'pill-ci-muted', running: false };
+    }
+    if (status === 'skipped' || status === 'manual') {
+        return { label: `CI: ${status}`, cls: 'pill-ci-muted', running: false };
+    }
+    return { label: `CI: ${status || indicator}`, cls: 'pill-ci-muted', running: false };
+}
+
 function buildKanbanCard(mr, variant, {
     jiraUrl,
-    busy,
-    onApproveMr,
-    onRequestChangesMr,
     onOpenMr,
     elapsedSec,
     seenCount,
-    renderPipeline,
     avatarImage,
 }) {
     const card = el(
@@ -410,7 +440,9 @@ function buildKanbanCard(mr, variant, {
         });
     }
 
-    // Top row: project avatar + Jira + !iid on left; diff +/- + age + pipeline on right
+    const main = el('div', 'k-card-main');
+
+    // Top row: project avatar + Jira + !iid on left; diff +/- + age on right
     const top = el('div', 'k-card-top');
     const ids = el('div', 'k-card-ids');
     if (mr.project) {
@@ -439,9 +471,6 @@ function buildKanbanCard(mr, variant, {
         );
     }
     topRight.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
-    if (mr.pipeline) {
-        topRight.appendChild(renderPipeline(mr.pipeline));
-    }
     top.append(ids, topRight);
 
     // Title opens Smooth CR Viewer on normal click (Ctrl/Cmd/middle-click opens GitLab)
@@ -462,8 +491,21 @@ function buildKanbanCard(mr, variant, {
     }
     titleWrap.appendChild(titleLink);
 
-    // Status & progress pills (compact single flex-wrap strip)
+    // Status & CI pills (compact single flex-wrap strip)
     const badges = el('div', 'k-card-badges');
+    const ci = formatCiPill(mr.pipeline);
+    if (ci) {
+        const ciTag = mr.pipeline && mr.pipeline.url ? 'a' : 'span';
+        const ciEl = el(ciTag, `status-pill pill-ci ${ci.cls}`, ci.label);
+        if (ciTag === 'a') {
+            ciEl.href = mr.pipeline.url;
+            ciEl.target = '_blank';
+            ciEl.rel = 'noopener noreferrer';
+            ciEl.addEventListener('click', (e) => e.stopPropagation());
+        }
+        ciEl.title = `Pipeline: ${mr.pipeline.status || ci.label}`;
+        badges.appendChild(ciEl);
+    }
     if (variant === 'returned') {
         const delta = mr.new_commits_since_review || 1;
         badges.appendChild(el(
@@ -504,49 +546,21 @@ function buildKanbanCard(mr, variant, {
         badges.appendChild(el('span', 'status-pill pill-timer mono-sm', `⏸ ${formatClockMini(elapsedSec)}`));
     }
 
-    // Unified compact footer: author on left, inline quick actions on right
-    const foot = el('div', 'k-card-foot');
-    const authorWrap = el('div', 'k-card-author');
-    if (mr.author) {
-        authorWrap.append(
-            avatarImage(mr.author, 'avatar'),
-            el('span', 'k-card-author-name', mr.author.name),
-        );
-    }
-    foot.appendChild(authorWrap);
-
-    if (mr.state === 'opened' && variant !== 'authored') {
-        const actions = el('div', 'k-card-actions');
-        if (variant !== 'approved') {
-            const approveBtn = el('button', 'btn btn-success btn-xs k-action-approve', busy ? '…' : '✓ Approve');
-            approveBtn.type = 'button';
-            approveBtn.disabled = Boolean(busy);
-            approveBtn.title = 'Approve MR';
-            approveBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                onApproveMr(mr);
-            });
-            actions.appendChild(approveBtn);
-        }
-        if (variant !== 'rejected') {
-            const rcBtn = el('button', 'btn btn-secondary btn-xs k-action-request-changes', busy ? '…' : '✗ Changes');
-            rcBtn.type = 'button';
-            rcBtn.disabled = Boolean(busy);
-            rcBtn.title = 'Request changes';
-            rcBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                onRequestChangesMr(mr);
-            });
-            actions.appendChild(rcBtn);
-        }
-        foot.appendChild(actions);
-    }
-
-    card.append(top, titleWrap);
+    main.append(top, titleWrap);
     if (badges.children.length > 0) {
-        card.appendChild(badges);
+        main.appendChild(badges);
     }
-    card.appendChild(foot);
+    card.appendChild(main);
+
+    // Author avatar aligned cleanly on the right side of the card with full-name tooltip
+    if (mr.author) {
+        const aside = el('div', 'k-card-aside');
+        const av = avatarImage(mr.author, 'k-card-author-avatar');
+        av.title = mr.author.name || '';
+        av.setAttribute('aria-label', `Author: ${mr.author.name || ''}`);
+        aside.appendChild(av);
+        card.appendChild(aside);
+    }
 
     return card;
 }

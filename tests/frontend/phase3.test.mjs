@@ -9,6 +9,7 @@ import {
     loadShowStale,
     saveShowStale,
     prepareKanbanColumns,
+    formatCiPill,
 } from '../../public/kanban.js';
 import {
     SIDEBAR_MIN_WIDTH,
@@ -100,6 +101,36 @@ test('prepareKanbanColumns excludes stale MRs from Needs my review by default, r
     assert.equal(loadShowStale(store), true);
     saveShowStale(false, store);
     assert.equal(loadShowStale(store), false);
+});
+
+test('formatCiPill maps pipeline statuses to compact CI pills and flags running pipelines', () => {
+    assert.equal(formatCiPill(null), null);
+    assert.equal(formatCiPill({ status: '', indicator: 'none' }), null);
+    assert.deepEqual(formatCiPill({ status: 'success', indicator: 'check' }), {
+        label: 'CI: pass',
+        cls: 'pill-ci-pass',
+        running: false,
+    });
+    assert.deepEqual(formatCiPill({ status: 'failed', indicator: 'cross' }), {
+        label: 'CI: fail',
+        cls: 'pill-ci-fail',
+        running: false,
+    });
+    assert.deepEqual(formatCiPill({ status: 'running', indicator: 'spinner' }), {
+        label: 'CI: running',
+        cls: 'pill-ci-running',
+        running: true,
+    });
+    assert.deepEqual(formatCiPill({ status: 'pending', indicator: 'spinner' }), {
+        label: 'CI: pending',
+        cls: 'pill-ci-pending',
+        running: false,
+    });
+    assert.deepEqual(formatCiPill({ status: 'canceled', indicator: 'none' }), {
+        label: 'CI: canceled',
+        cls: 'pill-ci-muted',
+        running: false,
+    });
 });
 
 test('Workspace view preference persists cleanly across Table and Kanban', () => {
