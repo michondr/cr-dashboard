@@ -1,15 +1,31 @@
 import { getMode, setMode, MODE_MEAN, MODE_MEDIAN } from './toggle.js';
 import { renderMarkdown } from './markdown.js';
+import { Phase2UiController, showToast } from './settings-ui.js';
 
 const REFRESH_MS = 60_000;
 
 const REFRESH_INTERVAL_STORAGE_KEY = 'cr-dashboard-refresh-interval';
 const REFRESH_INTERVAL_OPTIONS = [0, 60, 300, 900];
 const DEFAULT_REFRESH_INTERVAL_SECONDS = 300;
+const COLUMNS_STORAGE_KEY = 'cr-dashboard-columns-v2';
+
+const TABLE_COLUMNS = [
+    { key: 'project', label: 'Project', defaultWidth: 56, minWidth: 42 },
+    { key: 'jira', label: 'Jira', defaultWidth: 96, minWidth: 70 },
+    { key: 'title', label: 'Title', defaultWidth: 260, minWidth: 140 },
+    { key: 'desc', label: 'Description', defaultWidth: 145, minWidth: 80 },
+    { key: 'author', label: 'Author', defaultWidth: 130, minWidth: 90 },
+    { key: 'state', label: 'Status', defaultWidth: 220, minWidth: 110 },
+    { key: 'age', label: 'Age', defaultWidth: 100, minWidth: 76 },
+    { key: 'first', label: '1st App', defaultWidth: 96, minWidth: 70 },
+    { key: 'approvers', label: 'Approvers', defaultWidth: 100, minWidth: 64 },
+    { key: 'pipe', label: 'Pipe', defaultWidth: 48, minWidth: 38 },
+    { key: 'commits', label: 'Commits', defaultWidth: 86, minWidth: 68 },
+    { key: 'changes', label: 'Changes', defaultWidth: 84, minWidth: 64 },
+];
 
 // Frontend-only preference cookies. Unlike localStorage these travel with the
-// origin on every request and survive across subdomains/browsers sharing the
-// domain, so a returning visitor at cr.michondr.space gets their last filter
+// origin on every request, so a returning visitor gets their last filter
 // and draft setting back even after closing the tab.
 const USER_COOKIE = 'cr-user';
 const HIDE_DRAFTS_COOKIE = 'cr-hide-drafts';
@@ -172,15 +188,186 @@ let state = {
     refreshCycleTotal: 0,
     refreshCycleDone: 0,
     sseConnected: false,
+    columns: loadColumnConfig(),
 };
 let usersById = new Map();
 let sseErrorStreak = 0;
+let phase2Ui = null;
+
+function defaultColumnConfig() {
+    const cfg = { _order: TABLE_COLUMNS.map((c) => c.key) };
+    for (const col of TABLE_COLUMNS) {
+        cfg[col.key] = { width: col.defaultWidth, visible: true };
+    }
+
+    return cfg;
+}
+
+function loadColumnConfig() {
+    const defaults = defaultColumnConfig();
+    try {
+        const raw = window.localStorage.getItem(COLUMNS_STORAGE_KEY);
+        if (!raw) {
+            return defaults;
+        }
+        const saved = JSON.parse(raw);
+        if (!saved || typeof saved !== 'object') {
+            return defaults;
+        }
+        const merged = { ...defaults };
+        for (const col of TABLE_COLUMNS) {
+            const item = saved[col.key];
+            if (item && typeof item === 'object') {
+                merged[col.key] = {
+                    width: Number.isFinite(Number(item.width)) && Number(item.width) > 0
+                        ? Number(item.width)
+                        : col.defaultWidth,
+                    visible: item.visible !== false,
+                };
+            }
+        }
+        const validKeys = new Set(TABLE_COLUMNS.map((c) => c.key));
+        const rawOrder = Array.isArray(saved._order) ? saved._order.filter((k) => validKeys.has(k)) : [];
+        const seen = new Set(rawOrder);
+        for (const col of TABLE_COLUMNS) {
+            if (!seen.has(col.key)) {
+                rawOrder.push(col.key);
+            }
+        }
+        merged._order = rawOrder;
+
+        return merged;
+    } catch {
+        return defaults;
+    }
+}
+
+function saveColumnConfig() {
+    try {
+        window.localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify(state.columns));
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+function getOrderedColumns() {
+    const byKey = new Map(TABLE_COLUMNS.map((c) => [c.key, c]));
+    const order = Array.isArray(state.columns._order)
+        ? state.columns._order
+        : TABLE_COLUMNS.map((c) => c.key);
+    const out = [];
+    const seen = new Set();
+    for (const key of order) {
+        if (byKey.has(key) && !seen.has(key)) {
+            out.push(byKey.get(key));
+            seen.add(key);
+        }
+    }
+    for (const col of TABLE_COLUMNS) {
+        if (!seen.has(col.key)) {
+            out.push(col);
+        }
+    }
+
+    return out;
+}
+
+function getVisibleColumns() {
+    return getOrderedColumns().filter((c) => state.columns[c.key]?.visible !== false);
+}
+
+function computeNormalizedColumnPercents(visibleCols) {
+    const weights = visibleCols.map((c) => Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth));
+    const total = weights.reduce((a, b) => a + b, 0) || 1;
+
+    return weights.map((w) => (w / total) * 100);
+}
+
+function isNarrowViewport() {
+    return window.innerWidth <= 1024;
+}
+
+function buildColumnTemplate(visibleCols) {
+    if (isNarrowViewport()) {
+        return visibleCols.map((c) => `${Math.max(c.minWidth, Math.round(Number(state.columns[c.key]?.width) || c.defaultWidth))}px`).join(' ');
+    }
+    const pcts = computeNormalizedColumnPercents(visibleCols);
+
+    return pcts.map((p) => `minmax(0, ${p.toFixed(4)}%)`).join(' ');
+}
+
+function moveColumnOrder(fromKey, toKey, placeAfter = false) {
+    if (!fromKey || !toKey || fromKey === toKey) {
+        return false;
+    }
+    const order = getOrderedColumns().map((c) => c.key);
+    const fromIdx = order.indexOf(fromKey);
+    if (fromIdx === -1) {
+        return false;
+    }
+    order.splice(fromIdx, 1);
+    let toIdx = order.indexOf(toKey);
+    if (toIdx === -1) {
+        return false;
+    }
+    if (placeAfter) {
+        toIdx += 1;
+    }
+    order.splice(toIdx, 0, fromKey);
+    state.columns._order = order;
+    saveColumnConfig();
+
+    return true;
+}
+
+function stepColumnOrder(key, delta) {
+    const order = getOrderedColumns().map((c) => c.key);
+    const idx = order.indexOf(key);
+    const nextIdx = idx + delta;
+    if (idx === -1 || nextIdx < 0 || nextIdx >= order.length) {
+        return false;
+    }
+    [order[idx], order[nextIdx]] = [order[nextIdx], order[idx]];
+    state.columns._order = order;
+    saveColumnConfig();
+
+    return true;
+}
+
+function applyCurrentColumnTemplate() {
+    const visibleCols = getVisibleColumns();
+    const template = buildColumnTemplate(visibleCols);
+    const header = document.getElementById('mr-header');
+    if (header) {
+        header.style.gridTemplateColumns = template;
+    }
+    for (const row of document.querySelectorAll('#mr-list .mr-row')) {
+        row.style.gridTemplateColumns = template;
+    }
+}
+
+function closeAllPopovers() {
+    for (const id of ['refresh-menu', 'col-req-popover', 'col-picker-popover']) {
+        const node = document.getElementById(id);
+        if (node) {
+            node.hidden = true;
+        }
+    }
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    if (refreshCaret) {
+        refreshCaret.setAttribute('aria-expanded', 'false');
+    }
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.setAttribute('aria-expanded', 'false');
+    }
+}
 
 // Native EventSource subscription to the Mercure hub (item 6): replaces the
 // 60s /api/data poll with targeted refetches driven by `data`-topic events
 // while connected, and per-row queued/fetching/done visuals driven by
-// `refresh`-topic events. Falls back to the 60s poll if the connection keeps
-// erroring (EventSource auto-reconnects; we just stop trusting it as "live").
+// `refresh`-topic events, plus `health` (VPN popup) and `system` (column
+// requests & cron VPN failure alerts).
 function connectRefreshStream() {
     if (typeof window.EventSource !== 'function') {
         return;
@@ -189,6 +376,8 @@ function connectRefreshStream() {
     const params = new URLSearchParams();
     params.append('topic', 'refresh');
     params.append('topic', 'data');
+    params.append('topic', 'health');
+    params.append('topic', 'system');
     const source = new EventSource(`${MERCURE_URL}?${params.toString()}`);
 
     source.onopen = () => {
@@ -219,6 +408,22 @@ function refreshProgressRow(mrId) {
 }
 
 function handleRefreshEvent(payload) {
+    if (payload.type === 'health') {
+        if (phase2Ui) {
+            phase2Ui.handleHealthEvent(payload);
+        }
+
+        return;
+    }
+
+    if (payload.type === 'column_requests_changed' || payload.type === 'cron_failed') {
+        if (phase2Ui) {
+            phase2Ui.handleSystemEvent(payload);
+        }
+
+        return;
+    }
+
     if (payload.type === 'cycle_started') {
         // Follow-up F1: mark every row the worker just queued so the queue
         // order is visible before the first progress event for it arrives.
@@ -453,14 +658,20 @@ function formatCountdown(seconds) {
     return `${mm}:${ss}`;
 }
 
-async function triggerRefresh() {
+async function triggerRefresh(mode = 'incremental') {
+    const normalizedMode = mode === 'full' ? 'full' : 'incremental';
     try {
-        const params = new URLSearchParams();
+        const params = new URLSearchParams({ mode: normalizedMode });
         if (state.userId) {
             params.set('user', state.userId);
         }
-        const query = params.toString();
-        await fetch(`/api/refresh${query ? `?${query}` : ''}`, { method: 'POST' });
+        await fetch(`/api/refresh?${params.toString()}`, { method: 'POST' });
+        showToast(
+            normalizedMode === 'full'
+                ? 'Queued full refresh via app:refresh-worker'
+                : 'Queued incremental refresh via app:refresh-worker',
+            'info',
+        );
     } catch {
         // Offline or the API is unreachable; the next tick retries.
     }
@@ -527,6 +738,10 @@ function tickRefreshCountdown() {
     const syncNow = document.getElementById('refresh-now');
     if (syncNow) {
         syncNow.disabled = state.refreshCycleActive;
+    }
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    if (refreshCaret) {
+        refreshCaret.disabled = state.refreshCycleActive;
     }
 
     if (state.refreshCycleActive) {
@@ -847,8 +1062,162 @@ function titleWithoutTicket(mr) {
     return rest || title;
 }
 
+function renderMrCell(colKey, mr) {
+    switch (colKey) {
+        case 'project': {
+            const project = el('span', 'col-project');
+            if (mr.project) {
+                const projectName = mr.project.name || mr.project.path_with_namespace || '';
+                if (projectName) {
+                    project.dataset.tip = projectName;
+                }
+                project.appendChild(avatarImage(mr.project, 'project-avatar'));
+            }
+            return project;
+        }
+        case 'jira': {
+            const jira = el('span', 'col-jira');
+            if (mr.jira_ticket && state.jiraUrl) {
+                const link = el('a');
+                link.href = state.jiraUrl + mr.jira_ticket;
+                link.target = '_blank';
+                link.textContent = mr.jira_ticket;
+                jira.appendChild(link);
+            }
+            return jira;
+        }
+        case 'title': {
+            const title = el('span', 'col-title');
+            const titleLink = el('a');
+            titleLink.href = mr.web_url;
+            titleLink.target = '_blank';
+            titleLink.textContent = titleWithoutTicket(mr);
+            title.appendChild(titleLink);
+            return title;
+        }
+        case 'desc': {
+            const desc = el('div', 'col-desc desc');
+            desc.textContent = mr.description || '';
+            desc.addEventListener('mouseenter', () => {
+                if (desc.scrollWidth > desc.clientWidth + 1) {
+                    showDescTip(desc, mr.description);
+                }
+            });
+            desc.addEventListener('mouseleave', hideDescTip);
+            desc.addEventListener('click', (e) => {
+                if (desc.scrollWidth <= desc.clientWidth + 1) {
+                    return;
+                }
+                e.stopPropagation();
+                const isOpen = descTip && !descTip.hidden && descTip.ownerDesc === desc;
+                if (isOpen) {
+                    hideDescTip();
+                } else {
+                    showDescTip(desc, mr.description);
+                    getDescTip().ownerDesc = desc;
+                }
+            });
+            return desc;
+        }
+        case 'author': {
+            const author = el('span', 'col-author');
+            renderAvatar(author, mr.author.name, mr.author.avatar_url);
+            const authorName = el('span');
+            authorName.textContent = mr.author.name;
+            author.appendChild(authorName);
+            return author;
+        }
+        case 'state': {
+            const stateCell = el('span', 'col-state');
+            const badges = [
+                mr.draft && ['draft', 'status-draft'],
+                mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
+                mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
+                mr.stale && ['stale 💩', 'status-stale'],
+                mr.approved && !mr.ready && ['approved', 'status-approved'],
+                mr.ready && ['ready ✅', 'status-ready'],
+            ].filter(Boolean);
+            for (const [label, cls] of badges) {
+                const badge = el('span', `badge ${cls}`);
+                badge.textContent = label;
+                stateCell.appendChild(badge);
+            }
+            for (const label of mr.labels || []) {
+                const badge = el('span', 'badge label-badge');
+                badge.textContent = label;
+                stateCell.appendChild(badge);
+            }
+            return stateCell;
+        }
+        case 'age': {
+            const age = el('span', 'col-age');
+            age.textContent = formatAge(mr.age_seconds);
+            return age;
+        }
+        case 'first': {
+            const first = el('span', 'col-first');
+            if (mr.approvers && mr.approvers.length > 0) {
+                const firstApprover = mr.approvers[0];
+                renderAvatar(first, firstApprover.name, firstApprover.avatar_url);
+            }
+            first.appendChild(document.createTextNode(
+                mr.time_to_first_approval_seconds == null
+                    ? ''
+                    : formatShortDuration(mr.time_to_first_approval_seconds),
+            ));
+            return first;
+        }
+        case 'approvers': {
+            const approvers = el('span', 'col-approvers');
+            if (mr.approvers) {
+                for (const approver of mr.approvers) {
+                    renderAvatar(approvers, approver.name, approver.avatar_url);
+                }
+            }
+            return approvers;
+        }
+        case 'pipe': {
+            const pipe = el('span', 'col-pipe');
+            pipe.appendChild(renderPipeline(mr.pipeline));
+            return pipe;
+        }
+        case 'commits': {
+            const commits = el('span', 'col-commits');
+            const commitButton = el('button', 'commits-btn');
+            commitButton.textContent = `[${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}]`;
+            commitButton.addEventListener('click', () => {
+                for (const url of mr.commit_diff_urls) {
+                    window.open(url, '_blank');
+                }
+            });
+            commits.appendChild(commitButton);
+            return commits;
+        }
+        case 'changes': {
+            const changes = el('span', 'col-changes');
+            if (mr.additions == null && mr.deletions == null) {
+                const dash = el('span', 'changes-none');
+                dash.textContent = '—';
+                changes.appendChild(dash);
+            } else {
+                const add = el('span', 'changes-add');
+                add.textContent = `+${mr.additions ?? 0}`;
+                const del = el('span', 'changes-del');
+                del.textContent = `-${mr.deletions ?? 0}`;
+                changes.appendChild(add);
+                changes.appendChild(del);
+            }
+            return changes;
+        }
+        default:
+            return el('span', `col-${colKey}`);
+    }
+}
+
 function renderMrRow(mr, dimmed) {
+    const visibleCols = getVisibleColumns();
     const row = el('div', 'mr-row');
+    row.style.gridTemplateColumns = buildColumnTemplate(visibleCols);
     row.dataset.mrId = String(mr.id);
     row.dataset.createdAt = mr.created_at || '';
     row.dataset.authorName = mr.author.name || '';
@@ -856,151 +1225,411 @@ function renderMrRow(mr, dimmed) {
         row.classList.add('dim');
     }
 
-    const project = el('span', 'col-project');
-    if (mr.project) {
-        // Hovering the avatar shows the project name (falls back to the path
-        // when an old cache has no display name yet). Only set the tooltip text
-        // when there is something to show, so no empty bubble appears.
-        const projectName = mr.project.name || mr.project.path_with_namespace || '';
-        if (projectName) {
-            project.dataset.tip = projectName;
-        }
-        project.appendChild(avatarImage(mr.project, 'project-avatar'));
+    for (const col of visibleCols) {
+        row.appendChild(renderMrCell(col.key, mr));
     }
-    row.appendChild(project);
-
-    const jira = el('span', 'col-jira');
-    if (mr.jira_ticket && state.jiraUrl) {
-        const link = el('a');
-        link.href = state.jiraUrl + mr.jira_ticket;
-        link.target = '_blank';
-        link.textContent = mr.jira_ticket;
-        jira.appendChild(link);
-    }
-    row.appendChild(jira);
-
-    const title = el('span', 'col-title');
-    const titleLink = el('a');
-    titleLink.href = mr.web_url;
-    titleLink.target = '_blank';
-    titleLink.textContent = titleWithoutTicket(mr);
-    title.appendChild(titleLink);
-    row.appendChild(title);
-
-    const desc = el('div', 'col-desc desc');
-    desc.textContent = mr.description || '';
-    // The description collapses to one ellipsized line; hovering a truncated
-    // description shows the full text as markdown in the shared tooltip.
-    desc.addEventListener('mouseenter', () => {
-        if (desc.scrollWidth > desc.clientWidth + 1) {
-            showDescTip(desc, mr.description);
-        }
-    });
-    desc.addEventListener('mouseleave', hideDescTip);
-    // Touch devices have no hover; a tap toggles the same tooltip, and a tap
-    // outside (wired globally below) dismisses it.
-    desc.addEventListener('click', (e) => {
-        if (desc.scrollWidth <= desc.clientWidth + 1) {
-            return;
-        }
-        e.stopPropagation();
-        const isOpen = descTip && !descTip.hidden && descTip.ownerDesc === desc;
-        if (isOpen) {
-            hideDescTip();
-        } else {
-            showDescTip(desc, mr.description);
-            getDescTip().ownerDesc = desc;
-        }
-    });
-    row.appendChild(desc);
-
-    const author = el('span', 'col-author');
-    renderAvatar(author, mr.author.name, mr.author.avatar_url);
-    const authorName = el('span');
-    authorName.textContent = mr.author.name;
-    author.appendChild(authorName);
-    row.appendChild(author);
-
-    const stateCell = el('span', 'col-state');
-    const badges = [
-        mr.draft && ['draft', 'status-draft'],
-        mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
-        mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
-        mr.stale && ['stale 💩', 'status-stale'],
-        mr.approved && !mr.ready && ['approved', 'status-approved'],
-        mr.ready && ['ready ✅', 'status-ready'],
-    ].filter(Boolean);
-    for (const [label, cls] of badges) {
-        const badge = el('span', `badge ${cls}`);
-        badge.textContent = label;
-        stateCell.appendChild(badge);
-    }
-    // MR labels (as reported by GitLab) render as tag-style badges after the
-    // status ones. textContent only, per the GitLab-content rendering rule.
-    for (const label of mr.labels || []) {
-        const badge = el('span', 'badge label-badge');
-        badge.textContent = label;
-        stateCell.appendChild(badge);
-    }
-    row.appendChild(stateCell);
-
-    const age = el('span', 'col-age');
-    age.textContent = formatAge(mr.age_seconds);
-    row.appendChild(age);
-
-    const first = el('span', 'col-first');
-    if (mr.approvers && mr.approvers.length > 0) {
-        const firstApprover = mr.approvers[0];
-        renderAvatar(first, firstApprover.name, firstApprover.avatar_url);
-    }
-    first.appendChild(document.createTextNode(
-        mr.time_to_first_approval_seconds == null
-            ? ''
-            : formatShortDuration(mr.time_to_first_approval_seconds)
-    ));
-    row.appendChild(first);
-
-    const approvers = el('span', 'col-approvers');
-    if (mr.approvers) {
-        for (const approver of mr.approvers) {
-            renderAvatar(approvers, approver.name, approver.avatar_url);
-        }
-    }
-    row.appendChild(approvers);
-
-    const pipe = el('span', 'col-pipe');
-    pipe.appendChild(renderPipeline(mr.pipeline));
-    row.appendChild(pipe);
-
-    const commits = el('span', 'col-commits');
-    const commitButton = el('button', 'commits-btn');
-    commitButton.textContent = `[${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}]`;
-    commitButton.addEventListener('click', () => {
-        for (const url of mr.commit_diff_urls) {
-            window.open(url, '_blank');
-        }
-    });
-    commits.appendChild(commitButton);
-    row.appendChild(commits);
-
-    // Per-MR line changes (+additions / -deletions) summed over the current
-    // commits. Null when no commit stats are cached yet; show an em dash then.
-    const changes = el('span', 'col-changes');
-    if (mr.additions == null && mr.deletions == null) {
-        const dash = el('span', 'changes-none');
-        dash.textContent = '—';
-        changes.appendChild(dash);
-    } else {
-        const add = el('span', 'changes-add');
-        add.textContent = `+${mr.additions ?? 0}`;
-        const del = el('span', 'changes-del');
-        del.textContent = `-${mr.deletions ?? 0}`;
-        changes.appendChild(add);
-        changes.appendChild(del);
-    }
-    row.appendChild(changes);
 
     return row;
+}
+
+function rerenderMrTable() {
+    renderMrHeader();
+    if (chartData) {
+        renderMrList(chartData);
+    }
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.textContent = `Columns (${getVisibleColumns().length}/${TABLE_COLUMNS.length})`;
+    }
+}
+
+function renderMrHeader() {
+    const headerRow = document.getElementById('mr-header');
+    if (!headerRow) {
+        return;
+    }
+    headerRow.textContent = '';
+    const visibleCols = getVisibleColumns();
+    headerRow.style.gridTemplateColumns = buildColumnTemplate(visibleCols);
+
+    visibleCols.forEach((col, colIdx) => {
+        const cell = el('div', `mr-th col-${col.key}`);
+        cell.dataset.colKey = col.key;
+        cell.title = `Drag header to reorder ${col.label}`;
+        const label = el('span', 'mr-th-label');
+        label.textContent = col.label;
+        cell.appendChild(label);
+
+        attachHeaderReorder(cell, col, headerRow);
+
+        if (colIdx < visibleCols.length - 1) {
+            const handle = el('span', 'col-resize-handle');
+            handle.title = `Drag to resize ${col.label} / ${visibleCols[colIdx + 1].label}`;
+            attachColumnResizer(handle, colIdx, visibleCols, headerRow);
+            cell.appendChild(handle);
+        }
+
+        headerRow.appendChild(cell);
+    });
+
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.textContent = `Columns (${visibleCols.length}/${TABLE_COLUMNS.length})`;
+    }
+}
+
+function attachHeaderReorder(cell, col, headerRow) {
+    let startX = 0;
+    let pointerActive = false;
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearIndicators = () => {
+        headerRow.querySelectorAll('.mr-th').forEach((th) => {
+            th.classList.remove('is-header-dragging', 'drop-before', 'drop-after');
+        });
+    };
+
+    cell.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') {
+            return;
+        }
+        // Never collide with the width resize handle.
+        if (e.target.closest('.col-resize-handle')) {
+            return;
+        }
+        pointerActive = true;
+        dragging = false;
+        targetKey = null;
+        startX = e.clientX;
+        try {
+            cell.setPointerCapture(e.pointerId);
+        } catch {
+            // Synthetic pointer events in tests may not have an active pointer id
+        }
+    });
+
+    cell.addEventListener('pointermove', (e) => {
+        if (!pointerActive) {
+            return;
+        }
+        if (!dragging && Math.abs(e.clientX - startX) < 6) {
+            return;
+        }
+        if (!dragging) {
+            dragging = true;
+            cell.classList.add('is-header-dragging');
+            document.body.style.cursor = 'grabbing';
+        }
+
+        const headers = [...headerRow.querySelectorAll('.mr-th')];
+        headers.forEach((th) => th.classList.remove('drop-before', 'drop-after'));
+        targetKey = null;
+
+        for (const th of headers) {
+            if (th === cell) {
+                continue;
+            }
+            const rect = th.getBoundingClientRect();
+            if (e.clientX >= rect.left && e.clientX <= rect.right) {
+                targetKey = th.dataset.colKey;
+                placeAfter = e.clientX > rect.left + rect.width * 0.5;
+                th.classList.add(placeAfter ? 'drop-after' : 'drop-before');
+                break;
+            }
+        }
+    });
+
+    const finish = (e) => {
+        if (!pointerActive) {
+            return;
+        }
+        pointerActive = false;
+        try {
+            cell.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        document.body.style.cursor = '';
+        const didDrag = dragging;
+        dragging = false;
+        clearIndicators();
+
+        if (didDrag && targetKey && targetKey !== col.key) {
+            if (moveColumnOrder(col.key, targetKey, placeAfter)) {
+                rerenderMrTable();
+                const pop = document.getElementById('col-picker-popover');
+                if (pop && !pop.hidden) {
+                    renderColumnPicker();
+                }
+            }
+        }
+    };
+
+    cell.addEventListener('pointerup', finish);
+    cell.addEventListener('pointercancel', finish);
+}
+
+function attachColumnResizer(handle, colIdx, visibleCols, headerRow) {
+    const leftCol = visibleCols[colIdx];
+    const rightCol = visibleCols[colIdx + 1];
+    if (!leftCol || !rightCol) {
+        return;
+    }
+
+    let startX = 0;
+    let innerW = 1000;
+    let startPcts = [];
+    let startTotalWeight = 1000;
+    let dragging = false;
+
+    handle.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        dragging = true;
+        startX = e.clientX;
+        const style = getComputedStyle(headerRow);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        innerW = Math.max(200, headerRow.clientWidth - padX);
+        startPcts = computeNormalizedColumnPercents(visibleCols);
+        startTotalWeight = visibleCols.reduce(
+            (sum, c) => sum + Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth),
+            0,
+        );
+        try {
+            handle.setPointerCapture(e.pointerId);
+        } catch {
+            // Ignore synthetic pointer events
+        }
+        handle.classList.add('is-dragging');
+        document.body.style.cursor = 'col-resize';
+    });
+
+    handle.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        const rawDeltaPct = ((e.clientX - startX) / innerW) * 100;
+        const pairSum = startPcts[colIdx] + startPcts[colIdx + 1];
+        const minLeftPct = Math.min(pairSum * 0.45, Math.max(3, (leftCol.minWidth / innerW) * 100));
+        const minRightPct = Math.min(pairSum * 0.45, Math.max(3, (rightCol.minWidth / innerW) * 100));
+
+        const nextLeftPct = Math.max(minLeftPct, Math.min(pairSum - minRightPct, startPcts[colIdx] + rawDeltaPct));
+        const nextRightPct = pairSum - nextLeftPct;
+
+        state.columns[leftCol.key].width = (nextLeftPct / 100) * startTotalWeight;
+        state.columns[rightCol.key].width = (nextRightPct / 100) * startTotalWeight;
+
+        applyCurrentColumnTemplate();
+    });
+
+    const end = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        handle.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        try {
+            handle.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        saveColumnConfig();
+        const pop = document.getElementById('col-picker-popover');
+        if (pop && !pop.hidden) {
+            renderColumnPicker();
+        }
+    };
+
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+}
+
+function renderColumnPicker() {
+    const pop = document.getElementById('col-picker-popover');
+    if (!pop) {
+        return;
+    }
+    pop.textContent = '';
+
+    const orderedCols = getOrderedColumns();
+    const visibleCols = getVisibleColumns();
+    const visiblePcts = computeNormalizedColumnPercents(visibleCols);
+    const pctByKey = new Map(visibleCols.map((c, i) => [c.key, visiblePcts[i]]));
+
+    const refreshKeepingOpen = () => {
+        rerenderMrTable();
+        renderColumnPicker();
+    };
+
+    const head = el('div', 'pop-head');
+    const title = el('strong');
+    title.textContent = 'Table Columns';
+    const resetBtn = el('button', 'btn btn-ghost btn-xs');
+    resetBtn.type = 'button';
+    resetBtn.id = 'btn-columns-reset';
+    resetBtn.textContent = 'Reset';
+    resetBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.columns = defaultColumnConfig();
+        saveColumnConfig();
+        refreshKeepingOpen();
+        showToast('Reset column order, widths, and visibility to defaults', 'info');
+    });
+    head.append(title, resetBtn);
+    pop.appendChild(head);
+
+    const list = el('div', 'col-picker-list');
+    orderedCols.forEach((col, idx) => {
+        const row = el('div', 'col-picker-row');
+        row.dataset.colKey = col.key;
+
+        const grip = el('span', 'col-drag-grip');
+        grip.title = 'Drag to reorder column';
+        grip.textContent = '⋮⋮';
+        attachPickerRowDrag(grip, row, col.key, list, refreshKeepingOpen);
+
+        const toggleLabel = el('label', 'col-picker-toggle');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.colToggle = col.key;
+        const isVis = state.columns[col.key]?.visible !== false;
+        cb.checked = isVis;
+        cb.addEventListener('change', (e) => {
+            e.stopPropagation();
+            if (!cb.checked && visibleCols.length <= 1) {
+                cb.checked = true;
+                return;
+            }
+            state.columns[col.key].visible = cb.checked;
+            saveColumnConfig();
+            refreshKeepingOpen();
+        });
+        const nameSpan = el('span', 'col-picker-name');
+        nameSpan.textContent = col.label;
+        toggleLabel.append(cb, nameSpan);
+
+        const pctSpan = el('span', 'muted-xs mono-sm col-picker-pct');
+        pctSpan.textContent = isVis ? `${Math.round(pctByKey.get(col.key) || 0)}%` : 'hidden';
+
+        const moveWrap = el('div', 'col-move-controls');
+        const upBtn = el('button', 'col-move-btn');
+        upBtn.type = 'button';
+        upBtn.title = `Move ${col.label} up`;
+        upBtn.setAttribute('aria-label', `Move ${col.label} up`);
+        upBtn.disabled = idx === 0;
+        upBtn.textContent = '↑';
+        upBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, -1)) {
+                refreshKeepingOpen();
+            }
+        });
+
+        const downBtn = el('button', 'col-move-btn');
+        downBtn.type = 'button';
+        downBtn.title = `Move ${col.label} down`;
+        downBtn.setAttribute('aria-label', `Move ${col.label} down`);
+        downBtn.disabled = idx === orderedCols.length - 1;
+        downBtn.textContent = '↓';
+        downBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, 1)) {
+                refreshKeepingOpen();
+            }
+        });
+        moveWrap.append(upBtn, downBtn);
+
+        row.append(grip, toggleLabel, pctSpan, moveWrap);
+        list.appendChild(row);
+    });
+    pop.appendChild(list);
+
+    // "Request a column" lives INSIDE the Columns picker ONLY.
+    const foot = el('div', 'col-picker-foot');
+    const reqBtn = el('button', 'btn btn-secondary btn-xs col-request-trigger');
+    reqBtn.id = 'btn-request-column-in-picker';
+    reqBtn.type = 'button';
+    reqBtn.textContent = '+ Request a column';
+    reqBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllPopovers();
+        if (phase2Ui) {
+            phase2Ui.openColumnRequestModal();
+        }
+    });
+    foot.appendChild(reqBtn);
+    pop.appendChild(foot);
+}
+
+function attachPickerRowDrag(grip, row, colKey, listEl, onReordered) {
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearMarkers = () => {
+        listEl.querySelectorAll('.col-picker-row').forEach((r) => {
+            r.classList.remove('is-row-dragging', 'drop-above', 'drop-below');
+        });
+    };
+
+    grip.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragging = true;
+        targetKey = null;
+        try {
+            grip.setPointerCapture(e.pointerId);
+        } catch {
+            // Ignore synthetic pointer events
+        }
+        row.classList.add('is-row-dragging');
+        document.body.style.cursor = 'grabbing';
+    });
+
+    grip.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        const rows = [...listEl.querySelectorAll('.col-picker-row')];
+        rows.forEach((r) => r.classList.remove('drop-above', 'drop-below'));
+        targetKey = null;
+        for (const r of rows) {
+            if (r === row) {
+                continue;
+            }
+            const rect = r.getBoundingClientRect();
+            if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+                targetKey = r.dataset.colKey;
+                placeAfter = e.clientY > rect.top + rect.height * 0.5;
+                r.classList.add(placeAfter ? 'drop-below' : 'drop-above');
+                break;
+            }
+        }
+    });
+
+    const end = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        document.body.style.cursor = '';
+        try {
+            grip.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        clearMarkers();
+        if (targetKey && targetKey !== colKey) {
+            if (moveColumnOrder(colKey, targetKey, placeAfter)) {
+                onReordered();
+            }
+        }
+    };
+
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
 }
 
 function renderStaleLink(staleMrs) {
@@ -1450,6 +2079,10 @@ function createChart(wrap, key, meta, data) {
     const tip = el('div', 'chart-tip');
     tip.hidden = true;
 
+    const rootStyle = getComputedStyle(document.documentElement);
+    const axisStroke = rootStyle.getPropertyValue('--text-dim').trim() || '#8c99a6';
+    const gridStroke = rootStyle.getPropertyValue('--border').trim() || '#55585a';
+
     const opts = {
         width: wrap.clientWidth || 320,
         height: 170,
@@ -1460,11 +2093,11 @@ function createChart(wrap, key, meta, data) {
         // formatted by formatXAxisValues (the built-in formatter assumes seconds).
         scales: { x: { time: true } },
         axes: [
-            { stroke: '#8a94ab', grid: { stroke: '#2a3347' }, size: 48, values: formatXAxisValues },
-            { stroke: '#8a94ab', grid: { stroke: '#2a3347' }, size: 34, values: yAxisValues(meta.unit) },
+            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 48, values: formatXAxisValues },
+            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 34, values: yAxisValues(meta.unit) },
         ],
         series: [
-            { label: 'date', stroke: '#8a94ab' },
+            { label: 'date', stroke: axisStroke },
             ...persons.map(([id]) => ({
                 label: (usersById.get(id) || {}).name || id,
                 scale: 'y',
@@ -1603,6 +2236,7 @@ function renderStats(data) {
 function renderAll(data) {
     renderHeader(data);
     renderUserFilter(data);
+    renderMrHeader();
     renderMrList(data);
     renderStats(data);
 }
@@ -1676,6 +2310,45 @@ function renderUserFilter(data) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    phase2Ui = new Phase2UiController({
+        onThemeChanged: () => {
+            if (chartData) {
+                rerenderCharts();
+            }
+        },
+        onTriggerRefresh: (mode) => triggerRefresh(mode),
+        onSettingsSaved: () => {
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+        },
+        getActiveUserName: () => {
+            if (!state.userId) return '';
+            const user = usersById.get(String(state.userId));
+            return user ? user.name : '';
+        },
+    });
+    phase2Ui.init();
+
+    renderMrHeader();
+    window.addEventListener('resize', () => {
+        applyCurrentColumnTemplate();
+    });
+
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    const pickerPop = document.getElementById('col-picker-popover');
+    if (pickerBtn && pickerPop) {
+        pickerBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const willOpen = pickerPop.hidden;
+            closeAllPopovers();
+            if (willOpen) {
+                renderColumnPicker();
+                pickerPop.hidden = false;
+                pickerBtn.setAttribute('aria-expanded', 'true');
+            }
+        });
+    }
+
     const select = document.getElementById('user-filter-select');
     const clear = document.getElementById('user-clear');
     if (select) {
@@ -1733,9 +2406,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    document.addEventListener('click', (e) => {
+        if (!e.target.closest('.split-dropdown, .col-req-wrap, .col-picker-wrap')) {
+            closeAllPopovers();
+        }
+    });
+
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && state.focusedMetricKey) {
-            toggleFocusedCell(state.focusedMetricKey, null);
+        if (e.key === 'Escape') {
+            closeAllPopovers();
+            if (state.focusedMetricKey) {
+                toggleFocusedCell(state.focusedMetricKey, null);
+            }
         }
     });
 
@@ -1758,14 +2440,34 @@ document.addEventListener('DOMContentLoaded', () => {
     const countdown = document.getElementById('refresh-countdown');
     if (countdown) {
         countdown.addEventListener('click', () => {
-            triggerRefresh();
+            triggerRefresh('incremental');
         });
     }
 
     const syncNow = document.getElementById('refresh-now');
     if (syncNow) {
         syncNow.addEventListener('click', () => {
-            triggerRefresh();
+            triggerRefresh('incremental');
+        });
+    }
+
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    const refreshMenu = document.getElementById('refresh-menu');
+    if (refreshCaret && refreshMenu) {
+        refreshCaret.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const willOpen = refreshMenu.hidden;
+            closeAllPopovers();
+            refreshMenu.hidden = !willOpen;
+            refreshCaret.setAttribute('aria-expanded', String(willOpen));
+        });
+        refreshMenu.querySelectorAll('[data-refresh-mode]').forEach((item) => {
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const mode = item.dataset.refreshMode || 'incremental';
+                closeAllPopovers();
+                triggerRefresh(mode);
+            });
         });
     }
 

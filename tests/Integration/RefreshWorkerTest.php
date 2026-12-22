@@ -328,6 +328,40 @@ final class RefreshWorkerTest extends TestCase
         self::assertSame(4, $progress[array_key_last($progress)]['requests_done']);
     }
 
+    public function testFullRefreshModeFetchesProjectsOpenedMergedAndReconcilesDroppedMrs(): void
+    {
+        // Stale/dropped cached MR 999 is no longer returned by GitLab full backfill.
+        $this->seedCachedMr(999, 1, updated: '2026-08-01T09:00:00+00:00');
+        $this->client->mergeRequests['opened'] = [
+            $this->mr(301, '2026-08-05T09:00:00+00:00'),
+        ];
+        $merged = $this->mr(302, '2026-08-04T09:00:00+00:00');
+        $merged['state'] = 'merged';
+        $merged['merged_at'] = '2026-08-04T12:00:00+00:00';
+        $this->client->mergeRequests['merged'] = [$merged];
+
+        $this->queue->requestCycle(2000, null, RefreshQueueStore::MODE_FULL);
+        self::assertTrue($this->worker->tick(2000));
+        self::assertSame(1, $this->client->groupProjectsCalls);
+        self::assertSame(RefreshQueueStore::MODE_FULL, $this->queue->activeMode());
+
+        while ($this->queue->isActive()) {
+            $this->worker->tick(2001);
+        }
+
+        // 301 and 302 synced; 999 reconciled out of cache.
+        self::assertSame(2, $this->rowCount('SELECT COUNT(*) FROM merge_requests'));
+        self::assertSame(0, $this->rowCount('SELECT COUNT(*) FROM merge_requests WHERE id = 999'));
+        self::assertSame('2001', $this->value("SELECT value FROM sync_state WHERE key = 'last_sync'"));
+
+        $started = array_values(array_filter(
+            $this->hub->published,
+            static fn (array $e): bool => $e['topic'] === 'refresh' && $e['data']['type'] === 'cycle_started',
+        ));
+        self::assertCount(1, $started);
+        self::assertSame(RefreshQueueStore::MODE_FULL, $started[0]['data']['mode']);
+    }
+
     private function createSynchronizer(): Synchronizer
     {
         return new Synchronizer(

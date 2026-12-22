@@ -180,17 +180,26 @@ test('the header shows a refresh-interval segmented control with a live countdow
     expect(request.method()).toBe('POST');
 });
 
-test('the sync-now button triggers an immediate POST /api/refresh', async ({ page }) => {
+test('the refresh split dropdown triggers Incremental and Full POST /api/refresh', async ({ page }) => {
     await page.goto('/');
     const syncNow = page.locator('#refresh-now');
-    await expect(syncNow).toHaveText("Sync now, I can't wait");
+    await expect(syncNow).toHaveText('Refresh');
     await expect(syncNow).toBeEnabled();
 
-    const [request] = await Promise.all([
+    const [incReq] = await Promise.all([
         page.waitForRequest((req) => req.url().includes('/api/refresh') && req.method() === 'POST'),
         syncNow.click(),
     ]);
-    expect(request.method()).toBe('POST');
+    expect(incReq.url()).toContain('mode=incremental');
+
+    await page.locator('#btn-refresh-menu').click();
+    await expect(page.locator('#refresh-menu')).toBeVisible();
+    const [fullReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/refresh') && req.method() === 'POST'),
+        page.locator('#refresh-menu [data-refresh-mode="full"]').click(),
+    ]);
+    expect(fullReq.url()).toContain('mode=full');
+    await expect(page.locator('#refresh-menu')).toBeHidden();
 });
 
 test('SSE refresh events fill a row\'s progress and clear it again on completion', async ({ page, request }) => {
@@ -917,4 +926,166 @@ test('the "Hide graphs" button collapses the stats panel and persists across rel
     await expect(layout).not.toHaveClass(/stats-collapsed/);
     await page.waitForSelector('.cell canvas');
     expect(await page.locator('.cell').count()).toBe(10);
+});
+
+test('Phase 2: Darcula default theme loads and Gaussian sliders re-theme live and persist', async ({ page }) => {
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    const initialBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(initialBg.toLowerCase()).toBe('#2b2b2b');
+
+    await page.locator('#btn-settings').click();
+    await expect(page.locator('#settings-modal')).toBeVisible();
+    await page.locator('#settings-nav [data-stab="theme"]').click();
+
+    expect(await page.locator('.gaussian-canvas').count()).toBe(7);
+
+    // Move --bg Gaussian slider toward lighter value and confirm live token update
+    const bgSlider = page.locator('.gaussian-range[data-token="--bg"]');
+    await bgSlider.fill('650');
+    await bgSlider.dispatchEvent('input');
+
+    const updatedBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(updatedBg.toLowerCase()).not.toBe('#2b2b2b');
+
+    // Reload preserves customized theme
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    const persistedBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(persistedBg.toLowerCase()).toBe(updatedBg.toLowerCase());
+});
+
+test('Phase 2: Table snaps to 100%, Columns picker stays open, reordering persists, and Request a column lives only inside picker', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetColRequests: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    // Table snaps strictly to 100% of container width
+    const snap = await page.evaluate(() => {
+        const panel = document.querySelector('.mr-panel').getBoundingClientRect().width;
+        const header = document.querySelector('#mr-header').getBoundingClientRect().width;
+        const row = document.querySelector('#mr-list > .mr-row').getBoundingClientRect().width;
+        return { panel, header, row };
+    });
+    expect(Math.abs(snap.header - snap.panel)).toBeLessThanOrEqual(2);
+    expect(Math.abs(snap.row - snap.panel)).toBeLessThanOrEqual(2);
+
+    // "Request a column" must NOT be a standalone button next to Columns picker
+    await expect(page.locator('#mr-toolbar > button', { hasText: /request a column/i })).toHaveCount(0);
+
+    // Open Columns picker; verify toggling & reordering keep picker open
+    await page.locator('#btn-columns-picker').click();
+    const picker = page.locator('#col-picker-popover');
+    await expect(picker).toBeVisible();
+    await expect(picker.locator('#btn-request-column-in-picker')).toBeVisible();
+
+    // Uncheck "Jira" -> picker stays open and column disappears while snapping to 100%
+    await picker.locator('input[data-col-toggle="jira"]').uncheck();
+    await expect(picker).toBeVisible();
+    await expect(page.locator('#mr-header .col-jira')).toHaveCount(0);
+
+    // Move "Title" up using move button -> picker stays open & order updates
+    const titleRow = picker.locator('.col-picker-row[data-col-key="title"]');
+    await titleRow.locator('button[aria-label="Move Title up"]').click();
+    await expect(picker).toBeVisible();
+
+    const orderBeforeReload = await page.locator('#mr-header .mr-th').evaluateAll((els) => els.map((e) => e.dataset.colKey));
+    expect(orderBeforeReload).not.toContain('jira');
+
+    // Reload preserves visibility & order
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    const orderAfterReload = await page.locator('#mr-header .mr-th').evaluateAll((els) => els.map((e) => e.dataset.colKey));
+    expect(orderAfterReload).toEqual(orderBeforeReload);
+
+    // Open picker -> Request a column -> submits and shows persistent shared header badge
+    await page.locator('#btn-columns-picker').click();
+    await picker.locator('#btn-request-column-in-picker').click();
+    await expect(page.locator('#col-request-modal')).toBeVisible();
+    await page.locator('#col-req-name').fill('Coverage %');
+    await page.locator('#col-req-desc').fill('Display latest Cobertura coverage percentage.');
+    await page.locator('#col-request-form button[type="submit"]').click();
+
+    await expect(page.locator('#col-req-badge-wrap')).toBeVisible();
+    await expect(page.locator('#col-req-count')).toHaveText('1');
+
+    // Resolve from shared header popover clears the badge
+    await page.locator('#btn-col-req-badge').click();
+    await expect(page.locator('#col-req-popover')).toBeVisible();
+    await page.locator('#col-req-popover button', { hasText: 'Mark resolved' }).click();
+    await expect(page.locator('#col-req-badge-wrap')).toBeHidden();
+});
+
+test('Phase 2: Settings Cron tab translates expressions to English with VPN warning and saves', async ({ page }) => {
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="cron"]').click();
+
+    await expect(page.locator('.warn-callout')).toContainText('VPN');
+    const nightlyCard = page.locator('.cron-card[data-job-key="nightly_sync"]');
+    const exprInput = nightlyCard.locator('.cron-expr-input');
+    await exprInput.fill('15 2 * * 1-5');
+    await expect(nightlyCard.locator('.cron-human-phrase')).toContainText('At 02:15, Monday through Friday (UTC)');
+
+    const [saveReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/schedules/nightly_sync') && req.method() === 'PUT'),
+        nightlyCard.locator('.cron-save-btn').click(),
+    ]);
+    expect(saveReq.method()).toBe('PUT');
+});
+
+test('Phase 2: Setup Wizard auto-opens only when unconfigured, and VPN-down popup auto-closes on recovery', async ({ page, request }) => {
+    // Unconfigured state auto-opens Setup Wizard
+    await request.post('/__test/state', { data: { settings: { configured: false } } });
+    await page.goto('/');
+    await expect(page.locator('#settings-modal')).toBeVisible();
+    await expect(page.locator('#settings-modal-title')).toHaveText('First-Run Setup Wizard');
+
+    // Restore configured state and reload: modal must stay closed
+    await request.post('/__test/state', { data: { settings: { configured: true } } });
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(page.locator('#settings-modal')).toBeHidden();
+
+    // Wait briefly for EventSource, then trigger VPN-down via Mercure health event
+    await page.waitForTimeout(300);
+    await request.post('/__test/sse', {
+        data: {
+            type: 'health',
+            reachable: false,
+            vpn_down: true,
+            auth_error: false,
+            status_code: 0,
+            gitlab_url: 'https://gitlab.example.test',
+            error: 'Connection timed out',
+            checked_at: new Date().toISOString(),
+        },
+    });
+    await expect(page.locator('#vpn-modal')).toBeVisible();
+    await expect(page.locator('#vpn-error-detail')).toContainText('Connection timed out');
+
+    // Clicking Retry now hits /api/health/gitlab/retry and auto-closes modal
+    await page.locator('#btn-vpn-retry').click();
+    await expect(page.locator('#vpn-modal')).toBeHidden();
+
+    // 401 auth error must NOT open VPN-down modal; shows auth warning banner instead
+    await request.post('/__test/sse', {
+        data: {
+            type: 'health',
+            reachable: true,
+            vpn_down: false,
+            auth_error: true,
+            status_code: 401,
+            gitlab_url: 'https://gitlab.example.test',
+            error: 'GitLab authentication error (HTTP 401)',
+            checked_at: new Date().toISOString(),
+        },
+    });
+    await expect(page.locator('#vpn-modal')).toBeHidden();
+    await expect(page.locator('#system-banner-slot')).toBeVisible();
+    await expect(page.locator('#system-banner-slot')).toContainText('HTTP 401');
 });

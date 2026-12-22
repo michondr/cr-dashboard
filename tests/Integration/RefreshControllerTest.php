@@ -49,6 +49,18 @@ final class RefreshControllerTest extends TestCase
         $body = $this->decode($response->getContent());
         self::assertTrue($body['accepted']);
         self::assertSame('queued', $body['reason']);
+        self::assertSame('incremental', $body['mode']);
+    }
+
+    public function testPostAcceptsFullRefreshMode(): void
+    {
+        $response = $this->post('/api/refresh?mode=full&user=5');
+
+        self::assertSame(202, $response->getStatusCode());
+        $body = $this->decode($response->getContent());
+        self::assertTrue($body['accepted']);
+        self::assertSame('queued', $body['reason']);
+        self::assertSame('full', $body['mode']);
     }
 
     public function testGetReturnsCycleStatus(): void
@@ -63,6 +75,7 @@ final class RefreshControllerTest extends TestCase
         self::assertArrayHasKey('active', $body);
         self::assertArrayHasKey('total', $body);
         self::assertArrayHasKey('done', $body);
+        self::assertArrayHasKey('mode', $body);
     }
 
     private function post(string $uri): Response

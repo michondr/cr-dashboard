@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme-mode="dark">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -25,12 +25,33 @@
                 id="refresh-countdown"
                 title="Refresh now"
             >05:00</button>
-            <button
-                type="button"
-                class="refresh-now"
-                id="refresh-now"
-                title="Trigger a refresh cycle immediately"
-            >Sync now, I can't wait</button>
+            <div class="split-dropdown" id="refresh-dropdown-wrap">
+                <button
+                    type="button"
+                    class="refresh-now split-main"
+                    id="refresh-now"
+                    title="Queue an incremental refresh cycle via app:refresh-worker"
+                >Refresh</button>
+                <button
+                    type="button"
+                    class="refresh-now split-caret"
+                    id="btn-refresh-menu"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    aria-label="Choose refresh mode"
+                    title="Choose Incremental or Full refresh"
+                >▾</button>
+                <div class="dropdown-menu" id="refresh-menu" hidden role="menu">
+                    <button type="button" class="dropdown-item" data-refresh-mode="incremental" role="menuitem">
+                        <span class="di-title">Incremental refresh</span>
+                        <span class="di-desc">Changed MRs since last sync + open sub-resources</span>
+                    </button>
+                    <button type="button" class="dropdown-item" data-refresh-mode="full" role="menuitem">
+                        <span class="di-title">Full refresh</span>
+                        <span class="di-desc">Full group backfill &amp; reconciliation via refresh worker</span>
+                    </button>
+                </div>
+            </div>
         </div>
         <div
             class="presence"
@@ -38,6 +59,17 @@
             hidden
             title="All connected dashboards share the GitLab API rate limit; refreshes take longer when more people are online."
         ><span class="presence-dot">●</span> <span id="presence-count">0</span> online</div>
+        <div class="col-req-wrap" id="col-req-badge-wrap" hidden>
+            <button
+                type="button"
+                class="col-req-badge"
+                id="btn-col-req-badge"
+                title="Shared column requests submitted by team members"
+            >
+                <span id="col-req-count">0</span> col request<span id="col-req-plural">s</span>
+            </button>
+            <div class="popover-panel col-req-popover" id="col-req-popover" hidden></div>
+        </div>
         <div class="user-filter">
             <label for="user-filter-select" class="user-filter-label">My view</label>
             <select id="user-filter-select" class="user-filter-select">
@@ -55,29 +87,132 @@
             class="stats-toggle"
             title="Show or hide the statistics graphs"
         >Hide graphs</button>
+        <button
+            type="button"
+            id="btn-settings"
+            class="settings-btn"
+            title="Settings &amp; Setup Wizard"
+            aria-label="Settings"
+        >⚙ Settings</button>
     </header>
+
+    <div class="system-banner-slot" id="system-banner-slot" hidden></div>
 
     <main class="layout">
         <section class="mr-panel">
-            <div class="mr-header" aria-hidden="true">
-                <span class="col-project">Project</span>
-                <span class="col-jira">Jira</span>
-                <span class="col-title">Title</span>
-                <span class="col-desc">Description</span>
-                <span class="col-author">Author</span>
-                <span class="col-state">Status</span>
-                <span class="col-age">Age</span>
-                <span class="col-first">1st App</span>
-                <span class="col-approvers">Approvers</span>
-                <span class="col-pipe">Pipe</span>
-                <span class="col-commits">Commits</span>
-                <span class="col-changes">Changes</span>
+            <div class="mr-toolbar" id="mr-toolbar">
+                <span class="mr-toolbar-hint">Drag column headers to reorder · drag borders to resize</span>
+                <div class="col-picker-wrap">
+                    <button
+                        type="button"
+                        class="btn btn-secondary btn-xs"
+                        id="btn-columns-picker"
+                        aria-haspopup="true"
+                        aria-expanded="false"
+                    >Columns (12/12)</button>
+                    <div class="popover-panel col-picker-popover" id="col-picker-popover" hidden></div>
+                </div>
             </div>
+            <div class="mr-header" id="mr-header"></div>
             <div class="mr-list" id="mr-list"></div>
         </section>
 
         <section class="stats-panel" id="stats-panel"></section>
     </main>
+
+    <!-- Modal: Setup Wizard / Settings -->
+    <div class="modal-backdrop" id="settings-modal" hidden>
+        <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+            <div class="modal-header">
+                <div>
+                    <h2 class="modal-title" id="settings-modal-title">Settings</h2>
+                    <p class="modal-subtitle" id="settings-modal-subtitle">
+                        Configure GitLab connection, live cron schedules, Darcula Gaussian color sliders &amp; Toggl.
+                    </p>
+                </div>
+                <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">✕</button>
+            </div>
+            <div class="settings-shell">
+                <nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
+                    <button type="button" class="settings-tab active" data-stab="gitlab">GitLab &amp; Auth</button>
+                    <button type="button" class="settings-tab" data-stab="cron">Schedules (Cron)</button>
+                    <button type="button" class="settings-tab" data-stab="theme">Theme &amp; Colors</button>
+                    <button type="button" class="settings-tab" data-stab="toggl">Toggl &amp; Templates</button>
+                </nav>
+                <div class="settings-content" id="settings-content"></div>
+            </div>
+            <div class="modal-footer">
+                <span class="muted-sm" id="settings-footer-note">Changes apply live without restarting containers.</span>
+                <div class="modal-footer-actions">
+                    <button type="button" class="btn btn-primary" id="btn-settings-done">Done</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Request a Column -->
+    <div class="modal-backdrop" id="col-request-modal" hidden>
+        <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="col-req-modal-title">
+            <div class="modal-header">
+                <h2 class="modal-title" id="col-req-modal-title">Request a table column</h2>
+                <button type="button" class="icon-btn" id="btn-col-req-close" aria-label="Close">✕</button>
+            </div>
+            <form id="col-request-form" class="modal-body form-stack">
+                <p class="muted-sm">
+                    Submitted requests are saved on the server and appear as a persistent header badge for all connected users until resolved or dismissed.
+                </p>
+                <label class="field">
+                    <span>Column name</span>
+                    <input type="text" id="col-req-name" class="text-input" placeholder="e.g. Target Branch, Coverage %, Milestone" required>
+                </label>
+                <label class="field">
+                    <span>What should it display?</span>
+                    <textarea id="col-req-desc" class="text-area" rows="3" placeholder="e.g. Show line coverage % next to Pipeline status." required></textarea>
+                </label>
+                <label class="field">
+                    <span>Requested by (optional)</span>
+                    <input type="text" id="col-req-by" class="text-input" placeholder="Your name">
+                </label>
+                <div class="modal-footer-inline">
+                    <button type="button" class="btn btn-ghost" id="btn-col-req-cancel">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Submit request</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: VPN Down / GitLab Unreachable -->
+    <div class="modal-backdrop" id="vpn-modal" hidden>
+        <div class="modal-dialog modal-sm vpn-dialog" role="alertdialog" aria-modal="true" aria-labelledby="vpn-modal-title">
+            <div class="modal-header">
+                <div class="vpn-title-wrap">
+                    <span class="vpn-icon-ring" aria-hidden="true">⚠</span>
+                    <h2 class="modal-title" id="vpn-modal-title">GitLab unreachable — VPN may be down</h2>
+                </div>
+            </div>
+            <div class="modal-body">
+                <p>
+                    Background sync and health checks cannot reach
+                    <code class="mono-inline" id="vpn-gitlab-url">GitLab</code>.
+                </p>
+                <div class="vpn-detail-box mono-sm" id="vpn-error-detail">
+                    Network / timeout / 5xx connectivity error.
+                </div>
+                <p class="muted-sm" id="vpn-probe-status">
+                    Checking every 30s while online. This dialog closes automatically once connectivity recovers.
+                </p>
+            </div>
+            <div class="modal-footer">
+                <span class="muted-xs" id="vpn-checked-at"></span>
+                <div class="modal-footer-actions">
+                    <button type="button" class="btn btn-ghost" id="btn-vpn-settings">Settings</button>
+                    <button type="button" class="btn btn-primary" id="btn-vpn-retry">Retry now</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
     <script src="vendor/uplot.min.js"></script>
     <script type="module" src="app.js"></script>

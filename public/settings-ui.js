@@ -1,0 +1,1179 @@
+// Phase 2 Operations UI: Setup Wizard & Settings Modal (GitLab & Auth, Cron Schedules,
+// Theme + Gaussian Lightness Sliders, Toggl & Templates), Shared Column Requests badge
+// & modal, VPN-down modal & health polling, and Cron failure banner.
+
+import {
+    TOKEN_META,
+    THEME_PRESETS,
+    loadThemeState,
+    saveThemeState,
+    applyThemeTokens,
+    buildBaseHsl,
+    hexToHsl,
+    hslToHex,
+    sliderToLightness,
+    lightnessToSlider,
+    drawGaussianCurve,
+} from './theme.js';
+import { describeCron } from './cron.js';
+import { loadTogglConfig, saveTogglConfig } from './toggl.js';
+
+const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
+const HEALTH_POLL_MS = 30_000;
+
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
+
+function loadPersonalPat() {
+    try {
+        return window.localStorage.getItem(PERSONAL_PAT_KEY) || '';
+    } catch {
+        return '';
+    }
+}
+
+function savePersonalPat(pat) {
+    try {
+        if (pat) {
+            window.localStorage.setItem(PERSONAL_PAT_KEY, pat);
+        } else {
+            window.localStorage.removeItem(PERSONAL_PAT_KEY);
+        }
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+export function showToast(message, tone = 'info') {
+    const stack = document.getElementById('toast-stack');
+    if (!stack) return;
+    const toast = el('div', `toast toast-${tone}`, message);
+    stack.appendChild(toast);
+    setTimeout(() => {
+        toast.classList.add('is-leaving');
+        setTimeout(() => toast.remove(), 220);
+    }, 3600);
+}
+
+export class Phase2UiController {
+    constructor({ onThemeChanged, onTriggerRefresh, onSettingsSaved, getActiveUserName }) {
+        this.onThemeChanged = onThemeChanged || (() => {});
+        this.onTriggerRefresh = onTriggerRefresh || (() => {});
+        this.onSettingsSaved = onSettingsSaved || (() => {});
+        this.getActiveUserName = getActiveUserName || (() => '');
+
+        this.theme = loadThemeState();
+        this.togglConfig = loadTogglConfig();
+        this.serverSettings = null;
+        this.schedules = [];
+        this.colRequests = [];
+        this.settingsTab = 'gitlab';
+        this.wizardMode = false;
+        this.vpnDown = false;
+        this.authBannerError = null;
+        this.cronFailAlert = null;
+        this.healthTimer = null;
+
+        applyThemeTokens(this.theme.tokens);
+    }
+
+    async init() {
+        this.bindStaticControls();
+        await Promise.all([
+            this.loadSettings({ autoOpenWizard: true }),
+            this.loadSchedules(),
+            this.loadColumnRequests(),
+            this.checkHealth(false),
+        ]);
+
+        this.healthTimer = setInterval(() => {
+            if (document.visibilityState !== 'hidden') {
+                this.checkHealth(false);
+            }
+        }, HEALTH_POLL_MS);
+    }
+
+    bindStaticControls() {
+        const settingsBtn = document.getElementById('btn-settings');
+        if (settingsBtn) {
+            settingsBtn.addEventListener('click', () => this.openSettingsModal(this.settingsTab, false));
+        }
+
+        const closeBtn = document.getElementById('btn-settings-close');
+        const doneBtn = document.getElementById('btn-settings-done');
+        if (closeBtn) closeBtn.addEventListener('click', () => this.closeSettingsModal());
+        if (doneBtn) doneBtn.addEventListener('click', () => this.closeSettingsModal());
+
+        document.querySelectorAll('#settings-nav .settings-tab').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this.settingsTab = btn.dataset.stab || 'gitlab';
+                this.renderSettingsModal();
+            });
+        });
+
+        // Shared column requests badge popover
+        const colReqBtn = document.getElementById('btn-col-req-badge');
+        const colReqPop = document.getElementById('col-req-popover');
+        if (colReqBtn && colReqPop) {
+            colReqBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const willOpen = colReqPop.hidden;
+                if (willOpen) {
+                    this.renderColRequestsPopover();
+                }
+                colReqPop.hidden = !willOpen;
+            });
+        }
+
+        // Request a column modal
+        const colReqClose = document.getElementById('btn-col-req-close');
+        const colReqCancel = document.getElementById('btn-col-req-cancel');
+        const colReqForm = document.getElementById('col-request-form');
+        if (colReqClose) colReqClose.addEventListener('click', () => this.closeColumnRequestModal());
+        if (colReqCancel) colReqCancel.addEventListener('click', () => this.closeColumnRequestModal());
+        if (colReqForm) {
+            colReqForm.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                await this.submitColumnRequest();
+            });
+        }
+
+        // VPN modal retry & settings escape hatch
+        const vpnSettingsBtn = document.getElementById('btn-vpn-settings');
+        if (vpnSettingsBtn) {
+            vpnSettingsBtn.addEventListener('click', () => {
+                const modal = document.getElementById('vpn-modal');
+                if (modal) modal.hidden = true;
+                this.openSettingsModal('gitlab', false);
+            });
+        }
+        const retryBtn = document.getElementById('btn-vpn-retry');
+        if (retryBtn) {
+            retryBtn.addEventListener('click', async () => {
+                retryBtn.disabled = true;
+                retryBtn.textContent = 'Probing GitLab…';
+                const statusEl = document.getElementById('vpn-probe-status');
+                if (statusEl) {
+                    statusEl.textContent = 'Running fresh GET /api/v4/version connectivity probe…';
+                }
+                try {
+                    await this.checkHealth(true);
+                } finally {
+                    retryBtn.disabled = false;
+                    retryBtn.textContent = 'Retry now';
+                }
+            });
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                const settingsModal = document.getElementById('settings-modal');
+                if (settingsModal && !settingsModal.hidden && !this.wizardMode) {
+                    this.closeSettingsModal();
+                }
+                const colModal = document.getElementById('col-request-modal');
+                if (colModal && !colModal.hidden) {
+                    this.closeColumnRequestModal();
+                }
+            }
+        });
+    }
+
+    openColumnRequestModal() {
+        const modal = document.getElementById('col-request-modal');
+        if (!modal) return;
+        const byInput = document.getElementById('col-req-by');
+        if (byInput && !byInput.value) {
+            byInput.value = this.getActiveUserName() || '';
+        }
+        modal.hidden = false;
+        setTimeout(() => document.getElementById('col-req-name')?.focus(), 40);
+    }
+
+    closeColumnRequestModal() {
+        const modal = document.getElementById('col-request-modal');
+        if (modal) modal.hidden = true;
+    }
+
+    // --- Mercure SSE Event Handlers ---
+
+    handleHealthEvent(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        this.applyHealthState(payload);
+    }
+
+    handleSystemEvent(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        if (payload.type === 'column_requests_changed') {
+            this.loadColumnRequests();
+        } else if (payload.type === 'cron_failed') {
+            this.cronFailAlert = {
+                job: `${payload.title || payload.job_key || 'Scheduled job'} (${payload.cron_expression || ''})`,
+                time: payload.occurred_at || '',
+                reason: payload.reason || 'Scheduled run failed because VPN/GitLab was unreachable.',
+                vpnDown: Boolean(payload.vpn_down),
+            };
+            this.renderSystemBanner();
+            this.loadSchedules();
+        }
+    }
+
+    // --- Settings API ---
+
+    async loadSettings({ autoOpenWizard = false } = {}) {
+        try {
+            const resp = await fetch('/api/settings');
+            if (!resp.ok) return;
+            this.serverSettings = await resp.json();
+            if (autoOpenWizard && this.serverSettings && this.serverSettings.configured === false) {
+                this.openSettingsModal('gitlab', true);
+            }
+        } catch {
+            // Leave settings unloaded when offline
+        }
+    }
+
+    openSettingsModal(tab = 'gitlab', wizardMode = false) {
+        this.settingsTab = tab;
+        this.wizardMode = wizardMode;
+        const modal = document.getElementById('settings-modal');
+        const title = document.getElementById('settings-modal-title');
+        const sub = document.getElementById('settings-modal-subtitle');
+        if (title) {
+            title.textContent = wizardMode ? 'First-Run Setup Wizard' : 'Settings';
+        }
+        if (sub) {
+            sub.textContent = wizardMode
+                ? 'Configure your GitLab instance, group, and shared sync token to begin syncing.'
+                : 'Configure GitLab auth, live DB cron schedules, Darcula Gaussian sliders & Toggl.';
+        }
+        if (modal) {
+            modal.hidden = false;
+        }
+        this.renderSettingsModal();
+    }
+
+    closeSettingsModal() {
+        const modal = document.getElementById('settings-modal');
+        if (modal) modal.hidden = true;
+        this.wizardMode = false;
+        if (this.vpnDown) {
+            const vpnModal = document.getElementById('vpn-modal');
+            if (vpnModal) vpnModal.hidden = false;
+        }
+    }
+
+    renderSettingsModal() {
+        document.querySelectorAll('#settings-nav .settings-tab').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.stab === this.settingsTab);
+        });
+        const content = document.getElementById('settings-content');
+        if (!content) return;
+        content.textContent = '';
+
+        if (this.settingsTab === 'gitlab') {
+            this.renderSettingsGitLab(content);
+        } else if (this.settingsTab === 'cron') {
+            this.renderSettingsCron(content);
+        } else if (this.settingsTab === 'theme') {
+            this.renderSettingsTheme(content);
+        } else if (this.settingsTab === 'toggl') {
+            this.renderSettingsToggl(content);
+        }
+    }
+
+    renderSettingsGitLab(container) {
+        const s = this.serverSettings || {
+            configured: false,
+            gitlab_url: '',
+            gitlab_group: '',
+            gitlab_projects: '',
+            gitlab_rps: 8,
+            required_approvals: 2,
+            jira_url: '',
+            slack_channel: '',
+            app_url: '',
+            has_sync_token: false,
+            sync_token_preview: '',
+            token_source: 'none',
+        };
+
+        const wrap = el('div', 'settings-section');
+        if (this.wizardMode) {
+            wrap.appendChild(el(
+                'div',
+                'info-callout',
+                'Welcome! Connect your GitLab instance using a shared read_api sync token. Once saved, settings take effect immediately without restarting the container.',
+            ));
+        }
+
+        wrap.appendChild(el('h3', 'settings-h3', 'Shared GitLab Sync Connection (Server-Side)'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Stored on the server (encrypted at rest; never exposed back to browsers). Used by background syncs and app:refresh-worker.',
+        ));
+
+        const form = el('form', 'form-stack');
+        form.id = 'settings-gitlab-form';
+
+        const grid = el('div', 'form-grid-2');
+        const urlInput = this.buildField(grid, 'GitLab Base URL', 'set-gl-url', 'url', s.gitlab_url || '', 'https://gitlab.company.internal');
+        const groupInput = this.buildField(grid, 'GitLab Group Path / ID', 'set-gl-group', 'text', s.gitlab_group || '', 'engineering/platform');
+
+        const tokenPlaceholder = s.has_sync_token
+            ? `Configured (${s.sync_token_preview || '••••'} via ${s.token_source}) — leave blank to keep`
+            : 'glpat-... (read_api scope)';
+        const tokenInput = this.buildField(grid, 'Shared Sync Token (optional override)', 'set-gl-token', 'password', '', tokenPlaceholder);
+        tokenInput.classList.add('mono-sm');
+
+        const rpsInput = this.buildField(grid, 'Rate Limit (GITLAB_RPS)', 'set-gl-rps', 'number', String(s.gitlab_rps ?? 8), '8');
+        rpsInput.min = '0.5';
+        rpsInput.max = '50';
+        rpsInput.step = '0.5';
+        rpsInput.classList.add('mono-sm');
+
+        const jiraInput = this.buildField(grid, 'Jira Browse URL', 'set-jira-url', 'url', s.jira_url || '', 'https://jira.company.internal/browse/');
+        const reqAppInput = this.buildField(grid, 'Required Approvals', 'set-req-app', 'number', String(s.required_approvals ?? 2), '2');
+        reqAppInput.min = '1';
+        reqAppInput.max = '10';
+        reqAppInput.classList.add('mono-sm');
+
+        const projectsInput = this.buildField(grid, 'Project Filter (comma-separated, optional)', 'set-gl-projects', 'text', s.gitlab_projects || '', 'group/app, group/lib');
+        const appUrlInput = this.buildField(grid, 'Dashboard Public URL (optional)', 'set-app-url', 'url', s.app_url || '', 'https://cr.company.internal');
+        form.appendChild(grid);
+
+        const actions = el('div', 'settings-inline-actions');
+        const saveBtn = el('button', 'btn btn-primary btn-sm', 'Save GitLab settings');
+        saveBtn.type = 'submit';
+        const testBtn = el('button', 'btn btn-secondary btn-sm', 'Test shared connection');
+        testBtn.type = 'button';
+        testBtn.id = 'btn-test-shared';
+        const out = el('span', 'muted-sm', '');
+        out.id = 'test-shared-out';
+        actions.append(saveBtn, testBtn, out);
+        form.appendChild(actions);
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            saveBtn.disabled = true;
+            try {
+                const payload = {
+                    gitlab_url: urlInput.value.trim(),
+                    gitlab_group: groupInput.value.trim(),
+                    gitlab_projects: projectsInput.value.trim(),
+                    gitlab_rps: Number(rpsInput.value) || 8,
+                    required_approvals: Number(reqAppInput.value) || 2,
+                    jira_url: jiraInput.value.trim(),
+                    app_url: appUrlInput.value.trim(),
+                };
+                if (tokenInput.value.trim() !== '') {
+                    payload.gitlab_token = tokenInput.value.trim();
+                }
+
+                const resp = await fetch('/api/settings', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
+                }
+                this.serverSettings = await resp.json();
+                tokenInput.value = '';
+                showToast('Saved shared GitLab settings', 'ok');
+                this.onSettingsSaved(this.serverSettings);
+                if (this.wizardMode && this.serverSettings.configured) {
+                    this.wizardMode = false;
+                }
+                this.renderSettingsModal();
+                const freshOut = document.getElementById('test-shared-out');
+                if (freshOut) {
+                    freshOut.textContent = 'Saved live to server settings.';
+                    freshOut.className = 'status-text-ok';
+                }
+                this.checkHealth(true);
+            } catch (err) {
+                out.textContent = `Save failed: ${err.message}`;
+                out.className = 'status-text-fail';
+            } finally {
+                saveBtn.disabled = false;
+            }
+        });
+
+        testBtn.addEventListener('click', async () => {
+            testBtn.disabled = true;
+            out.textContent = 'Testing GitLab connection…';
+            out.className = 'muted-sm';
+            try {
+                const payload = {
+                    gitlab_url: urlInput.value.trim(),
+                    gitlab_group: groupInput.value.trim(),
+                };
+                if (tokenInput.value.trim() !== '') {
+                    payload.gitlab_token = tokenInput.value.trim();
+                }
+                const resp = await fetch('/api/settings/test-gitlab', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const body = await resp.json();
+                out.textContent = body.message || (body.ok ? 'Connected!' : 'Connection failed.');
+                out.className = body.ok ? 'status-text-ok' : 'status-text-fail';
+            } catch (err) {
+                out.textContent = `Test failed: ${err.message}`;
+                out.className = 'status-text-fail';
+            } finally {
+                testBtn.disabled = false;
+            }
+        });
+
+        wrap.appendChild(form);
+        wrap.appendChild(el('hr', 'settings-divider'));
+
+        // Personal GitLab PAT (browser-local ONLY)
+        wrap.appendChild(el('h3', 'settings-h3', 'Personal GitLab PAT (Browser-Only)'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Stored exclusively in this browser\'s localStorage — NEVER saved in shared server database tables. Prepared for reviewer write actions (Approve, Request changes, comments) in Phase 4.',
+        ));
+
+        const patGrid = el('div', 'form-grid-2');
+        const patInput = this.buildField(
+            patGrid,
+            'Personal Access Token (browser-only, api scope)',
+            'set-personal-pat',
+            'password',
+            loadPersonalPat(),
+            'glpat-... (kept only in this browser)',
+        );
+        patInput.classList.add('mono-sm');
+
+        const patActionWrap = el('div', 'field');
+        patActionWrap.appendChild(el('span', '', 'Browser Storage & Verification'));
+        const patBtns = el('div', 'settings-inline-actions');
+        const savePatBtn = el('button', 'btn btn-secondary btn-sm', 'Save in browser');
+        savePatBtn.type = 'button';
+        const verifyPatBtn = el('button', 'btn btn-secondary btn-sm', 'Verify PAT');
+        verifyPatBtn.type = 'button';
+        const clearPatBtn = el('button', 'btn btn-ghost btn-sm', 'Clear');
+        clearPatBtn.type = 'button';
+        patBtns.append(savePatBtn, verifyPatBtn, clearPatBtn);
+        patActionWrap.appendChild(patBtns);
+        patGrid.appendChild(patActionWrap);
+        wrap.appendChild(patGrid);
+
+        const patOut = el('div', 'muted-sm', loadPersonalPat() ? 'Personal PAT stored locally in this browser.' : 'No personal PAT saved in this browser.');
+        patOut.id = 'test-pat-out';
+        wrap.appendChild(patOut);
+
+        savePatBtn.addEventListener('click', () => {
+            savePersonalPat(patInput.value.trim());
+            patOut.textContent = patInput.value.trim()
+                ? 'Saved personal PAT to browser localStorage only.'
+                : 'Cleared personal PAT from browser localStorage.';
+            patOut.className = 'status-text-ok';
+            showToast('Updated browser-local personal PAT', 'info');
+        });
+        clearPatBtn.addEventListener('click', () => {
+            patInput.value = '';
+            savePersonalPat('');
+            patOut.textContent = 'Cleared personal PAT from browser localStorage.';
+            patOut.className = 'muted-sm';
+        });
+        verifyPatBtn.addEventListener('click', async () => {
+            const pat = patInput.value.trim();
+            if (!pat) {
+                patOut.textContent = 'Enter a personal PAT first.';
+                patOut.className = 'status-text-fail';
+                return;
+            }
+            savePersonalPat(pat);
+            verifyPatBtn.disabled = true;
+            patOut.textContent = 'Verifying PAT against GitLab /api/v4/user…';
+            patOut.className = 'muted-sm';
+            try {
+                const resp = await fetch('/api/settings/verify-pat', {
+                    method: 'POST',
+                    headers: { 'X-GitLab-Token': pat },
+                });
+                const body = await resp.json();
+                patOut.textContent = body.message || (body.ok ? 'Verified.' : 'Verification failed.');
+                patOut.className = body.ok ? 'status-text-ok' : 'status-text-fail';
+            } catch (err) {
+                patOut.textContent = `Verification failed: ${err.message}`;
+                patOut.className = 'status-text-fail';
+            } finally {
+                verifyPatBtn.disabled = false;
+            }
+        });
+
+        container.appendChild(wrap);
+    }
+
+    // --- Schedules (Cron) ---
+
+    async loadSchedules() {
+        try {
+            const resp = await fetch('/api/schedules');
+            if (!resp.ok) return;
+            const body = await resp.json();
+            this.schedules = Array.isArray(body.schedules) ? body.schedules : [];
+            const vpnFailed = this.schedules.find((j) => j.last_status === 'vpn_failed');
+            if (vpnFailed && !this.cronFailAlert) {
+                this.cronFailAlert = {
+                    job: `${vpnFailed.title} (${vpnFailed.cron_expression})`,
+                    time: vpnFailed.last_run_at || '',
+                    reason: vpnFailed.last_error || 'Scheduled cron could not run because VPN/GitLab was unreachable.',
+                    vpnDown: true,
+                };
+                this.renderSystemBanner();
+            }
+        } catch {
+            // Ignore offline errors
+        }
+    }
+
+    renderSettingsCron(container) {
+        const wrap = el('div', 'settings-section');
+
+        const vpnWarn = el('div', 'warn-callout');
+        vpnWarn.append(
+            el('strong', '', 'VPN Requirement Warning: '),
+            document.createTextNode(
+                'Scheduled cron jobs communicate directly with GitLab. Crons will NOT run when VPN is down, and online users will be notified automatically when a scheduled run fails due to VPN/GitLab unreachability.',
+            ),
+        );
+        wrap.appendChild(vpnWarn);
+
+        const jobs = this.schedules.length > 0 ? this.schedules : [
+            {
+                job_key: 'nightly_sync',
+                title: 'Nightly Open-MR Sync & Retention',
+                command: 'app:sync --refresh-open --notify-slack',
+                cron_expression: '0 3 * * *',
+                enabled: true,
+                last_status: null,
+                last_error: null,
+            },
+            {
+                job_key: 'rank_users',
+                title: 'Daily User Ranking',
+                command: 'app:rank-users',
+                cron_expression: '33 4 * * *',
+                enabled: true,
+                last_status: null,
+                last_error: null,
+            },
+        ];
+
+        const presetsByJob = {
+            nightly_sync: ['0 3 * * *', '0 3 * * 1-5', '0 */6 * * *'],
+            rank_users: ['33 4 * * *', '0 5 * * 1-5', '15 2 * * 1'],
+        };
+
+        for (const job of jobs) {
+            const card = el('div', 'cron-card');
+            card.dataset.jobKey = job.job_key;
+
+            const head = el('div', 'cron-card-head');
+            const titleBox = el('div', '');
+            titleBox.append(
+                el('strong', '', job.title),
+                el('div', 'mono-sm muted-sm', `php bin/console ${job.command}`),
+            );
+            const enLabel = el('label', 'mini-check');
+            const enCb = document.createElement('input');
+            enCb.type = 'checkbox';
+            enCb.checked = Boolean(job.enabled);
+            enLabel.append(enCb, document.createTextNode('Enabled'));
+            head.append(titleBox, enLabel);
+
+            const inputRow = el('div', 'cron-input-row');
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'text-input mono-lg cron-expr-input';
+            input.value = job.cron_expression;
+            input.setAttribute('aria-label', `${job.title} cron expression`);
+
+            const saveBtn = el('button', 'btn btn-primary btn-sm cron-save-btn', 'Save');
+            saveBtn.type = 'button';
+
+            const presetsWrap = el('div', 'cron-presets');
+            for (const preset of presetsByJob[job.job_key] || []) {
+                const pBtn = el('button', 'btn btn-ghost btn-xs mono-sm', preset);
+                pBtn.type = 'button';
+                pBtn.addEventListener('click', () => {
+                    input.value = preset;
+                    input.dispatchEvent(new Event('input'));
+                });
+                presetsWrap.appendChild(pBtn);
+            }
+            inputRow.append(input, saveBtn, presetsWrap);
+
+            const humanBox = el('div', 'cron-human-box');
+            const saveFeedback = el('div', 'muted-xs', '');
+
+            const updateHuman = () => {
+                const res = describeCron(input.value);
+                humanBox.classList.toggle('is-invalid', !res.valid);
+                saveBtn.disabled = !res.valid;
+                humanBox.textContent = '';
+                humanBox.appendChild(el('div', 'cron-human-phrase', res.text));
+                if (res.valid && res.nextRun) {
+                    humanBox.appendChild(el('div', 'cron-next-run mono-sm', `Next scheduled run: ${res.nextRun}`));
+                }
+            };
+            input.addEventListener('input', updateHuman);
+            updateHuman();
+
+            const persistJob = async () => {
+                const res = describeCron(input.value);
+                if (!res.valid) return;
+                saveBtn.disabled = true;
+                try {
+                    const resp = await fetch(`/api/schedules/${encodeURIComponent(job.job_key)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            cron_expression: input.value.trim(),
+                            enabled: enCb.checked,
+                        }),
+                    });
+                    const body = await resp.json();
+                    if (!resp.ok) {
+                        throw new Error(body.error || `HTTP ${resp.status}`);
+                    }
+                    Object.assign(job, body.schedule);
+                    saveFeedback.textContent = 'Saved live to database (no container restart needed).';
+                    saveFeedback.className = 'status-text-ok';
+                    showToast(`Updated ${job.title} schedule`, 'ok');
+                } catch (err) {
+                    saveFeedback.textContent = `Failed to save: ${err.message}`;
+                    saveFeedback.className = 'status-text-fail';
+                } finally {
+                    saveBtn.disabled = false;
+                }
+            };
+
+            saveBtn.addEventListener('click', persistJob);
+            enCb.addEventListener('change', persistJob);
+
+            card.append(head, inputRow, humanBox);
+            if (job.last_status) {
+                const statusLine = el(
+                    'div',
+                    `muted-xs cron-last-run ${job.last_status === 'vpn_failed' ? 'status-text-fail' : ''}`,
+                    `Last run: ${job.last_status}${job.last_run_at ? ` at ${job.last_run_at}` : ''}${job.last_error ? ` — ${job.last_error}` : ''}`,
+                );
+                card.appendChild(statusLine);
+            }
+            card.appendChild(saveFeedback);
+            wrap.appendChild(card);
+        }
+
+        container.appendChild(wrap);
+    }
+
+    // --- Theme & Gaussian Lightness Sliders ---
+
+    renderSettingsTheme(container) {
+        const wrap = el('div', 'settings-section');
+
+        const headRow = el('div', 'theme-top-row');
+        headRow.appendChild(el('h3', 'settings-h3', 'Theme Presets'));
+        const resetBtn = el('button', 'btn btn-ghost btn-xs', 'Reset to Darcula default');
+        resetBtn.type = 'button';
+        resetBtn.id = 'btn-theme-reset';
+        resetBtn.addEventListener('click', () => {
+            const tokens = { ...THEME_PRESETS.darcula.tokens };
+            this.theme = { preset: 'darcula', tokens, baseHsl: buildBaseHsl(tokens) };
+            applyThemeTokens(this.theme.tokens);
+            saveThemeState(this.theme);
+            this.onThemeChanged(this.theme.tokens);
+            this.renderSettingsModal();
+            showToast('Restored Darcula default theme', 'info');
+        });
+        headRow.appendChild(resetBtn);
+        wrap.appendChild(headRow);
+
+        const presetGrid = el('div', 'preset-grid');
+        for (const [key, preset] of Object.entries(THEME_PRESETS)) {
+            const btn = el('button', `preset-card ${this.theme.preset === key ? 'is-active' : ''}`);
+            btn.type = 'button';
+            btn.dataset.preset = key;
+            const swatches = el('div', 'preset-swatches');
+            for (const tk of ['--bg', '--panel', '--text', '--accent', '--ok', '--fail', '--warn']) {
+                const sw = el('span', 'swatch-dot');
+                sw.style.background = preset.tokens[tk];
+                swatches.appendChild(sw);
+            }
+            btn.append(
+                swatches,
+                el('div', 'preset-name', preset.name),
+                el('div', 'preset-sub', preset.subtitle),
+            );
+            btn.addEventListener('click', () => {
+                const tokens = { ...preset.tokens };
+                this.theme = { preset: key, tokens, baseHsl: buildBaseHsl(tokens) };
+                applyThemeTokens(this.theme.tokens);
+                saveThemeState(this.theme);
+                this.onThemeChanged(this.theme.tokens);
+                this.renderSettingsModal();
+            });
+            presetGrid.appendChild(btn);
+        }
+        wrap.appendChild(presetGrid);
+
+        wrap.appendChild(el('h3', 'settings-h3', 'Gaussian Lightness Sliders (Fine Extremes, Coarse Mid-Tones)'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Each bell curve visualizes sensitivity dL/du from pure black (left) to pure white (right). Dragging near extremes gives ultra-fine control for dark surfaces and highlights.',
+        ));
+
+        const slidersGrid = el('div', 'gaussian-grid');
+        const canvasDrawers = [];
+
+        for (const meta of TOKEN_META) {
+            const currentHex = this.theme.tokens[meta.key];
+            const base = this.theme.baseHsl[meta.key] || hexToHsl(currentHex);
+            const currentL = hexToHsl(currentHex).l;
+            const initialU = lightnessToSlider(currentL);
+
+            const card = el('div', 'gaussian-card');
+            card.dataset.tokenKey = meta.key;
+
+            const top = el('div', 'gaussian-card-head');
+            const swatch = el('span', 'token-swatch');
+            swatch.style.background = currentHex;
+            const hexReadout = el('span', 'mono-sm token-hex', currentHex.toUpperCase());
+            const lReadout = el('span', 'muted-xs mono-sm', `L=${Math.round(currentL * 100)}%`);
+            const titleCol = el('div', 'gaussian-title-col');
+            titleCol.append(el('strong', '', meta.label), el('span', 'mono-xs muted-sm', meta.key));
+            top.append(swatch, titleCol, lReadout, hexReadout);
+
+            const curveCanvas = document.createElement('canvas');
+            curveCanvas.className = 'gaussian-canvas';
+            curveCanvas.height = 44;
+
+            const range = document.createElement('input');
+            range.type = 'range';
+            range.className = 'gaussian-range';
+            range.dataset.token = meta.key;
+            range.min = '0';
+            range.max = '1000';
+            range.step = '1';
+            range.value = String(Math.round(initialU * 1000));
+            range.setAttribute('aria-label', `${meta.label} Gaussian lightness slider`);
+
+            const midHex = hslToHex(base.h, base.s, 0.5);
+            range.style.background = `linear-gradient(90deg, #000000 0%, ${hslToHex(base.h, base.s, 0.12)} 25%, ${midHex} 50%, ${hslToHex(base.h, base.s, 0.88)} 75%, #ffffff 100%)`;
+
+            const redraw = (uVal, hexVal) => {
+                drawGaussianCurve(curveCanvas, uVal, hexVal, this.theme.tokens['--accent']);
+            };
+
+            range.addEventListener('input', () => {
+                const u = Number(range.value) / 1000;
+                const mappedL = sliderToLightness(u);
+                const nextHex = hslToHex(base.h, base.s, mappedL);
+                this.theme.tokens[meta.key] = nextHex;
+                this.theme.preset = 'custom';
+                applyThemeTokens(this.theme.tokens);
+                saveThemeState(this.theme);
+                this.onThemeChanged(this.theme.tokens);
+
+                swatch.style.background = nextHex;
+                hexReadout.textContent = nextHex.toUpperCase();
+                lReadout.textContent = `L=${Math.round(mappedL * 100)}%`;
+                redraw(u, nextHex);
+            });
+
+            const ends = el('div', 'gaussian-ends muted-xs');
+            ends.append(
+                el('span', '', 'Black (fine)'),
+                el('span', '', 'Mid-tone (fast)'),
+                el('span', '', 'White (fine)'),
+            );
+
+            card.append(top, curveCanvas, range, ends);
+            slidersGrid.appendChild(card);
+            canvasDrawers.push(() => redraw(Number(range.value) / 1000, this.theme.tokens[meta.key]));
+        }
+
+        wrap.appendChild(slidersGrid);
+        container.appendChild(wrap);
+        requestAnimationFrame(() => canvasDrawers.forEach((fn) => fn()));
+    }
+
+    // --- Toggl & Templates (Browser-Local Prep for Phase 4) ---
+
+    renderSettingsToggl(container) {
+        const wrap = el('div', 'settings-section');
+        wrap.appendChild(el('h3', 'settings-h3', 'Toggl Track Integration (Browser-Only)'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Stored exclusively in this browser\'s localStorage (never sent to shared server storage). Ready for Phase 4 CR Viewer automatic review timers & max(15 min, ceil(elapsed)) logging.',
+        ));
+
+        const grid = el('div', 'form-grid-2');
+        const tokInput = this.buildField(grid, 'Personal Toggl API Token', 'tgl-token', 'password', this.togglConfig.token, 'Toggl API token');
+        tokInput.classList.add('mono-sm');
+        const wsInput = this.buildField(grid, 'Default Workspace', 'tgl-ws', 'text', this.togglConfig.workspace, 'Workspace name or ID');
+        const projInput = this.buildField(grid, 'Default Project', 'tgl-proj', 'text', this.togglConfig.defaultProject, 'cr');
+        const tagsInput = this.buildField(grid, 'Default Tags', 'tgl-tags', 'text', this.togglConfig.defaultTags, 'code-review');
+        wrap.appendChild(grid);
+
+        const bindCfg = (input, key) => {
+            input.addEventListener('change', () => {
+                this.togglConfig[key] = input.value.trim();
+                saveTogglConfig(this.togglConfig);
+                showToast('Saved browser-local Toggl setting', 'info');
+            });
+        };
+        bindCfg(tokInput, 'token');
+        bindCfg(wsInput, 'workspace');
+        bindCfg(projInput, 'defaultProject');
+        bindCfg(tagsInput, 'defaultTags');
+
+        wrap.appendChild(el('hr', 'settings-divider'));
+        wrap.appendChild(el('h3', 'settings-h3', 'Reusable Toggl Entry Templates'));
+        wrap.appendChild(el('p', 'muted-sm', 'Supported placeholders: {jira}, {mr_iid}, {mr_title}, {project}, {extra}'));
+
+        const tplList = el('div', 'tpl-list');
+        for (const tpl of this.togglConfig.templates) {
+            const row = el('div', 'tpl-row');
+            const info = el('div', 'tpl-row-info');
+            info.append(
+                el('strong', '', tpl.name),
+                el('span', 'pill-micro', tpl.project),
+                el('div', 'mono-sm muted-sm', `${tpl.description} · tags: ${tpl.tags || 'none'}`),
+            );
+            row.appendChild(info);
+            if (this.togglConfig.templates.length > 1) {
+                const del = el('button', 'btn btn-ghost btn-xs', 'Remove');
+                del.type = 'button';
+                del.addEventListener('click', () => {
+                    this.togglConfig.templates = this.togglConfig.templates.filter((t) => t.id !== tpl.id);
+                    saveTogglConfig(this.togglConfig);
+                    this.renderSettingsModal();
+                });
+                row.appendChild(del);
+            }
+            tplList.appendChild(row);
+        }
+        wrap.appendChild(tplList);
+
+        const addForm = el('form', 'tpl-add-form');
+        const nameIn = el('input', 'text-input');
+        nameIn.type = 'text';
+        nameIn.placeholder = 'Template name (e.g. Hotfix CR)';
+        nameIn.required = true;
+        const projIn = el('input', 'text-input');
+        projIn.type = 'text';
+        projIn.placeholder = 'Project (e.g. cr)';
+        projIn.required = true;
+        const descIn = el('input', 'text-input mono-sm');
+        descIn.type = 'text';
+        descIn.placeholder = 'Pattern (e.g. {jira} {extra})';
+        descIn.required = true;
+        const tagsIn = el('input', 'text-input');
+        tagsIn.type = 'text';
+        tagsIn.placeholder = 'Tags (comma-separated)';
+        const addBtn = el('button', 'btn btn-primary btn-sm', 'Add template');
+        addBtn.type = 'submit';
+        addForm.append(nameIn, projIn, descIn, tagsIn, addBtn);
+        addForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            this.togglConfig.templates.push({
+                id: `tpl-${Date.now()}`,
+                name: nameIn.value.trim(),
+                project: projIn.value.trim(),
+                description: descIn.value.trim(),
+                tags: tagsIn.value.trim(),
+            });
+            saveTogglConfig(this.togglConfig);
+            this.renderSettingsModal();
+            showToast('Added Toggl entry template', 'ok');
+        });
+        wrap.appendChild(addForm);
+
+        container.appendChild(wrap);
+    }
+
+    // --- Shared Column Requests ---
+
+    async loadColumnRequests() {
+        try {
+            const resp = await fetch('/api/column-requests');
+            if (!resp.ok) return;
+            const body = await resp.json();
+            this.colRequests = Array.isArray(body.requests) ? body.requests : [];
+            this.renderColRequestBadge();
+            const pop = document.getElementById('col-req-popover');
+            if (pop && !pop.hidden) {
+                this.renderColRequestsPopover();
+            }
+        } catch {
+            // Ignore offline errors
+        }
+    }
+
+    async submitColumnRequest() {
+        const nameEl = document.getElementById('col-req-name');
+        const descEl = document.getElementById('col-req-desc');
+        const byEl = document.getElementById('col-req-by');
+        if (!nameEl || !descEl) return;
+
+        try {
+            const resp = await fetch('/api/column-requests', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    column_name: nameEl.value.trim(),
+                    description: descEl.value.trim(),
+                    requested_by: byEl ? byEl.value.trim() : '',
+                }),
+            });
+            if (!resp.ok) {
+                const err = await resp.json().catch(() => ({}));
+                throw new Error(err.error || `HTTP ${resp.status}`);
+            }
+            nameEl.value = '';
+            descEl.value = '';
+            this.closeColumnRequestModal();
+            await this.loadColumnRequests();
+            showToast('Column request submitted for all team members', 'ok');
+        } catch (err) {
+            showToast(`Could not submit column request: ${err.message}`, 'fail');
+        }
+    }
+
+    renderColRequestBadge() {
+        const openReqs = this.colRequests.filter((r) => r.status === 'open');
+        const wrap = document.getElementById('col-req-badge-wrap');
+        const countEl = document.getElementById('col-req-count');
+        const pluralEl = document.getElementById('col-req-plural');
+        if (!wrap || !countEl) return;
+        wrap.hidden = openReqs.length === 0;
+        countEl.textContent = String(openReqs.length);
+        if (pluralEl) {
+            pluralEl.textContent = openReqs.length === 1 ? '' : 's';
+        }
+    }
+
+    renderColRequestsPopover() {
+        const pop = document.getElementById('col-req-popover');
+        if (!pop) return;
+        pop.textContent = '';
+
+        const openReqs = this.colRequests.filter((r) => r.status === 'open');
+        const head = el('div', 'pop-head');
+        head.appendChild(el('strong', '', `Shared Column Requests (${openReqs.length})`));
+        pop.appendChild(head);
+
+        if (openReqs.length === 0) {
+            pop.appendChild(el('div', 'muted-sm pop-empty', 'No pending column requests.'));
+            return;
+        }
+
+        for (const req of openReqs) {
+            const card = el('div', 'col-req-item');
+            card.append(
+                el('div', 'col-req-title', req.column_name),
+                el('div', 'col-req-desc', req.description),
+                el('div', 'col-req-meta', `${req.requested_by ? `Requested by ${req.requested_by}` : 'Team request'}${req.created_at ? ` · ${req.created_at}` : ''}`),
+            );
+            const actions = el('div', 'col-req-actions');
+
+            const resolveBtn = el('button', 'btn btn-success btn-xs', 'Mark resolved');
+            resolveBtn.type = 'button';
+            resolveBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await this.updateColumnRequest(req.id, 'resolved');
+            });
+
+            const dismissBtn = el('button', 'btn btn-ghost btn-xs', 'Dismiss');
+            dismissBtn.type = 'button';
+            dismissBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await this.deleteColumnRequest(req.id);
+            });
+
+            actions.append(resolveBtn, dismissBtn);
+            card.appendChild(actions);
+            pop.appendChild(card);
+        }
+    }
+
+    async updateColumnRequest(id, status) {
+        try {
+            const resp = await fetch(`/api/column-requests/${encodeURIComponent(String(id))}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status }),
+            });
+            if (resp.ok) {
+                await this.loadColumnRequests();
+                showToast(`Marked column request as ${status}`, 'ok');
+            }
+        } catch {
+            // Ignore network errors
+        }
+    }
+
+    async deleteColumnRequest(id) {
+        try {
+            const resp = await fetch(`/api/column-requests/${encodeURIComponent(String(id))}`, {
+                method: 'DELETE',
+            });
+            if (resp.ok) {
+                await this.loadColumnRequests();
+                showToast('Dismissed column request', 'info');
+            }
+        } catch {
+            // Ignore network errors
+        }
+    }
+
+    // --- VPN Down / GitLab Healthcheck ---
+
+    async checkHealth(force = false) {
+        try {
+            const resp = force
+                ? await fetch('/api/health/gitlab/retry', { method: 'POST' })
+                : await fetch('/api/health/gitlab');
+            if (!resp.ok) return;
+            const health = await resp.json();
+            this.applyHealthState(health);
+        } catch {
+            // Browser-to-dashboard network hiccup: don't spuriously show GitLab VPN modal
+        }
+    }
+
+    applyHealthState(health) {
+        const modal = document.getElementById('vpn-modal');
+        const wasDown = this.vpnDown;
+
+        // 401/403 auth errors NEVER trigger the VPN-down popup.
+        if (health.auth_error) {
+            this.vpnDown = false;
+            if (modal) modal.hidden = true;
+            this.authBannerError = health.error || 'GitLab authentication error (401/403). Update your sync token in Settings.';
+            this.renderSystemBanner();
+            return;
+        }
+
+        this.authBannerError = null;
+
+        if (health.vpn_down) {
+            this.vpnDown = true;
+            if (modal) {
+                const urlNode = document.getElementById('vpn-gitlab-url');
+                const detailNode = document.getElementById('vpn-error-detail');
+                const checkedNode = document.getElementById('vpn-checked-at');
+                const probeStatus = document.getElementById('vpn-probe-status');
+                if (urlNode) urlNode.textContent = health.gitlab_url || 'GitLab';
+                if (detailNode) detailNode.textContent = health.error || 'Network / DNS / timeout / 5xx error.';
+                if (checkedNode) checkedNode.textContent = health.checked_at ? `Last check: ${health.checked_at}` : '';
+                if (probeStatus) {
+                    probeStatus.textContent = 'Checking every 30s while online. This dialog closes automatically once connectivity recovers.';
+                }
+                const settingsModal = document.getElementById('settings-modal');
+                // Never cover Settings while the user is actively editing URL/credentials.
+                if (!settingsModal || settingsModal.hidden) {
+                    modal.hidden = false;
+                }
+            }
+        } else {
+            this.vpnDown = false;
+            if (modal && !modal.hidden) {
+                modal.hidden = true;
+                if (wasDown) {
+                    showToast('GitLab connectivity restored — VPN dialog closed.', 'ok');
+                }
+            }
+        }
+
+        this.renderSystemBanner();
+    }
+
+    renderSystemBanner() {
+        const slot = document.getElementById('system-banner-slot');
+        if (!slot) return;
+        slot.textContent = '';
+
+        if (!this.cronFailAlert && !this.authBannerError) {
+            slot.hidden = true;
+            return;
+        }
+
+        slot.hidden = false;
+        if (this.authBannerError) {
+            const bar = el('div', 'sys-alert-bar sys-alert-warn');
+            const msg = el('div', 'sys-alert-text');
+            msg.append(
+                el('strong', '', 'GitLab auth/permission error: '),
+                document.createTextNode(this.authBannerError),
+            );
+            const openSettings = el('button', 'btn btn-secondary btn-xs', 'Open Settings');
+            openSettings.type = 'button';
+            openSettings.addEventListener('click', () => this.openSettingsModal('gitlab', false));
+            const dismiss = el('button', 'btn btn-ghost btn-xs', 'Dismiss');
+            dismiss.type = 'button';
+            dismiss.addEventListener('click', () => {
+                this.authBannerError = null;
+                this.renderSystemBanner();
+            });
+            bar.append(msg, openSettings, dismiss);
+            slot.appendChild(bar);
+        }
+
+        if (this.cronFailAlert) {
+            const alert = this.cronFailAlert;
+            const bar = el('div', 'sys-alert-bar');
+            const msg = el('div', 'sys-alert-text');
+            msg.append(
+                el('strong', '', `Scheduled cron failed (${alert.job}${alert.time ? ` · ${alert.time}` : ''}): `),
+                document.createTextNode(alert.reason),
+            );
+            const retryBtn = el('button', 'btn btn-secondary btn-xs', 'Run sync now');
+            retryBtn.type = 'button';
+            retryBtn.addEventListener('click', () => {
+                this.cronFailAlert = null;
+                this.renderSystemBanner();
+                this.onTriggerRefresh('incremental');
+            });
+            const dismissBtn = el('button', 'btn btn-ghost btn-xs', 'Dismiss');
+            dismissBtn.type = 'button';
+            dismissBtn.addEventListener('click', () => {
+                this.cronFailAlert = null;
+                this.renderSystemBanner();
+            });
+            bar.append(msg, retryBtn, dismissBtn);
+            slot.appendChild(bar);
+        }
+    }
+
+    buildField(parent, labelText, id, type, value, placeholder) {
+        const label = el('label', 'field');
+        label.appendChild(el('span', '', labelText));
+        const input = document.createElement('input');
+        input.id = id;
+        input.type = type;
+        input.className = 'text-input';
+        input.value = value;
+        if (placeholder) input.placeholder = placeholder;
+        label.appendChild(input);
+        parent.appendChild(label);
+        return input;
+    }
+}
