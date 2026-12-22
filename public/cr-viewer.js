@@ -200,6 +200,7 @@ export class CrViewerController {
         this.cache = new DiffBlockCache();
         this.mr = null;
         this.openToken = 0;
+        this.diffToken = 0;
 
         this.prefs = loadViewerPrefs();
         this.diffMode = this.prefs.defaultDiffMode || 'commits';
@@ -274,6 +275,7 @@ export class CrViewerController {
         }
 
         const token = ++this.openToken;
+        const diffToken = ++this.diffToken;
         this.mr = mr;
         this.prefs = loadViewerPrefs();
         this.diffMode = this.prefs.defaultDiffMode || 'commits';
@@ -307,7 +309,7 @@ export class CrViewerController {
             this.loadCheckpointFromServer(mr, token),
             this.loadCoverage(mr, token),
             this.loadDiscussions(mr, token),
-            this.loadDiffManifestAndStream(mr, token),
+            this.loadDiffManifestAndStream(mr, diffToken),
         ]);
 
         if (token !== this.openToken || !this.mr) return;
@@ -340,6 +342,7 @@ export class CrViewerController {
         if (!this.mr) return;
         await this.persistCheckpointImmediate();
         this.openToken++;
+        this.diffToken++;
         if (this.virtualRaf !== null) {
             cancelAnimationFrame(this.virtualRaf);
             this.virtualRaf = null;
@@ -380,7 +383,7 @@ export class CrViewerController {
     async loadDiffManifestAndStream(mr, token) {
         const cacheKey = this.diffCacheKey(mr.id, mr.head_sha, this.diffMode);
         const cached = await this.cache.get(cacheKey);
-        if (token !== this.openToken) return;
+        if (token !== this.diffToken) return;
 
         if (cached && cached.manifest && cached.complete && cached.filesByKey) {
             this.manifest = cached.manifest;
@@ -422,7 +425,7 @@ export class CrViewerController {
             );
             body = await resp.json().catch(() => ({}));
         } catch (err) {
-            if (token !== this.openToken) return;
+            if (token !== this.diffToken) return;
             this.diffState = {
                 ...this.diffState,
                 loading: false,
@@ -432,7 +435,7 @@ export class CrViewerController {
             return;
         }
 
-        if (token !== this.openToken) return;
+        if (token !== this.diffToken) return;
         if (!resp.ok) {
             this.diffState = {
                 ...this.diffState,
@@ -500,7 +503,7 @@ export class CrViewerController {
     }
 
     async pumpFetchQueue(token) {
-        if (this.fetchLoopRunning || token !== this.openToken || !this.mr || !this.manifest) {
+        if (this.fetchLoopRunning || token !== this.diffToken || !this.mr || !this.manifest) {
             return;
         }
         this.fetchLoopRunning = true;
@@ -509,7 +512,7 @@ export class CrViewerController {
         const patterns = (this.prefs.testPatterns || []).join(',');
 
         try {
-            while (token === this.openToken && this.mr && this.mr.id === mr.id && this.diffMode === mode) {
+            while (token === this.diffToken && this.mr && this.mr.id === mr.id && this.diffMode === mode) {
                 const batch = pickNextFetchBatch(
                     this.virtualItems,
                     this.fileDiffCache,
@@ -536,7 +539,7 @@ export class CrViewerController {
                 // Gentle yield for background preloads so scroll & input stay 60fps
                 if (!batch.isPriority) {
                     await new Promise((resolve) => setTimeout(resolve, 45));
-                    if (token !== this.openToken || this.diffMode !== mode) break;
+                    if (token !== this.diffToken || this.diffMode !== mode) break;
                 }
 
                 for (const item of batch.items) {
@@ -569,7 +572,7 @@ export class CrViewerController {
                     fetched = null;
                 }
 
-                if (token !== this.openToken || this.diffMode !== mode) {
+                if (token !== this.diffToken || this.diffMode !== mode) {
                     break;
                 }
 
@@ -993,10 +996,10 @@ export class CrViewerController {
             if (this.diffMode === nextMode) return;
             this.diffMode = nextMode;
             this.prefs = saveViewerPrefs({ ...this.prefs, defaultDiffMode: nextMode });
-            const token = ++this.openToken;
+            const diffToken = ++this.diffToken;
             this.resetDiffRuntimeState(this.mr);
             this.render();
-            await this.loadDiffManifestAndStream(this.mr, token);
+            await this.loadDiffManifestAndStream(this.mr, diffToken);
         };
         btnCommits.addEventListener('click', () => switchMode('commits'));
         btnSquash.addEventListener('click', () => switchMode('squashed'));
@@ -1527,7 +1530,7 @@ export class CrViewerController {
         }
 
         if (addedPriority && this.diffState && !this.diffState.complete) {
-            this.pumpFetchQueue(this.openToken);
+            this.pumpFetchQueue(this.diffToken);
         }
         this.syncMinimapViewport();
     }
@@ -2445,7 +2448,7 @@ export class CrViewerController {
         this.activeFileIndex = idx;
         if (!this.fileDiffCache.has(target.key)) {
             this.priorityKeys.add(target.key);
-            this.pumpFetchQueue(this.openToken);
+            this.pumpFetchQueue(this.diffToken);
         }
         scroller.scrollTop = Math.max(0, target.cardEl.offsetTop - 72);
         this.updateVirtualWindow();
