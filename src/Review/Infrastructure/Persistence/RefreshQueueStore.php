@@ -24,25 +24,38 @@ use function usort;
  */
 final class RefreshQueueStore
 {
+    public const MODE_INCREMENTAL = 'incremental';
+    public const MODE_FULL = 'full';
+
     public function __construct(private readonly Connection $connection)
     {
     }
 
     /**
-     * @return array{accepted: bool, reason: null|string}
+     * @return array{accepted: bool, reason: null|string, mode: string}
      */
-    public function requestCycle(int $now, null|int $userId): array
+    public function requestCycle(int $now, null|int $userId, string $mode = self::MODE_INCREMENTAL): array
     {
+        $normalizedMode = $mode === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
+
         if ($this->isActive()) {
             $this->setState('refresh_active_user', $userId === null ? '' : (string) $userId);
+            if ($normalizedMode === self::MODE_FULL && $this->activeMode() !== self::MODE_FULL) {
+                // Queue a full refresh right behind the active incremental cycle
+                // so a user clicking "Full refresh" during an incremental run still gets it.
+                $this->setState('refresh_requested', '1');
+                $this->setState('refresh_requested_user', $userId === null ? '' : (string) $userId);
+                $this->setState('refresh_requested_mode', self::MODE_FULL);
+            }
 
-            return ['accepted' => true, 'reason' => 'merged'];
+            return ['accepted' => true, 'reason' => 'merged', 'mode' => $normalizedMode];
         }
 
         $this->setState('refresh_requested', '1');
         $this->setState('refresh_requested_user', $userId === null ? '' : (string) $userId);
+        $this->setState('refresh_requested_mode', $normalizedMode);
 
-        return ['accepted' => true, 'reason' => 'queued'];
+        return ['accepted' => true, 'reason' => 'queued', 'mode' => $normalizedMode];
     }
 
     public function hasPendingRequest(): bool
@@ -57,10 +70,18 @@ final class RefreshQueueStore
         return $value === null || $value === '' ? null : (int) $value;
     }
 
+    public function pendingMode(): string
+    {
+        $value = $this->getState('refresh_requested_mode');
+
+        return $value === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
+    }
+
     public function clearPending(): void
     {
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested_user'");
+        $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested_mode'");
     }
 
     public function isActive(): bool
@@ -75,14 +96,23 @@ final class RefreshQueueStore
         return $value === null || $value === '' ? null : (int) $value;
     }
 
+    public function activeMode(): string
+    {
+        $value = $this->getState('refresh_active_mode');
+
+        return $value === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
+    }
+
     /**
      * Starts a cycle: wipes the previous cycle's rows and marks it active.
      */
-    public function beginCycle(int $now, null|int $userId): void
+    public function beginCycle(int $now, null|int $userId, string $mode = self::MODE_INCREMENTAL): void
     {
+        $normalizedMode = $mode === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
         $this->connection->executeStatement('DELETE FROM refresh_queue');
         $this->setState('refresh_active', '1');
         $this->setState('refresh_active_user', $userId === null ? '' : (string) $userId);
+        $this->setState('refresh_active_mode', $normalizedMode);
         $this->setState('refresh_cycle_started_at', (string) $now);
     }
 
@@ -211,10 +241,11 @@ final class RefreshQueueStore
     {
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active_user'");
+        $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active_mode'");
     }
 
     /**
-     * @return array{active: bool, total: int, done: int}
+     * @return array{active: bool, total: int, done: int, mode: string}
      */
     public function status(): array
     {
@@ -222,6 +253,7 @@ final class RefreshQueueStore
             'active' => $this->isActive(),
             'total' => $this->totalCount(),
             'done' => $this->doneCount(),
+            'mode' => $this->isActive() ? $this->activeMode() : self::MODE_INCREMENTAL,
         ];
     }
 

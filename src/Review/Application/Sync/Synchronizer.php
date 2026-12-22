@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Review\Application\Sync;
 
 use App\Config\AppConfig;
+use App\Config\RuntimeConfig;
 use App\Review\Domain\Approval\ApprovalRepository;
 use App\Review\Domain\Commit\CommitRepository;
 use App\Review\Domain\Discussion\DiscussionRepository;
@@ -59,6 +60,7 @@ final class Synchronizer
         private readonly SyncStateStore $syncState,
         private readonly Connection $connection,
         private readonly AppConfig $config,
+        private readonly null|RuntimeConfig $runtimeConfig = null,
     ) {
     }
 
@@ -157,8 +159,8 @@ final class Synchronizer
                 $this->config->retentionDays,
             ));
             $mrs = $this->mergeAndDedup(
-                $this->client->groupMergeRequests($this->config->gitlabGroup, ['state' => 'opened']),
-                $this->client->groupMergeRequests($this->config->gitlabGroup, [
+                $this->client->groupMergeRequests($this->gitlabGroup(), ['state' => 'opened']),
+                $this->client->groupMergeRequests($this->gitlabGroup(), [
                     'state' => 'merged',
                     'updated_after' => gmdate(DATE_ATOM, $window),
                 ]),
@@ -215,7 +217,7 @@ final class Synchronizer
             $lastSync = $this->lastSync();
             $updatedAfter = $lastSync === null ? $now - 3600 : $lastSync - 60;
             $this->report(sprintf('Fetching MRs updated since %s...', gmdate(DATE_ATOM, $updatedAfter)));
-            $mrs = $this->client->groupMergeRequests($this->config->gitlabGroup, [
+            $mrs = $this->client->groupMergeRequests($this->gitlabGroup(), [
                 'state' => 'all',
                 'updated_after' => gmdate(DATE_ATOM, $updatedAfter),
             ]);
@@ -285,7 +287,7 @@ final class Synchronizer
             $this->report(sprintf('  %d project(s).', count($projectsById)));
 
             $this->report('Fetching open merge requests...');
-            $mrs = $this->client->groupMergeRequests($this->config->gitlabGroup, ['state' => 'opened']);
+            $mrs = $this->client->groupMergeRequests($this->gitlabGroup(), ['state' => 'opened']);
             $total = count($mrs);
             $this->report(sprintf('  %d open MR(s); syncing sub-resources...', $total));
 
@@ -310,7 +312,7 @@ final class Synchronizer
             $window = $now - ($this->config->retentionDays * 86400);
             $corrected = 0;
             foreach (
-                $this->client->groupMergeRequests($this->config->gitlabGroup, [
+                $this->client->groupMergeRequests($this->gitlabGroup(), [
                     'state' => 'merged',
                     'updated_after' => gmdate(DATE_ATOM, $window),
                 ]) as $mr
@@ -504,6 +506,65 @@ final class Synchronizer
             'has_conflicts' => $this->boolValue($mr, 'has_conflicts') ? 1 : 0,
             'labels' => $this->labelsJson($mr),
         ]);
+    }
+
+    /**
+     * @return array<int, string> project id => path, filtered to GITLAB_PROJECTS.
+     */
+    public function fetchProjects(): array
+    {
+        $allowed = $this->gitlabProjects();
+        $projectsById = [];
+
+        foreach ($this->client->groupProjects($this->gitlabGroup()) as $project) {
+            if (!is_array($project)) {
+                continue;
+            }
+            $id = $this->intValue($project, 'id');
+            $path = $this->stringValue($project, 'path_with_namespace');
+            if ($id === 0 || $path === '') {
+                continue;
+            }
+            if ($allowed !== [] && !in_array($path, $allowed, true)) {
+                continue;
+            }
+
+            $projectsById[$id] = $path;
+            $this->projects->upsert([
+                'id' => $id,
+                'path_with_namespace' => $path,
+                'name' => $this->stringValue($project, 'name'),
+                'avatar_url' => $this->nullableStringValue($project, 'avatar_url'),
+            ]);
+        }
+
+        return $projectsById;
+    }
+
+    /**
+     * Drop every cached MR whose id is not in the fetched set. After a full
+     * backfill the fetched set is authoritative for which MRs are open or
+     * recently merged, so anything missing has been closed or merged out of the
+     * retention window and should not linger in the cache.
+     *
+     * @param array<int, true> $fetchedIds
+     */
+    public function reconcileMrs(array $fetchedIds): int
+    {
+        $deleted = 0;
+        foreach ($this->mergeRequests->allIds() as $id) {
+            if (!array_key_exists($id, $fetchedIds)) {
+                $this->deleteMergeRequest($id);
+                $deleted++;
+            }
+        }
+
+        return $deleted;
+    }
+
+    public function markLastSync(int $now): void
+    {
+        $this->syncState->set('last_sync', (string) $now);
     }
 
     /**
@@ -802,39 +863,6 @@ final class Synchronizer
     }
 
     /**
-     * @return array<int, string> project id => path, filtered to GITLAB_PROJECTS.
-     */
-    private function fetchProjects(): array
-    {
-        $allowed = $this->config->gitlabProjects;
-        $projectsById = [];
-
-        foreach ($this->client->groupProjects($this->config->gitlabGroup) as $project) {
-            if (!is_array($project)) {
-                continue;
-            }
-            $id = $this->intValue($project, 'id');
-            $path = $this->stringValue($project, 'path_with_namespace');
-            if ($id === 0 || $path === '') {
-                continue;
-            }
-            if ($allowed !== [] && !in_array($path, $allowed, true)) {
-                continue;
-            }
-
-            $projectsById[$id] = $path;
-            $this->projects->upsert([
-                'id' => $id,
-                'path_with_namespace' => $path,
-                'name' => $this->stringValue($project, 'name'),
-                'avatar_url' => $this->nullableStringValue($project, 'avatar_url'),
-            ]);
-        }
-
-        return $projectsById;
-    }
-
-    /**
      * Union two MR lists, dropping a second occurrence of any MR id. The open
      * list and the recent list overlap on open MRs updated within the window;
      * syncing an MR twice is idempotent but wastes the sub-resource fetches,
@@ -872,11 +900,24 @@ final class Synchronizer
      */
     private function isAllowedMr(array $mr, array $projectsById): bool
     {
-        if ($this->config->gitlabProjects === []) {
+        if ($this->gitlabProjects() === []) {
             return true;
         }
 
         return array_key_exists($this->intValue($mr, 'project_id'), $projectsById);
+    }
+
+    private function gitlabGroup(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabGroup() : $this->config->gitlabGroup;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function gitlabProjects(): array
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabProjects() : $this->config->gitlabProjects;
     }
 
     /**
@@ -915,27 +956,6 @@ final class Synchronizer
         $this->pipelines->deleteByMergeRequest($id);
         $this->pipelines->deleteJobsByMr($id);
         $this->mergeRequests->remove($id);
-    }
-
-    /**
-     * Drop every cached MR whose id is not in the fetched set. After a full
-     * backfill the fetched set is authoritative for which MRs are open or
-     * recently merged, so anything missing has been closed or merged out of the
-     * retention window and should not linger in the cache.
-     *
-     * @param array<int, true> $fetchedIds
-     */
-    private function reconcileMrs(array $fetchedIds): int
-    {
-        $deleted = 0;
-        foreach ($this->mergeRequests->allIds() as $id) {
-            if (!array_key_exists($id, $fetchedIds)) {
-                $this->deleteMergeRequest($id);
-                $deleted++;
-            }
-        }
-
-        return $deleted;
     }
 
     private function acquireLock(int $now): bool

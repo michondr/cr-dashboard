@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\ReadModel;
 
 use App\Config\AppConfig;
+use App\Config\RuntimeConfig;
 use App\Metrics\JiraTicket;
 use App\Metrics\MetricCalculator;
 use App\Metrics\PipelineIndicator;
@@ -36,6 +37,7 @@ final class ApiBuilder
         private readonly MetricCalculator $calculator,
         private readonly AppConfig $config,
         private readonly SyncStateStore $syncState,
+        private readonly null|RuntimeConfig $runtimeConfig = null,
     ) {
     }
 
@@ -101,11 +103,11 @@ final class ApiBuilder
         $lastRank = $lastRankRaw === null ? null : (int) $lastRankRaw;
 
         return [
-            'required_approvals' => $this->config->requiredApprovals,
+            'required_approvals' => $this->requiredApprovals(),
             'stale_days' => AppConfig::STALE_DAYS,
             'window_days' => AppConfig::WINDOW_DAYS,
             'coverage_window_days' => AppConfig::COVERAGE_WINDOW_DAYS,
-            'jira_url' => $this->config->jiraUrl,
+            'jira_url' => $this->jiraUrl(),
             'generated_at' => $this->iso($now),
             'cache_age_seconds' => $cacheAge,
             'last_sync_at' => $lastSync === null ? null : $this->iso($lastSync),
@@ -249,7 +251,7 @@ final class ApiBuilder
         foreach ($commitShas as $sha) {
             $commitDiffUrls[] = sprintf(
                 '%s/%s/-/merge_requests/%d/diffs?commit_id=%s',
-                rtrim($this->config->gitlabUrl, '/'),
+                rtrim($this->gitlabUrl(), '/'),
                 $projectPath,
                 $iid,
                 $sha,
@@ -265,7 +267,7 @@ final class ApiBuilder
         $pipeline = $this->pipelineFor($dataset, $id);
         $approvers = $this->approversFor($dataset, $id);
         $unresolvedDiscussions = $this->unresolvedDiscussionCount($dataset, $id);
-        $approved = count($approvers) >= $this->config->requiredApprovals;
+        $approved = count($approvers) >= $this->requiredApprovals();
         $ready = $approved && $pipeline['indicator'] === 'check' && $unresolvedDiscussions === 0;
         $mergeStatus = (string) ($mr['merge_status'] ?? '');
         $needsRebase = (int) ($mr['has_conflicts'] ?? 0) === 1
@@ -519,5 +521,22 @@ final class ApiBuilder
     private function iso(int $epoch): string
     {
         return gmdate(DATE_ATOM, $epoch);
+    }
+
+    private function gitlabUrl(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabUrl() : $this->config->gitlabUrl;
+    }
+
+    private function requiredApprovals(): int
+    {
+        return $this->runtimeConfig !== null
+            ? $this->runtimeConfig->requiredApprovals()
+            : $this->config->requiredApprovals;
+    }
+
+    private function jiraUrl(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->jiraUrl() : $this->config->jiraUrl;
     }
 }

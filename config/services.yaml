@@ -40,6 +40,12 @@ services:
 
     App\Review\Infrastructure\Mercure\MercureSubscriptionReaderInterface: '@App\Review\Infrastructure\Mercure\HttpMercureSubscriptionReader'
 
+    App\Review\Application\Schedule\ScheduledJobRunnerInterface: '@App\Review\Application\Schedule\SymfonyScheduledJobRunner'
+
+    App\Config\SecretCipher:
+        arguments:
+            $appSecret: '%env(APP_SECRET)%'
+
     App\Config\AppConfig:
         arguments:
             $databasePath: '%env(DATABASE_PATH)%'

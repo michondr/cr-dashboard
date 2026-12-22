@@ -10,7 +10,10 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
 use function ctype_digit;
+use function is_array;
 use function is_string;
+use function json_decode;
+use function strtolower;
 use function time;
 
 /**
@@ -28,11 +31,13 @@ final class RefreshController
     public function refresh(Request $request): JsonResponse
     {
         $now = time();
-        $result = $this->queue->requestCycle($now, $this->resolveUser($request));
+        $mode = $this->resolveMode($request);
+        $result = $this->queue->requestCycle($now, $this->resolveUser($request), $mode);
 
         return new JsonResponse([
             'accepted' => $result['accepted'],
             'reason' => $result['reason'],
+            'mode' => $result['mode'],
         ], 202);
     }
 
@@ -40,6 +45,26 @@ final class RefreshController
     public function status(): JsonResponse
     {
         return new JsonResponse($this->queue->status());
+    }
+
+    private function resolveMode(Request $request): string
+    {
+        $raw = $request->query->get('mode');
+        if (!is_string($raw) || $raw === '') {
+            $content = $request->getContent();
+            if ($content !== '') {
+                $decoded = json_decode($content, true);
+                if (is_array($decoded) && is_string($decoded['mode'] ?? null)) {
+                    $raw = $decoded['mode'];
+                }
+            }
+        }
+
+        if (is_string($raw) && strtolower($raw) === RefreshQueueStore::MODE_FULL) {
+            return RefreshQueueStore::MODE_FULL;
+        }
+
+        return RefreshQueueStore::MODE_INCREMENTAL;
     }
 
     private function resolveUser(Request $request): null|int

@@ -1,0 +1,269 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Review\Infrastructure\Persistence;
+
+use App\Review\Application\Schedule\CronExpression;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\TableNotFoundException;
+use InvalidArgumentException;
+
+use function array_key_exists;
+use function is_bool;
+use function is_int;
+use function is_string;
+use function time;
+
+/**
+ * Portable DBAL store for `cron_schedules`. Falls back to the default job
+ * definitions when no row exists in the DB yet so fresh installations work
+ * immediately and edits in Settings take effect live without restarts.
+ */
+final class CronScheduleStore
+{
+    public const JOB_NIGHTLY_SYNC = 'nightly_sync';
+    public const JOB_RANK_USERS = 'rank_users';
+
+    /**
+     * @var array<string, array{title: string, command: string, default_expression: string}>
+     */
+    public const DEFINITIONS = [
+        self::JOB_NIGHTLY_SYNC => [
+            'title' => 'Nightly Open-MR Sync & Retention',
+            'command' => 'app:sync --refresh-open --notify-slack',
+            'default_expression' => '0 3 * * *',
+        ],
+        self::JOB_RANK_USERS => [
+            'title' => 'Daily User Ranking',
+            'command' => 'app:rank-users',
+            'default_expression' => '33 4 * * *',
+        ],
+    ];
+
+    public function __construct(private readonly Connection $connection)
+    {
+    }
+
+    /**
+     * @return list<array{
+     *   job_key: string,
+     *   title: string,
+     *   command: string,
+     *   cron_expression: string,
+     *   enabled: bool,
+     *   description: string,
+     *   last_run_at: null|int,
+     *   last_status: null|string,
+     *   last_error: null|string,
+     *   next_run_at: null|int,
+     *   updated_at: null|int
+     * }>
+     */
+    public function all(null|int $now = null): array
+    {
+        $at = $now ?? time();
+        $rowsByKey = [];
+        try {
+            foreach ($this->connection->fetchAllAssociative('SELECT * FROM cron_schedules') as $row) {
+                $key = $row['job_key'] ?? null;
+                if (is_string($key)) {
+                    $rowsByKey[$key] = $row;
+                }
+            }
+        } catch (TableNotFoundException) {
+            $rowsByKey = [];
+        }
+
+        $result = [];
+        foreach (self::DEFINITIONS as $jobKey => $def) {
+            $result[] = $this->hydrate($jobKey, $def, $rowsByKey[$jobKey] ?? null, $at);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @return null|array{
+     *   job_key: string,
+     *   title: string,
+     *   command: string,
+     *   cron_expression: string,
+     *   enabled: bool,
+     *   description: string,
+     *   last_run_at: null|int,
+     *   last_status: null|string,
+     *   last_error: null|string,
+     *   next_run_at: null|int,
+     *   updated_at: null|int
+     * }
+     */
+    public function find(string $jobKey, null|int $now = null): null|array
+    {
+        if (!array_key_exists($jobKey, self::DEFINITIONS)) {
+            return null;
+        }
+
+        $at = $now ?? time();
+        $row = null;
+        try {
+            $fetched = $this->connection->fetchAssociative(
+                'SELECT * FROM cron_schedules WHERE job_key = ?',
+                [$jobKey],
+            );
+            $row = $fetched === false ? null : $fetched;
+        } catch (TableNotFoundException) {
+            $row = null;
+        }
+
+        return $this->hydrate($jobKey, self::DEFINITIONS[$jobKey], $row, $at);
+    }
+
+    /**
+     * Validates and saves a job's cron expression & enabled flag, immediately
+     * recalculating `next_run_at`.
+     *
+     * @return array{
+     *   job_key: string,
+     *   title: string,
+     *   command: string,
+     *   cron_expression: string,
+     *   enabled: bool,
+     *   description: string,
+     *   last_run_at: null|int,
+     *   last_status: null|string,
+     *   last_error: null|string,
+     *   next_run_at: null|int,
+     *   updated_at: null|int
+     * }
+     */
+    public function save(string $jobKey, string $cronExpression, bool $enabled, null|int $now = null): array
+    {
+        if (!array_key_exists($jobKey, self::DEFINITIONS)) {
+            throw new InvalidArgumentException('Unknown cron job: ' . $jobKey);
+        }
+
+        $parsed = CronExpression::parse($cronExpression);
+        $at = $now ?? time();
+        $nextRun = $enabled ? $parsed->nextRunEpoch($at) : null;
+        $updatedAt = PortableTimestamp::toStorage($at);
+        $nextRunStorage = PortableTimestamp::toNullableStorage($nextRun);
+
+        $updated = $this->connection->executeStatement(
+            'UPDATE cron_schedules
+             SET cron_expression = ?, enabled = ?, next_run_at = ?, updated_at = ?
+             WHERE job_key = ?',
+            [$parsed->expression(), $enabled ? 1 : 0, $nextRunStorage, $updatedAt, $jobKey],
+        );
+
+        if ($updated === 0) {
+            $this->connection->insert('cron_schedules', [
+                'job_key' => $jobKey,
+                'cron_expression' => $parsed->expression(),
+                'enabled' => $enabled ? 1 : 0,
+                'last_run_at' => null,
+                'last_status' => null,
+                'last_error' => null,
+                'next_run_at' => $nextRunStorage,
+                'updated_at' => $updatedAt,
+            ]);
+        }
+
+        $saved = $this->find($jobKey, $at);
+        if ($saved === null) {
+            throw new InvalidArgumentException('Failed to reload saved schedule: ' . $jobKey);
+        }
+
+        return $saved;
+    }
+
+    public function recordRun(
+        string $jobKey,
+        string $status,
+        null|string $error,
+        int $ranAt,
+        null|int $nextRunAt,
+    ): void {
+        if (!array_key_exists($jobKey, self::DEFINITIONS)) {
+            return;
+        }
+
+        $ranAtStorage = PortableTimestamp::toStorage($ranAt);
+        $nextRunStorage = PortableTimestamp::toNullableStorage($nextRunAt);
+
+        $updated = $this->connection->executeStatement(
+            'UPDATE cron_schedules
+             SET last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?, updated_at = ?
+             WHERE job_key = ?',
+            [$ranAtStorage, $status, $error, $nextRunStorage, $ranAtStorage, $jobKey],
+        );
+
+        if ($updated === 0) {
+            $def = self::DEFINITIONS[$jobKey];
+            $this->connection->insert('cron_schedules', [
+                'job_key' => $jobKey,
+                'cron_expression' => $def['default_expression'],
+                'enabled' => 1,
+                'last_run_at' => $ranAtStorage,
+                'last_status' => $status,
+                'last_error' => $error,
+                'next_run_at' => $nextRunStorage,
+                'updated_at' => $ranAtStorage,
+            ]);
+        }
+    }
+
+    /**
+     * @param array{title: string, command: string, default_expression: string} $def
+     * @param null|array<string, mixed> $row
+     *
+     * @return array{
+     *   job_key: string,
+     *   title: string,
+     *   command: string,
+     *   cron_expression: string,
+     *   enabled: bool,
+     *   description: string,
+     *   last_run_at: null|int,
+     *   last_status: null|string,
+     *   last_error: null|string,
+     *   next_run_at: null|int,
+     *   updated_at: null|int
+     * }
+     */
+    private function hydrate(string $jobKey, array $def, null|array $row, int $now): array
+    {
+        $exprRaw = $row !== null && is_string($row['cron_expression'] ?? null)
+            ? $row['cron_expression']
+            : $def['default_expression'];
+
+        $enabled = true;
+        if ($row !== null && array_key_exists('enabled', $row)) {
+            $rawEnabled = $row['enabled'];
+            $enabled = is_bool($rawEnabled)
+                ? $rawEnabled
+                : (is_int($rawEnabled)
+                    ? $rawEnabled !== 0
+                    : (is_string($rawEnabled) && $rawEnabled !== '0' && $rawEnabled !== 'f' && $rawEnabled !== ''));
+        }
+
+        $parsed = CronExpression::parse($exprRaw);
+        $storedNext = $row !== null ? PortableTimestamp::fromStorage($row['next_run_at'] ?? null) : null;
+        $nextRun = $enabled ? ($storedNext ?? $parsed->nextRunEpoch($now)) : null;
+
+        return [
+            'job_key' => $jobKey,
+            'title' => $def['title'],
+            'command' => $def['command'],
+            'cron_expression' => $parsed->expression(),
+            'enabled' => $enabled,
+            'description' => $parsed->describe(),
+            'last_run_at' => $row !== null ? PortableTimestamp::fromStorage($row['last_run_at'] ?? null) : null,
+            'last_status' => $row !== null && is_string($row['last_status'] ?? null) ? $row['last_status'] : null,
+            'last_error' => $row !== null && is_string($row['last_error'] ?? null) ? $row['last_error'] : null,
+            'next_run_at' => $nextRun,
+            'updated_at' => $row !== null ? PortableTimestamp::fromStorage($row['updated_at'] ?? null) : null,
+        ];
+    }
+}

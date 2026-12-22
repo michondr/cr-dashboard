@@ -11,6 +11,7 @@ use Doctrine\DBAL\Schema\Schema;
 use Doctrine\Migrations\AbstractMigration;
 use DoctrineMigrations\Version20260820000001;
 use DoctrineMigrations\Version20260820000002;
+use DoctrineMigrations\Version20261222000001;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -35,6 +36,10 @@ final class TestSchema
         $conversion = new Version20260820000002($connection, new NullLogger());
         $conversion->up(new Schema());
         self::executeQueries($connection, $conversion);
+
+        $phase2 = new Version20261222000001($connection, new NullLogger());
+        $phase2->up(new Schema());
+        self::executeQueries($connection, $phase2);
 
         $connection->close();
     }
