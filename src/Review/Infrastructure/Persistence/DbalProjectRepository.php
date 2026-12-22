@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\Project\ProjectRepository;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
 use Doctrine\DBAL\Connection;
 
 /**
@@ -21,7 +21,7 @@ final class DbalProjectRepository implements ProjectRepository
     {
         $this->connection->executeStatement(
             'INSERT INTO projects (id, path_with_namespace, name, avatar_url) VALUES (?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT (id) DO UPDATE SET
                 path_with_namespace = excluded.path_with_namespace,
                 name = excluded.name, avatar_url = excluded.avatar_url',
             [
@@ -36,7 +36,7 @@ final class DbalProjectRepository implements ProjectRepository
     public function allIds(): array
     {
         $ids = [];
-        foreach (SqliteRows::list($this->connection, 'SELECT id FROM projects') as $row) {
+        foreach (DbRows::list($this->connection, 'SELECT id FROM projects') as $row) {
             $ids[] = (int) $row['id'];
         }
 

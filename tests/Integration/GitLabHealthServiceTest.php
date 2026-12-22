@@ -17,16 +17,12 @@ use PHPUnit\Framework\TestCase;
 
 use function array_filter;
 use function array_values;
-use function sys_get_temp_dir;
-use function uniqid;
 
 final class GitLabHealthServiceTest extends TestCase
 {
     public function testCachesProbeBrieflyAndPublishesVpnTransitions(): void
     {
-        $config = TestAppConfig::create(
-            sys_get_temp_dir() . '/cr-dashboard-health-' . uniqid('', true) . '.sqlite',
-        );
+        $config = TestAppConfig::create();
         TestSchema::migrate($config);
         $connection = (new ConnectionFactory($config))->create();
         $settingsStore = new SettingsStore($connection);
@@ -156,5 +152,7 @@ final class GitLabHealthServiceTest extends TestCase
         self::assertTrue($r5['reachable']);
         self::assertFalse($r5['vpn_down']);
         self::assertTrue($r5['auth_error']);
+
+        $connection->close();
     }
 }

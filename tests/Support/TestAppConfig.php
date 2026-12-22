@@ -6,19 +6,26 @@ namespace App\Tests\Support;
 
 use App\Config\AppConfig;
 
+use function array_key_exists;
 use function array_merge;
 use function dirname;
+use function getenv;
+use function is_string;
 
 final class TestAppConfig
 {
+    public const DEFAULT_TEST_DATABASE_URL =
+        'postgresql://cr:cr@127.0.0.1:5432/cr_dashboard_test?serverVersion=17&charset=utf8';
+
     /**
      * @param array<string, mixed> $overrides
      */
-    public static function create(string $databasePath, array $overrides = []): AppConfig
+    public static function create(null|string $databaseUrl = null, array $overrides = []): AppConfig
     {
-        $arguments = self::defaults($databasePath, $overrides);
+        $resolvedUrl = self::resolveDatabaseUrl($databaseUrl);
+        $arguments = self::defaults($resolvedUrl, $overrides);
         /** @var array{
-         *   databasePath: string,
+         *   databaseUrl: string,
          *   gitlabUrl: string,
          *   gitlabGroup: string,
          *   gitlabToken: string,
@@ -38,16 +45,38 @@ final class TestAppConfig
         return new AppConfig(...$arguments);
     }
 
+    private static function resolveDatabaseUrl(null|string $explicit): string
+    {
+        if ($explicit !== null && $explicit !== '') {
+            return $explicit;
+        }
+
+        $envVal = getenv('DATABASE_URL');
+        if (is_string($envVal) && $envVal !== '') {
+            return $envVal;
+        }
+
+        if (
+            array_key_exists('DATABASE_URL', $_ENV)
+            && is_string($_ENV['DATABASE_URL'])
+            && $_ENV['DATABASE_URL'] !== ''
+        ) {
+            return $_ENV['DATABASE_URL'];
+        }
+
+        return self::DEFAULT_TEST_DATABASE_URL;
+    }
+
     /**
      * @param array<string, mixed> $overrides
      *
      * @return array<string, mixed>
      */
-    private static function defaults(string $databasePath, array $overrides): array
+    private static function defaults(string $databaseUrl, array $overrides): array
     {
         return array_merge(
             [
-                'databasePath' => $databasePath,
+                'databaseUrl' => $databaseUrl,
                 'gitlabUrl' => 'https://gitlab.example.test',
                 'gitlabGroup' => 'group',
                 'gitlabToken' => 'test-token',

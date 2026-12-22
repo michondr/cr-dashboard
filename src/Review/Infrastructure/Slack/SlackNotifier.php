@@ -6,8 +6,8 @@ namespace App\Review\Infrastructure\Slack;
 
 use App\Config\AppConfig;
 use App\Config\RuntimeConfig;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Doctrine\DBAL\Connection;
 
@@ -49,7 +49,7 @@ final class SlackNotifier
             return;
         }
 
-        $row = SqliteRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$mrId]);
+        $row = DbRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$mrId]);
         if ($row === null) {
             return;
         }
@@ -57,7 +57,7 @@ final class SlackNotifier
         $mr = $this->decorateMr($row);
         $this->post($this->formatNewMrs([$mr]));
 
-        $createdAt = (int) $row['created_at'];
+        $createdAt = PortableTimestamp::fromStorage($row['created_at']) ?? 0;
         $lastNotify = $this->getLastNotify($createdAt);
         if ($createdAt > $lastNotify) {
             $this->setLastNotify($createdAt);
@@ -126,10 +126,10 @@ final class SlackNotifier
      */
     private function newMrsSince(int $lastNotify): array
     {
-        $rows = SqliteRows::list(
+        $rows = DbRows::list(
             $this->connection,
             'SELECT * FROM merge_requests WHERE created_at > ?',
-            [SqliteDateTime::toStorage($lastNotify)],
+            [PortableTimestamp::toStorage($lastNotify)],
         );
         $result = [];
         foreach ($rows as $row) {
@@ -145,14 +145,14 @@ final class SlackNotifier
     private function staleMrsSince(int $lastNotify, int $now): array
     {
         $staleSeconds = AppConfig::STALE_DAYS * 86400;
-        $rows = SqliteRows::list(
+        $rows = DbRows::list(
             $this->connection,
             'SELECT * FROM merge_requests
              WHERE state = ? AND created_at > ? AND created_at <= ?',
             [
                 'opened',
-                SqliteDateTime::toStorage($lastNotify - $staleSeconds),
-                SqliteDateTime::toStorage($now - $staleSeconds),
+                PortableTimestamp::toStorage($lastNotify - $staleSeconds),
+                PortableTimestamp::toStorage($now - $staleSeconds),
             ],
         );
         $result = [];
@@ -171,8 +171,8 @@ final class SlackNotifier
     private function decorateMr(array $row): array
     {
         $authorId = (int) $row['author_id'];
-        $authorName = SqliteRows::value($this->connection, 'SELECT name FROM users WHERE id = ?', [$authorId]);
-        $approvals = (int) SqliteRows::value(
+        $authorName = DbRows::value($this->connection, 'SELECT name FROM users WHERE id = ?', [$authorId]);
+        $approvals = (int) DbRows::value(
             $this->connection,
             'SELECT COUNT(*) FROM approvals WHERE merge_request_id = ?',
             [(int) $row['id']],

@@ -16,10 +16,8 @@ use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
-use function is_file;
 use function json_decode;
 use function json_encode;
-use function unlink;
 
 final class SettingsControllerTest extends TestCase
 {
@@ -28,13 +26,7 @@ final class SettingsControllerTest extends TestCase
 
     protected function setUp(): void
     {
-        foreach (['var/test.sqlite', 'var/test.sqlite-wal', 'var/test.sqlite-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        $this->config = TestAppConfig::create('var/test.sqlite', [
+        $this->config = TestAppConfig::create(null, [
             'gitlabUrl' => '',
             'gitlabGroup' => '',
             'gitlabToken' => '',
@@ -140,5 +132,10 @@ final class SettingsControllerTest extends TestCase
         self::assertSame('••••4321', $decoded['sync_token_preview']);
         self::assertSame('https://gitlab.company.test', $decoded['gitlab_url']);
         self::assertSame('engineering', $decoded['gitlab_group']);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->connection->close();
     }
 }

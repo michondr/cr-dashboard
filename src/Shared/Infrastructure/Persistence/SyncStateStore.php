@@ -8,9 +8,8 @@ use Doctrine\DBAL\Connection;
 
 /**
  * Key/value persistence on the `sync_state` table: last-sync markers, the sync
- * lock, and the refresh cycle flags. Both storage formats live in the table —
- * the values themselves carry no type — so no timestamp conversion happens
- * here.
+ * lock, and the refresh cycle flags. Uses standard SQL ON CONFLICT clauses for
+ * PostgreSQL compatibility.
  */
 final class SyncStateStore
 {
@@ -20,7 +19,7 @@ final class SyncStateStore
 
     public function get(string $key): null|string
     {
-        $value = SqliteRows::value($this->connection, 'SELECT value FROM sync_state WHERE key = ?', [$key]);
+        $value = DbRows::value($this->connection, 'SELECT value FROM sync_state WHERE key = ?', [$key]);
 
         return $value === null ? null : (string) $value;
     }
@@ -28,7 +27,8 @@ final class SyncStateStore
     public function set(string $key, string $value): void
     {
         $this->connection->executeStatement(
-            'INSERT OR REPLACE INTO sync_state (key, value) VALUES (?, ?)',
+            'INSERT INTO sync_state (key, value) VALUES (?, ?)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value',
             [$key, $value],
         );
     }
@@ -40,7 +40,8 @@ final class SyncStateStore
     public function insertIfAbsent(string $key, string $value): bool
     {
         return $this->connection->executeStatement(
-            'INSERT OR IGNORE INTO sync_state (key, value) VALUES (?, ?)',
+            'INSERT INTO sync_state (key, value) VALUES (?, ?)
+             ON CONFLICT (key) DO NOTHING',
             [$key, $value],
         ) === 1;
     }

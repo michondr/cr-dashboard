@@ -4,23 +4,28 @@ stages:
 
 variables:
   COMPOSER_CACHE_DIR: "$CI_PROJECT_DIR/.composer-cache"
+  POSTGRES_DB: cr_dashboard_test
+  POSTGRES_USER: cr
+  POSTGRES_PASSWORD: cr
+  DATABASE_URL: "postgresql://cr:cr@postgres:5432/cr_dashboard_test?serverVersion=17&charset=utf8"
 
 test:
   stage: test
   image: php:8.5-cli
+  services:
+    - postgres:17-alpine
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends
-      git unzip libsqlite3-dev libcurl4-openssl-dev libpng-dev
-    - docker-php-ext-install -j"$(nproc)" sqlite3 pdo_sqlite curl
+      git unzip libpq-dev libcurl4-openssl-dev libpng-dev
+    - docker-php-ext-install -j"$(nproc)" pdo_pgsql curl
     - curl -fsSL https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
     - curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
     - composer install --no-interaction --prefer-dist
     - npm ci
     - npx playwright install --with-deps chromium
   script:
-    # phpcs writes its cache to var/cache/phpcs-cache and does not create
-    # missing parent directories, so create var/cache first.
     - mkdir -p var/cache
+    - php bin/console doctrine:migrations:migrate --no-interaction
     - vendor/bin/phpunit
     - vendor/bin/phpstan analyse --memory-limit=1G
     - vendor/bin/phpcs

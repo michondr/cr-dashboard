@@ -42,7 +42,7 @@ use function time;
 use function usort;
 
 /**
- * Fetches GitLab state into SQLite. Sub-resources are wiped and re-inserted per
+ * Fetches GitLab state into PostgreSQL. Sub-resources are wiped and re-inserted per
  * MR on every re-fetch; commits are append-only by sha with a `current` flag so
  * MR size always reflects the latest commit set without re-fetching stats.
  */

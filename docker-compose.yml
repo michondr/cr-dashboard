@@ -1,16 +1,37 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cr_dashboard}
+      POSTGRES_USER: ${POSTGRES_USER:-cr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cr}
+    volumes:
+      - cr-dashboard-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cr} -d ${POSTGRES_DB:-cr_dashboard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   cr-dashboard:
     image: cr-dashboard:latest
     build: .
-#    ports:
-#      - "8080:80"
-    volumes:
-      - cr-dashboard-data:/var/lib/cr-dashboard
-    # All runtime values come from the gitignored .env.local, so they can be
-    # changed after the image is built (edit the file, then `docker compose up -d`).
+    ports:
+      - "8080:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cr}:${POSTGRES_PASSWORD:-cr}@postgres:5432/${POSTGRES_DB:-cr_dashboard}?serverVersion=17&charset=utf8
+      GIT_REPOS_DIR: /var/lib/cr-dashboard/repos
     env_file:
-      - .env.local
+      - path: .env.local
+        required: false
+    volumes:
+      - cr-dashboard-repos:/var/lib/cr-dashboard/repos
     restart: unless-stopped
 
 volumes:
-  cr-dashboard-data:
+  cr-dashboard-pgdata:
+  cr-dashboard-repos:

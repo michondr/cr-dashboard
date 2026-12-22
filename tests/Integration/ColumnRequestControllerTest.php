@@ -11,10 +11,8 @@ use App\Tests\Support\TestSchema;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
-use function is_file;
 use function json_decode;
 use function json_encode;
-use function unlink;
 
 final class ColumnRequestControllerTest extends TestCase
 {
@@ -22,13 +20,7 @@ final class ColumnRequestControllerTest extends TestCase
 
     protected function setUp(): void
     {
-        foreach (['var/test.sqlite', 'var/test.sqlite-wal', 'var/test.sqlite-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        $this->config = TestAppConfig::create('var/test.sqlite');
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
     }
 

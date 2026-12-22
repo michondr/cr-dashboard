@@ -13,7 +13,7 @@
 2. **Rigid viewport split & layout:** The fixed 55% MR table / 45% bottom chart grid crowds both the MR list and metrics, lacks a quick 30-day team leaderboard, and does not allow column customization.
 3. **Static operational configuration:** Changing GitLab settings or cron schedules requires editing `.env.local` / `docker/crontab` and restarting containers, and VPN dropouts fail silently in the background.
 4. **Slow diff navigation & lost review context:** GitLab's web UI slows down on multi-commit MRs, lacks commit-by-commit continuous scrolling with test separation, loses reading position across interruptions, and does not integrate Toggl time logging.
-5. **SQLite & private-deploy coupling:** SQLite write locking limits multi-writer features (checkpoints, schedules, column requests, mirror metadata), and compose/Makefile files retain private host/Traefik references (`cr.michondr.space`, `recruitis-cr-dashboard`, `docker-compose.override.yml`).
+5. **SQLite & private-deploy coupling:** SQLite write locking limits multi-writer features (checkpoints, schedules, column requests, mirror metadata), and compose/Makefile files retained private host and reverse-proxy override references.
 
 ### Delivery Strategy: UI/UX-First Phasing
 
@@ -25,7 +25,7 @@ Implementation proceeds in **five sequential phases**, starting with an interact
 | **Phase 2** | Dashboard Shell, Setup Wizard, Theme & Operations | Dual-token auth model, Setup Wizard & Settings, live DB-backed cron schedules, Darcula + Gaussian color sliders, column customization & column requests, VPN-down popup, Incremental/Full refresh dropdown, online presence. |
 | **Phase 3** | Layout Redesign: Right Sidebar & 3-Column Kanban | Left full-height workspace (`Table \| Kanban`) + collapsible, resizable right sidebar (`Leaderboard \| Graphs`), 3-column reviewer Kanban with "Returned after changes" and Standup persistence. |
 | **Phase 4** | Local Git Mirrors, Smooth CR Viewer, Coverage, Checkpoints & Toggl | Bare Git mirrors, continuous commit-by-commit CR viewer with vim/touch nav, inline GitLab discussions, Cobertura line coverage, persistent Sublime-style minimap, continuous review checkpoints, Toggl timer & templates. |
-| **Phase 5** | Infrastructure, PostgreSQL, CI & README | Fresh PostgreSQL migration, Traefik & private-reference cleanup, GitHub Actions CI + `ghcr.io` image publish, `README.md` with reproducible Playwright screenshot. |
+| **Phase 5** | Infrastructure, PostgreSQL, CI & README | Fresh PostgreSQL migration, reverse-proxy & private-reference cleanup, GitHub Actions CI + `ghcr.io` image publish, `README.md` with reproducible Playwright screenshot. |
 
 ---
 
@@ -325,16 +325,16 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
   - Consolidate Doctrine migrations into a clean PostgreSQL baseline migration covering core sync tables plus v2 tables (`app_settings`, `scheduled_jobs`, `column_requests`, `review_checkpoints`, `standup_clears`, `commit_coverage`).
   - Add `postgres` service with named volume `cr-dashboard-pgdata` and `pg_isready` healthcheck to `docker-compose.yml` and `docker-compose.dev.yml`.
 
-### 7.2 Traefik & Personal/Company Reference Cleanup
+### 7.2 Reverse-Proxy & Personal/Company Reference Cleanup
 Audit and remove all private deployment artifacts so the repository is cleanly self-hostable by anyone:
 
-| File | Current Reference to Clean Up | Target v2 State |
+| File | Previous Reference Cleaned Up | Target v2 State |
 |------|-------------------------------|-----------------|
-| `docker-compose.yml` | Commented-out `ports: "8080:80"` (assumed `docker-compose.override.yml` + Traefik) | Uncommented `ports: ["8080:80"]`, includes `postgres` service + `repos` volume, clean service names (`cr-dashboard`, `postgres`). |
-| `docker-compose.dev.yml` | Comments referencing `cr.michondr.space`, `recruitis-cr-dashboard`, `docker-compose.override.yml`, Traefik | Generic local dev compose binding source + `postgres` service on `8080:80`. |
-| `Makefile` | `DOCKER_COMPOSE := docker compose -f docker-compose.dev.yml -f docker-compose.override.yml` (and prod equivalent) | Standard `docker compose -f docker-compose.dev.yml` and `docker compose` without requiring an override file. |
-| `public/app.js` | Comment referencing `cr.michondr.space` (line 12) | Generic wording (`a returning visitor`). |
-| `SPEC.md` | Reference to `recruitis-cr-dashboard` (line 620) | Superseded/updated to generic `cr-dashboard`. |
+| `docker-compose.yml` | Commented-out `ports: "8080:80"` (assumed private compose override + reverse proxy) | Uncommented `ports: ["8080:80"]`, includes `postgres` service + `repos` volume, clean service names (`cr-dashboard`, `postgres`). |
+| `docker-compose.dev.yml` | Comments referencing private hostnames, internal container names, compose overrides, and external reverse proxy | Generic local dev compose binding source + `postgres` service on `8080:80`. |
+| `Makefile` | Hardcoded compose override file in `DOCKER_COMPOSE` / `DOCKER_COMPOSE_PROD` | Standard `docker compose -f docker-compose.dev.yml` and `docker compose` without requiring an override file. |
+| `public/app.js` | Comment referencing a private hostname | Generic wording (`a returning visitor`). |
+| `SPEC.md` | Reference to an internal container name | Updated to generic `cr-dashboard`. |
 
 ### 7.3 GitHub Actions CI & Container Publishing
 - Add `.github/workflows/docker.yml` replacing/complementing `.gitlab-ci.yml`:

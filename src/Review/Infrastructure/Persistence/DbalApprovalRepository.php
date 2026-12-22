@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\Approval\ApprovalRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 use Throwable;
 
@@ -27,7 +27,7 @@ final class DbalApprovalRepository implements ApprovalRepository
             foreach ($approvals as $approval) {
                 $this->connection->executeStatement(
                     'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (?, ?, ?)',
-                    [$mrId, $approval['user_id'], SqliteDateTime::toStorage($approval['created_at'])],
+                    [$mrId, $approval['user_id'], PortableTimestamp::toStorage($approval['created_at'])],
                 );
             }
             $this->connection->commit();

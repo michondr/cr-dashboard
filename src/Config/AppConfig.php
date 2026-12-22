@@ -15,7 +15,7 @@ final readonly class AppConfig
     public const LOCK_TIMEOUT_SECONDS = 1800;
 
     public function __construct(
-        public string $databasePath,
+        public string $databaseUrl,
         public string $gitlabUrl,
         public string $gitlabGroup,
         public string $gitlabToken,

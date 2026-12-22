@@ -17,7 +17,7 @@ use function time;
 
 #[AsCommand(
     name: 'app:sync',
-    description: 'Fetch merge request data from GitLab and cache it in SQLite.',
+    description: 'Fetch merge request data from GitLab and cache it in PostgreSQL.',
 )]
 final class SyncCommand extends Command
 {

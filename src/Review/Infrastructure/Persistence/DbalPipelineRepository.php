@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\Pipeline\PipelineRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 
 /**
@@ -30,7 +30,7 @@ final class DbalPipelineRepository implements PipelineRepository
     {
         $this->connection->executeStatement(
             'INSERT INTO pipelines (id, merge_request_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT (id) DO UPDATE SET
                 merge_request_id = excluded.merge_request_id, status = excluded.status,
                 created_at = excluded.created_at, updated_at = excluded.updated_at',
             [
@@ -55,7 +55,7 @@ final class DbalPipelineRepository implements PipelineRepository
     {
         $this->connection->executeStatement(
             'INSERT INTO jobs (id, pipeline_id, merge_request_id, status) VALUES (?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT (id) DO UPDATE SET
                 pipeline_id = excluded.pipeline_id, merge_request_id = excluded.merge_request_id,
                 status = excluded.status',
             [
@@ -71,11 +71,11 @@ final class DbalPipelineRepository implements PipelineRepository
     {
         $ids = [];
         foreach (
-            SqliteRows::list(
+            DbRows::list(
                 $this->connection,
-                'SELECT p.merge_request_id FROM pipelines p
-             WHERE p.status IN ("running", "pending")
-               AND p.id = (SELECT MAX(id) FROM pipelines WHERE merge_request_id = p.merge_request_id)',
+                "SELECT p.merge_request_id FROM pipelines p
+             WHERE p.status IN ('running', 'pending')
+               AND p.id = (SELECT MAX(id) FROM pipelines WHERE merge_request_id = p.merge_request_id)",
             ) as $row
         ) {
             $ids[] = (int) $row['merge_request_id'];
@@ -91,6 +91,6 @@ final class DbalPipelineRepository implements PipelineRepository
     {
         $value = $pipeline[$key] ?? null;
 
-        return $value === null ? null : SqliteDateTime::toStorage((int) $value);
+        return $value === null ? null : PortableTimestamp::toStorage((int) $value);
     }
 }

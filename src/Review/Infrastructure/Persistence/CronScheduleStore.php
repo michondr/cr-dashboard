@@ -8,6 +8,7 @@ use App\Review\Application\Schedule\CronExpression;
 use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\TableNotFoundException;
+use Doctrine\DBAL\ParameterType;
 use InvalidArgumentException;
 
 use function array_key_exists;
@@ -154,20 +155,40 @@ final class CronScheduleStore
             'UPDATE cron_schedules
              SET cron_expression = ?, enabled = ?, next_run_at = ?, updated_at = ?
              WHERE job_key = ?',
-            [$parsed->expression(), $enabled ? 1 : 0, $nextRunStorage, $updatedAt, $jobKey],
+            [$parsed->expression(), $enabled, $nextRunStorage, $updatedAt, $jobKey],
+            [
+                ParameterType::STRING,
+                ParameterType::BOOLEAN,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+            ],
         );
 
         if ($updated === 0) {
-            $this->connection->insert('cron_schedules', [
-                'job_key' => $jobKey,
-                'cron_expression' => $parsed->expression(),
-                'enabled' => $enabled ? 1 : 0,
-                'last_run_at' => null,
-                'last_status' => null,
-                'last_error' => null,
-                'next_run_at' => $nextRunStorage,
-                'updated_at' => $updatedAt,
-            ]);
+            $this->connection->insert(
+                'cron_schedules',
+                [
+                    'job_key' => $jobKey,
+                    'cron_expression' => $parsed->expression(),
+                    'enabled' => $enabled,
+                    'last_run_at' => null,
+                    'last_status' => null,
+                    'last_error' => null,
+                    'next_run_at' => $nextRunStorage,
+                    'updated_at' => $updatedAt,
+                ],
+                [
+                    'job_key' => ParameterType::STRING,
+                    'cron_expression' => ParameterType::STRING,
+                    'enabled' => ParameterType::BOOLEAN,
+                    'last_run_at' => ParameterType::STRING,
+                    'last_status' => ParameterType::STRING,
+                    'last_error' => ParameterType::STRING,
+                    'next_run_at' => ParameterType::STRING,
+                    'updated_at' => ParameterType::STRING,
+                ],
+            );
         }
 
         $saved = $this->find($jobKey, $at);
@@ -201,16 +222,29 @@ final class CronScheduleStore
 
         if ($updated === 0) {
             $def = self::DEFINITIONS[$jobKey];
-            $this->connection->insert('cron_schedules', [
-                'job_key' => $jobKey,
-                'cron_expression' => $def['default_expression'],
-                'enabled' => 1,
-                'last_run_at' => $ranAtStorage,
-                'last_status' => $status,
-                'last_error' => $error,
-                'next_run_at' => $nextRunStorage,
-                'updated_at' => $ranAtStorage,
-            ]);
+            $this->connection->insert(
+                'cron_schedules',
+                [
+                    'job_key' => $jobKey,
+                    'cron_expression' => $def['default_expression'],
+                    'enabled' => true,
+                    'last_run_at' => $ranAtStorage,
+                    'last_status' => $status,
+                    'last_error' => $error,
+                    'next_run_at' => $nextRunStorage,
+                    'updated_at' => $ranAtStorage,
+                ],
+                [
+                    'job_key' => ParameterType::STRING,
+                    'cron_expression' => ParameterType::STRING,
+                    'enabled' => ParameterType::BOOLEAN,
+                    'last_run_at' => ParameterType::STRING,
+                    'last_status' => ParameterType::STRING,
+                    'last_error' => ParameterType::STRING,
+                    'next_run_at' => ParameterType::STRING,
+                    'updated_at' => ParameterType::STRING,
+                ],
+            );
         }
     }
 

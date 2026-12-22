@@ -17,8 +17,8 @@ use App\Review\Infrastructure\Persistence\DbalUserRepository;
 use App\Review\Infrastructure\Persistence\RefreshQueueStore;
 use App\Review\Infrastructure\Slack\SlackNotifier;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use App\Tests\Support\FakeGitLabClient;
 use App\Tests\Support\FakeHub;
@@ -32,8 +32,6 @@ use function array_filter;
 use function array_key_last;
 use function array_values;
 use function strtotime;
-use function sys_get_temp_dir;
-use function uniqid;
 
 final class RefreshWorkerTest extends TestCase
 {
@@ -47,9 +45,7 @@ final class RefreshWorkerTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->config = TestAppConfig::create(
-            sys_get_temp_dir() . '/cr-dashboard-refresh-worker-' . uniqid('', true) . '.sqlite',
-        );
+        $this->config = TestAppConfig::create();
         $this->client = new FakeGitLabClient();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
@@ -362,6 +358,11 @@ final class RefreshWorkerTest extends TestCase
         self::assertSame(RefreshQueueStore::MODE_FULL, $started[0]['data']['mode']);
     }
 
+    protected function tearDown(): void
+    {
+        $this->connection->close();
+    }
+
     private function createSynchronizer(): Synchronizer
     {
         return new Synchronizer(
@@ -395,8 +396,8 @@ final class RefreshWorkerTest extends TestCase
                 $id,
                 $authorId,
                 'MR ' . $id,
-                SqliteDateTime::toStorage($updatedEpoch),
-                SqliteDateTime::toStorage($updatedEpoch),
+                PortableTimestamp::toStorage($updatedEpoch),
+                PortableTimestamp::toStorage($updatedEpoch),
             ],
         );
     }
@@ -442,7 +443,7 @@ final class RefreshWorkerTest extends TestCase
      */
     private function rows(string $sql, array $params = []): array
     {
-        return SqliteRows::list($this->connection, $sql, $params);
+        return DbRows::list($this->connection, $sql, $params);
     }
 
     /**
@@ -450,6 +451,6 @@ final class RefreshWorkerTest extends TestCase
      */
     private function value(string $sql, array $params = []): null|int|float|string
     {
-        return SqliteRows::value($this->connection, $sql, $params);
+        return DbRows::value($this->connection, $sql, $params);
     }
 }

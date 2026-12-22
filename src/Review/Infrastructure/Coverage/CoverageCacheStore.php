@@ -6,6 +6,7 @@ namespace App\Review\Infrastructure\Coverage;
 
 use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 
 use function is_array;
 use function is_int;
@@ -81,7 +82,7 @@ final class CoverageCacheStore
             'INSERT INTO mr_coverage_cache (
                 project_id, commit_sha, pipeline_id, available, reason, coverage_json, updated_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(project_id, commit_sha) DO UPDATE SET
+             ON CONFLICT (project_id, commit_sha) DO UPDATE SET
                 pipeline_id = excluded.pipeline_id,
                 available = excluded.available,
                 reason = excluded.reason,
@@ -91,10 +92,19 @@ final class CoverageCacheStore
                 $projectId,
                 $commitSha,
                 $pipelineId,
-                $available ? 1 : 0,
+                $available,
                 $reason,
                 $json,
                 $timestamp,
+            ],
+            [
+                ParameterType::INTEGER,
+                ParameterType::STRING,
+                ParameterType::INTEGER,
+                ParameterType::BOOLEAN,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
             ],
         );
     }

@@ -4,18 +4,18 @@ declare(strict_types=1);
 
 namespace App\ReadModel;
 
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 
 /**
- * DBAL-backed {@see DatasetRepository}. Timestamp columns stored as Doctrine
- * DATETIME text are decoded back to epoch seconds here, once, so the metric
+ * DBAL-backed {@see DatasetRepository}. Timestamp columns stored as UTC
+ * timestamps are decoded back to epoch seconds here, once, so the metric
  * functions and the API builder can keep working in the app's epoch domain.
  */
 final class DbalDatasetRepository implements DatasetRepository
 {
-    /** Timestamp columns per table that need DATETIME→epoch decoding. */
+    /** Timestamp columns per table that need TIMESTAMP->epoch decoding. */
     private const TIMESTAMP_COLUMNS = [
         'users' => ['ranked_at'],
         'merge_requests' => ['created_at', 'merged_at', 'closed_at', 'updated_at'],
@@ -45,7 +45,7 @@ final class DbalDatasetRepository implements DatasetRepository
 
     public function projectInfos(): array
     {
-        $rows = SqliteRows::list($this->connection, 'SELECT id, path_with_namespace, name, avatar_url FROM projects');
+        $rows = DbRows::list($this->connection, 'SELECT id, path_with_namespace, name, avatar_url FROM projects');
         $infos = [];
         foreach ($rows as $row) {
             $infos[(int) $row['id']] = [
@@ -64,7 +64,7 @@ final class DbalDatasetRepository implements DatasetRepository
      */
     private function loadTable(string $table, string $sql): array
     {
-        $rows = SqliteRows::list($this->connection, $sql);
+        $rows = DbRows::list($this->connection, $sql);
         $columns = self::TIMESTAMP_COLUMNS[$table];
         if ($columns === []) {
             return $rows;
@@ -73,7 +73,7 @@ final class DbalDatasetRepository implements DatasetRepository
         $out = [];
         foreach ($rows as $row) {
             foreach ($columns as $column) {
-                $row[$column] = SqliteDateTime::fromStorage($row[$column]);
+                $row[$column] = PortableTimestamp::fromStorage($row[$column]);
             }
             $out[] = $row;
         }

@@ -69,8 +69,7 @@ $commit = static fn (string $sha, string $message, int $when): array => [
     'committed_date' => $iso($when),
 ];
 
-$path = sys_get_temp_dir() . '/cr-dashboard-fixture-' . uniqid('', true) . '.sqlite';
-$config = TestAppConfig::create($path);
+$config = TestAppConfig::create();
 $client = new FakeGitLabClient();
 TestSchema::migrate($config);
 $connection = (new ConnectionFactory($config))->create();
@@ -246,6 +245,6 @@ file_put_contents(
     __DIR__ . '/fixture-data.json',
     json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
 );
-unlink($path);
+$connection->close();
 
 echo "fixture written\n";

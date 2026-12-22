@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace App\Review\Infrastructure\Persistence;
 
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 
 use function array_map;
 use function usort;
 
 /**
- * Persists the SQLite-backed refresh cycle/queue state (see docs/feature-sse-refresh.md
+ * Persists the DB-backed refresh cycle/queue state (see docs/feature-sse-refresh.md
  * item 2) in `refresh_queue` plus a handful of `sync_state` keys — the
  * RefreshWorker's persistence boundary, on the DBAL connection:
  *
@@ -119,8 +121,10 @@ final class RefreshQueueStore
     public function enqueue(int $mrId, bool $isNew, int $now): void
     {
         $this->connection->executeStatement(
-            'INSERT OR IGNORE INTO refresh_queue (mr_id, is_new, state, enqueued_at) VALUES (?, ?, \'queued\', ?)',
-            [$mrId, $isNew ? 1 : 0, $now],
+            "INSERT INTO refresh_queue (mr_id, is_new, state, enqueued_at) VALUES (?, ?, 'queued', ?)
+             ON CONFLICT (mr_id) DO NOTHING",
+            [$mrId, $isNew, $now],
+            [ParameterType::INTEGER, ParameterType::BOOLEAN, ParameterType::INTEGER],
         );
     }
 
@@ -130,38 +134,14 @@ final class RefreshQueueStore
      * them, (c) MRs they approved, (d) the rest — ties by `updated_at DESC`.
      * With no user: new MRs first, then `updated_at DESC`.
      *
-     * @return array{mr_id: int, is_new: bool}|null
+     * @return null|array{mr_id: int, is_new: bool}
      */
     public function nextQueuedJob(null|int $userId): null|array
     {
-        // LEFT JOIN: a newly discovered MR (is_new = 1) has no `merge_requests`
-        // row yet — its own fetch is what creates it — so it must still be
-        // selectable; it always ranks first regardless of the joined columns.
-        $rows = SqliteRows::list(
-            $this->connection,
-            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new,
-                    COALESCE(mr.author_id, -1) AS author_id,
-                    COALESCE(strftime('%s', mr.updated_at), rq.enqueued_at) AS updated_at,
-                    EXISTS(SELECT 1 FROM approvals a
-                           WHERE a.merge_request_id = rq.mr_id AND a.user_id = ?) AS approved_by_user
-             FROM refresh_queue rq
-             LEFT JOIN merge_requests mr ON mr.id = rq.mr_id
-             WHERE rq.state = 'queued'",
-            [$userId ?? 0],
-        );
+        $rows = $this->fetchOrderedQueuedRows($userId);
         if ($rows === []) {
             return null;
         }
-
-        usort($rows, function (array $a, array $b) use ($userId): int {
-            $rankA = $this->rank($a, $userId);
-            $rankB = $this->rank($b, $userId);
-            if ($rankA !== $rankB) {
-                return $rankA <=> $rankB;
-            }
-
-            return (int) $b['updated_at'] <=> (int) $a['updated_at'];
-        });
 
         return ['mr_id' => (int) $rows[0]['mr_id'], 'is_new' => (bool) $rows[0]['is_new']];
     }
@@ -175,30 +155,10 @@ final class RefreshQueueStore
      */
     public function orderedQueuedMrIds(null|int $userId): array
     {
-        $rows = SqliteRows::list(
-            $this->connection,
-            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new,
-                    COALESCE(mr.author_id, -1) AS author_id,
-                    COALESCE(strftime('%s', mr.updated_at), rq.enqueued_at) AS updated_at,
-                    EXISTS(SELECT 1 FROM approvals a
-                           WHERE a.merge_request_id = rq.mr_id AND a.user_id = ?) AS approved_by_user
-             FROM refresh_queue rq
-             LEFT JOIN merge_requests mr ON mr.id = rq.mr_id
-             WHERE rq.state = 'queued'",
-            [$userId ?? 0],
+        return array_map(
+            static fn (array $row): int => (int) $row['mr_id'],
+            $this->fetchOrderedQueuedRows($userId),
         );
-
-        usort($rows, function (array $a, array $b) use ($userId): int {
-            $rankA = $this->rank($a, $userId);
-            $rankB = $this->rank($b, $userId);
-            if ($rankA !== $rankB) {
-                return $rankA <=> $rankB;
-            }
-
-            return (int) $b['updated_at'] <=> (int) $a['updated_at'];
-        });
-
-        return array_map(static fn (array $row): int => (int) $row['mr_id'], $rows);
     }
 
     public function markFetching(int $mrId): void
@@ -226,12 +186,12 @@ final class RefreshQueueStore
 
     public function totalCount(): int
     {
-        return (int) SqliteRows::value($this->connection, 'SELECT COUNT(*) FROM refresh_queue');
+        return (int) DbRows::value($this->connection, 'SELECT COUNT(*) FROM refresh_queue');
     }
 
     public function doneCount(): int
     {
-        return (int) SqliteRows::value(
+        return (int) DbRows::value(
             $this->connection,
             "SELECT COUNT(*) FROM refresh_queue WHERE state IN ('done', 'failed')",
         );
@@ -258,6 +218,47 @@ final class RefreshQueueStore
     }
 
     /**
+     * @return list<array<string, int|float|string|null>>
+     */
+    private function fetchOrderedQueuedRows(null|int $userId): array
+    {
+        // LEFT JOIN: a newly discovered MR (is_new = true) has no `merge_requests`
+        // row yet — its own fetch is what creates it — so it must still be
+        // selectable; it always ranks first regardless of the joined columns.
+        $rows = DbRows::list(
+            $this->connection,
+            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new,
+                    COALESCE(mr.author_id, -1) AS author_id,
+                    mr.updated_at AS mr_updated_at,
+                    rq.enqueued_at AS enqueued_at,
+                    EXISTS(SELECT 1 FROM approvals a
+                           WHERE a.merge_request_id = rq.mr_id AND a.user_id = ?) AS approved_by_user
+             FROM refresh_queue rq
+             LEFT JOIN merge_requests mr ON mr.id = rq.mr_id
+             WHERE rq.state = 'queued'",
+            [$userId ?? 0],
+        );
+
+        foreach ($rows as &$row) {
+            $row['updated_at'] = PortableTimestamp::fromStorage($row['mr_updated_at'])
+                ?? (int) $row['enqueued_at'];
+        }
+        unset($row);
+
+        usort($rows, function (array $a, array $b) use ($userId): int {
+            $rankA = $this->rank($a, $userId);
+            $rankB = $this->rank($b, $userId);
+            if ($rankA !== $rankB) {
+                return $rankA <=> $rankB;
+            }
+
+            return (int) $b['updated_at'] <=> (int) $a['updated_at'];
+        });
+
+        return $rows;
+    }
+
+    /**
      * @param array<string, int|float|string|null> $row
      */
     private function rank(array $row, null|int $userId): int
@@ -280,7 +281,7 @@ final class RefreshQueueStore
 
     private function getState(string $key): null|string
     {
-        $value = SqliteRows::value($this->connection, 'SELECT value FROM sync_state WHERE key = ?', [$key]);
+        $value = DbRows::value($this->connection, 'SELECT value FROM sync_state WHERE key = ?', [$key]);
 
         return $value === null ? null : (string) $value;
     }
@@ -288,7 +289,8 @@ final class RefreshQueueStore
     private function setState(string $key, string $value): void
     {
         $this->connection->executeStatement(
-            'INSERT OR REPLACE INTO sync_state (key, value) VALUES (?, ?)',
+            'INSERT INTO sync_state (key, value) VALUES (?, ?)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value',
             [$key, $value],
         );
     }

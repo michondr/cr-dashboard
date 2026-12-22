@@ -27,10 +27,8 @@ use Symfony\Component\HttpFoundation\Request;
 
 use function array_filter;
 use function array_values;
-use function is_file;
 use function json_decode;
 use function json_encode;
-use function unlink;
 
 final class CronSchedulerTest extends TestCase
 {
@@ -42,13 +40,7 @@ final class CronSchedulerTest extends TestCase
 
     protected function setUp(): void
     {
-        foreach (['var/test.sqlite', 'var/test.sqlite-wal', 'var/test.sqlite-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        $this->config = TestAppConfig::create('var/test.sqlite');
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
         $this->store = new CronScheduleStore($this->connection);
@@ -200,5 +192,10 @@ final class CronSchedulerTest extends TestCase
         $badRes = $kernel->handle($putInvalid);
         $kernel->terminate($putInvalid, $badRes);
         self::assertSame(422, $badRes->getStatusCode());
+    }
+
+    protected function tearDown(): void
+    {
+        $this->connection->close();
     }
 }

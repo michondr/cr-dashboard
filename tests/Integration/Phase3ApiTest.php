@@ -28,7 +28,7 @@ use App\Review\Infrastructure\Persistence\DbalUserRepository;
 use App\Review\Infrastructure\Persistence\StandupClearStore;
 use App\Review\Infrastructure\Persistence\UserReviewStateStore;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use App\Tests\Support\FakeGitLabClient;
 use App\Tests\Support\FakeHub;
@@ -39,13 +39,10 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
 use function gmdate;
-use function is_file;
 use function is_string;
 use function json_decode;
 use function json_encode;
-use function random_int;
 use function time;
-use function unlink;
 
 use const DATE_ATOM;
 
@@ -53,7 +50,6 @@ final class Phase3ApiTest extends TestCase
 {
     private const DAY = 86400;
 
-    private string $dbPath = '';
     private AppConfig $config;
     private Connection $connection;
     private FakeHub $hub;
@@ -63,8 +59,7 @@ final class Phase3ApiTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->dbPath = 'var/test-phase3-' . time() . '-' . random_int(1000, 9999) . '.sqlite';
-        $this->config = TestAppConfig::create($this->dbPath);
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
         $this->hub = new FakeHub();
@@ -332,11 +327,6 @@ final class Phase3ApiTest extends TestCase
     protected function tearDown(): void
     {
         $this->connection->close();
-        foreach ([$this->dbPath, $this->dbPath . '-wal', $this->dbPath . '-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
     }
 
     private function seedBasicUsersAndMrs(int $now): void
@@ -359,20 +349,20 @@ final class Phase3ApiTest extends TestCase
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url, head_sha
-            ) VALUES (601, 61, 1, ?, ?, 1, ?, 0, ?, NULL, NULL, ?, ?, ?)',
+            ) VALUES (601, 61, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
             [
                 'REC-601 - Open with discussion',
                 'desc',
                 'opened',
-                SqliteDateTime::toStorage($now - (2 * self::DAY)),
-                SqliteDateTime::toStorage($now - 3600),
+                PortableTimestamp::toStorage($now - (2 * self::DAY)),
+                PortableTimestamp::toStorage($now - 3600),
                 'https://gitlab.example/mr/61',
                 'sha_601',
             ],
         );
         $this->connection->executeStatement(
-            'INSERT INTO discussions (merge_request_id, user_id, created_at, resolved) VALUES (601, 2, ?, 0)',
-            [SqliteDateTime::toStorage($now - 3600)],
+            'INSERT INTO discussions (merge_request_id, user_id, created_at, resolved) VALUES (601, 2, ?, FALSE)',
+            [PortableTimestamp::toStorage($now - 3600)],
         );
 
         // MR 602: already merged, approved earlier by Bob (Standup retention!)
@@ -380,21 +370,21 @@ final class Phase3ApiTest extends TestCase
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url, head_sha
-            ) VALUES (602, 62, 1, ?, ?, 1, ?, 0, ?, ?, NULL, ?, ?, ?)',
+            ) VALUES (602, 62, 1, ?, ?, 1, ?, FALSE, ?, ?, NULL, ?, ?, ?)',
             [
                 'REC-602 - Already merged standup MR',
                 'desc',
                 'merged',
-                SqliteDateTime::toStorage($now - (3 * self::DAY)),
-                SqliteDateTime::toStorage($now - 1800),
-                SqliteDateTime::toStorage($now - 1800),
+                PortableTimestamp::toStorage($now - (3 * self::DAY)),
+                PortableTimestamp::toStorage($now - 1800),
+                PortableTimestamp::toStorage($now - 1800),
                 'https://gitlab.example/mr/62',
                 'sha_602',
             ],
         );
         $this->connection->executeStatement(
             'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (602, 2, ?)',
-            [SqliteDateTime::toStorage($now - 3600)],
+            [PortableTimestamp::toStorage($now - 3600)],
         );
 
         // MR 603: open, untouched by Bob
@@ -402,13 +392,13 @@ final class Phase3ApiTest extends TestCase
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url, head_sha
-            ) VALUES (603, 63, 1, ?, ?, 1, ?, 0, ?, NULL, NULL, ?, ?, ?)',
+            ) VALUES (603, 63, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
             [
                 'REC-603 - Needs review',
                 'desc',
                 'opened',
-                SqliteDateTime::toStorage($now - self::DAY),
-                SqliteDateTime::toStorage($now - 3600),
+                PortableTimestamp::toStorage($now - self::DAY),
+                PortableTimestamp::toStorage($now - 3600),
                 'https://gitlab.example/mr/63',
                 'sha_603',
             ],

@@ -5,13 +5,13 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\Commit\CommitRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 
 /**
- * DBAL-backed {@see CommitRepository}. Upserting on (mr_id, sha) keeps a
- * re-pushed branch on the same rows; only the current tip set is marked
- * `current`.
+ * DBAL-backed {@see CommitRepository}. Upserting on (merge_request_id, sha)
+ * keeps a re-pushed branch on the same rows; only the current tip set is
+ * marked `current`.
  */
 final class DbalCommitRepository implements CommitRepository
 {
@@ -21,16 +21,16 @@ final class DbalCommitRepository implements CommitRepository
 
     public function markAllNonCurrent(int $mrId): void
     {
-        $this->connection->executeStatement('UPDATE commits SET current = 0 WHERE merge_request_id = ?', [$mrId]);
+        $this->connection->executeStatement('UPDATE commits SET current = FALSE WHERE merge_request_id = ?', [$mrId]);
     }
 
     public function upsert(int $mrId, string $sha, array $commit): void
     {
         $this->connection->executeStatement(
             'INSERT INTO commits (merge_request_id, sha, message, committed_date, current, additions, deletions)
-             VALUES (?, ?, ?, ?, 1, ?, ?)
-             ON CONFLICT(merge_request_id, sha) DO UPDATE SET
-                current = 1, message = excluded.message,
+             VALUES (?, ?, ?, ?, TRUE, ?, ?)
+             ON CONFLICT (merge_request_id, sha) DO UPDATE SET
+                current = TRUE, message = excluded.message,
                 committed_date = excluded.committed_date',
             [
                 $mrId,
@@ -63,6 +63,6 @@ final class DbalCommitRepository implements CommitRepository
     {
         $value = $commit[$key] ?? null;
 
-        return $value === null ? null : SqliteDateTime::toStorage((int) $value);
+        return $value === null ? null : PortableTimestamp::toStorage((int) $value);
     }
 }

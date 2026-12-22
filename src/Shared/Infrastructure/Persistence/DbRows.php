@@ -6,18 +6,19 @@ namespace App\Shared\Infrastructure\Persistence;
 
 use Doctrine\DBAL\Connection;
 
+use function is_bool;
 use function is_float;
 use function is_int;
 use function is_string;
 
 /**
  * Typed reads off a DBAL connection. DBAL returns rows as `array<string,
- * mixed>`, but the repositories cast to scalars; this boundary normalizes every
- * row to the same `array<string, int|float|string|null>` contract the legacy
- * `Database::query()` exposed, so `(int)`/`(string)` casts stay on known scalar
- * types instead of `mixed`.
+ * mixed>`, and PostgreSQL returns PHP `bool` values for BOOLEAN columns and
+ * EXISTS() expressions. This boundary normalizes booleans to 0/1 ints and
+ * every row to `array<string, int|float|string|null>` so callers stay on known
+ * scalar types instead of `mixed`.
  */
-final class SqliteRows
+final class DbRows
 {
     /**
      * @param list<int|float|string|null> $params
@@ -37,7 +38,7 @@ final class SqliteRows
     /**
      * @param list<int|float|string|null> $params
      *
-     * @return array<string, int|float|string|null>|null
+     * @return null|array<string, int|float|string|null>
      */
     public static function first(Connection $connection, string $sql, array $params = []): null|array
     {
@@ -50,16 +51,20 @@ final class SqliteRows
     }
 
     /**
-     * A single scalar column value; SQLite returns numbers as int/float and
-     * text as string, so any other type is dropped as if it were null.
+     * A single scalar column value; booleans are normalized to 0/1 ints.
      *
      * @param list<int|float|string|null> $params
      */
     public static function value(Connection $connection, string $sql, array $params = []): null|int|float|string
     {
-        $value = $connection->fetchOne($sql, $params);
-        if ($value === false) {
+        $row = $connection->fetchNumeric($sql, $params);
+        if ($row === false) {
             return null;
+        }
+
+        $value = $row[0] ?? null;
+        if (is_bool($value)) {
+            return $value ? 1 : 0;
         }
         if ($value === null || is_int($value) || is_float($value) || is_string($value)) {
             return $value;
@@ -76,6 +81,10 @@ final class SqliteRows
     private static function normalize(array $row): array
     {
         foreach ($row as $key => $value) {
+            if (is_bool($value)) {
+                $row[$key] = $value ? 1 : 0;
+                continue;
+            }
             if (is_int($value) || is_float($value) || is_string($value) || $value === null) {
                 continue;
             }

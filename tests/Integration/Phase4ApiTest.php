@@ -43,22 +43,17 @@ use Symfony\Component\HttpFoundation\Request;
 use function is_array;
 use function json_decode;
 use function json_encode;
-use function sys_get_temp_dir;
 use function time;
-use function uniqid;
-use function unlink;
 
 final class Phase4ApiTest extends TestCase
 {
-    private string $dbPath;
     private AppConfig $config;
     private Connection $connection;
     private FakeHub $hub;
 
     protected function setUp(): void
     {
-        $this->dbPath = sys_get_temp_dir() . '/cr-phase4-' . uniqid('', true) . '.sqlite';
-        $this->config = TestAppConfig::create($this->dbPath);
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
         $this->hub = new FakeHub();
@@ -448,9 +443,6 @@ final class Phase4ApiTest extends TestCase
     protected function tearDown(): void
     {
         $this->connection->close();
-        @unlink($this->dbPath);
-        @unlink($this->dbPath . '-wal');
-        @unlink($this->dbPath . '-shm');
     }
 
     private function createHealthService(): GitLabHealthService

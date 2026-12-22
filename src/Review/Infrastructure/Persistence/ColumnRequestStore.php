@@ -144,16 +144,14 @@ final class ColumnRequestStore
         $at = $now ?? time();
         $createdStorage = PortableTimestamp::toStorage($at);
 
-        $this->connection->insert('column_requests', [
-            'column_name' => $name,
-            'description' => $desc,
-            'requested_by' => $author,
-            'status' => self::STATUS_OPEN,
-            'created_at' => $createdStorage,
-            'resolved_at' => null,
-        ]);
+        $rawId = $this->connection->fetchOne(
+            'INSERT INTO column_requests (column_name, description, requested_by, status, created_at, resolved_at)
+             VALUES (?, ?, ?, ?, ?, NULL)
+             RETURNING id',
+            [$name, $desc, $author, self::STATUS_OPEN, $createdStorage],
+        );
 
-        $id = (int) $this->connection->lastInsertId();
+        $id = is_int($rawId) ? $rawId : (is_string($rawId) ? (int) $rawId : 0);
         $created = $this->find($id);
         if ($created === null) {
             throw new InvalidArgumentException('Failed to load created column request.');

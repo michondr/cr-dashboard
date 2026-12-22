@@ -89,7 +89,7 @@ final class GitMirrorServiceTest extends TestCase
         $barePath = $reposDir . '/42.git';
         $this->git($this->tmpDir, ['clone', '--bare', $workDir, $barePath]);
 
-        $config = TestAppConfig::create($this->tmpDir . '/db.sqlite', ['gitReposDir' => $reposDir]);
+        $config = TestAppConfig::create(null, ['gitReposDir' => $reposDir]);
         $service = new GitMirrorService($config, null, $this->runner);
 
         self::assertTrue($service->hasMirror(42));
@@ -179,7 +179,7 @@ final class GitMirrorServiceTest extends TestCase
             }
         };
 
-        $config = TestAppConfig::create($this->tmpDir . '/db.sqlite', [
+        $config = TestAppConfig::create(null, [
             'gitReposDir' => $this->tmpDir . '/repos-fail',
             'gitlabToken' => $secret,
         ]);
