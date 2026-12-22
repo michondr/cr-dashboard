@@ -2506,6 +2506,9 @@ a.pill-ci:hover {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+.cr-file-copy-btn {
+    flex-shrink: 0;
+}
 .cov-pill {
     font-size: 10.5px;
     color: var(--ok);
@@ -2718,7 +2721,8 @@ a.pill-ci:hover {
     border-color: var(--border-subtle);
     color: var(--text);
 }
-.note-copy-link.is-copied {
+.note-copy-link.is-copied,
+.cr-file-copy-btn.is-copied {
     color: var(--ok);
     background: color-mix(in srgb, var(--ok) 15%, transparent);
     border-color: color-mix(in srgb, var(--ok) 45%, var(--border-subtle));

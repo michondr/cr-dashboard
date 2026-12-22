@@ -1482,6 +1482,19 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(existingCopyBtn).toHaveClass(/is-copied/);
     await expect(existingCopyBtn).toContainText('Copied');
 
+    // File header has a compact "Copy file path" button right next to the file name (works on plain HTTP fallback too!)
+    const firstFileCopyBtn = page.locator('.cr-file-card .cr-file-copy-btn').first();
+    await expect(firstFileCopyBtn).toBeVisible();
+    await expect(firstFileCopyBtn).toHaveAttribute('title', 'Copy file path');
+    const firstFilePathText = (await page.locator('.cr-file-card .cr-file-path').first().textContent())?.trim();
+    await expect(firstFileCopyBtn).toHaveAttribute('data-file-path', firstFilePathText || '');
+    await firstFileCopyBtn.click();
+    await expect(firstFileCopyBtn).toHaveClass(/is-copied/);
+    await expect(firstFileCopyBtn).toContainText('Copied');
+    // Clicking the copy button must NOT accidentally toggle Seen or collapse the file
+    await expect(page.locator('.cr-file-card').first()).not.toHaveClass(/is-seen/);
+    await expect(page.locator('.cr-file-card').first()).not.toHaveClass(/is-collapsed/);
+
     // Reply to inline discussion via Ctrl+Enter (no stray newline inserted) & verify reply note also gets Open + Copy buttons
     const replyBox = page.locator('.inline-reply-form textarea');
     await replyBox.fill('Great catch — extracted to RuntimeConfig.');

@@ -130,6 +130,15 @@ const NOTE_COPY_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="non
 const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
 
 /**
+ * Resolves the canonical file path to copy from a CR Viewer file header
+ * (`new_path` -> `path` -> `old_path`).
+ */
+export function resolveFileCopyPath(fileMeta) {
+    if (!fileMeta || typeof fileMeta !== 'object') return '';
+    return String(fileMeta.new_path || fileMeta.path || fileMeta.old_path || '').trim();
+}
+
+/**
  * Resolves a GitLab note permalink (`<mr.web_url>#note_<id>`) from the note's
  * backend `web_url` field with safe fallback to the MR's `web_url` + numeric ID.
  */
@@ -1373,8 +1382,33 @@ export class CrViewerController {
         if (isTest) {
             headLeft.appendChild(el('span', 'file-kind-pill is-test', 'TEST'));
         }
+        const copyPath = resolveFileCopyPath(fileMeta);
+        const copyFileBtn = el('button', 'note-action-btn cr-file-copy-btn');
+        copyFileBtn.type = 'button';
+        copyFileBtn.title = 'Copy file path';
+        copyFileBtn.setAttribute('aria-label', copyPath ? `Copy file path ${copyPath}` : 'Copy file path');
+        copyFileBtn.dataset.filePath = copyPath;
+        copyFileBtn.innerHTML = NOTE_COPY_SVG;
+        let copyResetTimer = null;
+        copyFileBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const ok = await copyTextToClipboard(copyPath);
+            if (ok) {
+                copyFileBtn.classList.add('is-copied');
+                copyFileBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
+                clearTimeout(copyResetTimer);
+                copyResetTimer = setTimeout(() => {
+                    copyFileBtn.classList.remove('is-copied');
+                    copyFileBtn.innerHTML = NOTE_COPY_SVG;
+                }, 1500);
+            } else {
+                this.deps.onToast('Could not copy file path to clipboard.', 'warn');
+            }
+        });
+
         headLeft.append(
             el('span', 'cr-file-path mono-sm', fileMeta.path),
+            copyFileBtn,
             el('span', 'changes-add mono-sm', `+${fileMeta.additions ?? 0}`),
             el('span', 'changes-del mono-sm', `-${fileMeta.deletions ?? 0}`),
         );

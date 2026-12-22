@@ -41,6 +41,7 @@ import {
 } from '../../public/syntax.js';
 import {
     resolveNoteWebUrl,
+    resolveFileCopyPath,
     copyTextToClipboard,
 } from '../../public/cr-viewer.js';
 
@@ -469,4 +470,16 @@ test('resolveNoteWebUrl builds #note_<id> links and copyTextToClipboard supports
     assert.equal(appended, true);
     assert.equal(removed, true);
     assert.equal(copiedViaExec, 'https://gitlab.example/mr/9#note_789');
+
+    // File header path resolver prefers new_path -> path -> old_path
+    assert.equal(
+        resolveFileCopyPath({ new_path: 'src/New.php', path: 'src/Path.php', old_path: 'src/Old.php' }),
+        'src/New.php',
+    );
+    assert.equal(
+        resolveFileCopyPath({ path: 'src/Service/Sort.php', old_path: 'src/Legacy/Sort.php' }),
+        'src/Service/Sort.php',
+    );
+    assert.equal(resolveFileCopyPath({ old_path: 'src/Deleted.php' }), 'src/Deleted.php');
+    assert.equal(resolveFileCopyPath(null), '');
 });
