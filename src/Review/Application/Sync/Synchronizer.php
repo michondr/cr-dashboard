@@ -452,12 +452,16 @@ final class Synchronizer
         $onProgress(++$done, $expected);
 
         $pipelines = $this->client->pipelines($projectId, $iid);
-        foreach ($pipelines as $pipeline) {
+        usort(
+            $pipelines,
+            fn (array $a, array $b): int => $this->intValue($b, 'id') <=> $this->intValue($a, 'id'),
+        );
+        foreach ($pipelines as $idx => $pipeline) {
             if (!is_array($pipeline)) {
                 continue;
             }
-            $status = $this->stringValue($pipeline, 'status');
-            if ($status === 'running' || $status === 'pending') {
+            $status = $this->resolvePipelineStatus($pipeline);
+            if ($status === 'running' || $status === 'pending' || ($idx === 0 && $status === 'success')) {
                 $expected++;
             }
         }
@@ -849,7 +853,7 @@ final class Synchronizer
             fn (array $a, array $b): int => $this->intValue($b, 'id') <=> $this->intValue($a, 'id'),
         );
 
-        foreach ($pipelines as $pipeline) {
+        foreach ($pipelines as $idx => $pipeline) {
             if (!is_array($pipeline)) {
                 continue;
             }
@@ -857,7 +861,7 @@ final class Synchronizer
             if ($pipelineId === 0) {
                 continue;
             }
-            $status = $this->stringValue($pipeline, 'status');
+            $status = $this->resolvePipelineStatus($pipeline);
 
             $this->pipelines->upsertPipeline([
                 'id' => $pipelineId,
@@ -867,10 +871,32 @@ final class Synchronizer
                 'updated_at' => $this->parseTime($pipeline['updated_at'] ?? null),
             ]);
 
-            if ($status === 'running' || $status === 'pending') {
+            if ($status === 'running' || $status === 'pending' || ($idx === 0 && $status === 'success')) {
                 $this->storeJobs($mrId, $projectId, $pipelineId);
             }
         }
+    }
+
+    /**
+     * Normalizes GitLab's `detailed_status` warning indicator (`success-with-warnings`
+     * / `status_warning`) into `'warning'` so pipelines that passed with allowed
+     * failures surface cleanly even without a separate jobs lookup.
+     *
+     * @param array<array-key, mixed> $pipeline
+     */
+    private function resolvePipelineStatus(array $pipeline): string
+    {
+        $status = $this->stringValue($pipeline, 'status');
+        $detailed = $pipeline['detailed_status'] ?? null;
+        if (is_array($detailed)) {
+            $group = $this->stringValue($detailed, 'group');
+            $icon = $this->stringValue($detailed, 'icon');
+            if ($group === 'success-with-warnings' || $icon === 'status_warning') {
+                return 'warning';
+            }
+        }
+
+        return $status;
     }
 
     private function storeJobs(int $mrId, int $projectId, int $pipelineId): void
@@ -883,12 +909,16 @@ final class Synchronizer
             if ($jobId === 0) {
                 continue;
             }
+            $jobStatus = $this->stringValue($job, 'status');
+            if ($jobStatus === 'failed' && $this->boolValue($job, 'allow_failure')) {
+                $jobStatus = 'warning';
+            }
 
             $this->pipelines->upsertJob([
                 'id' => $jobId,
                 'pipeline_id' => $pipelineId,
                 'merge_request_id' => $mrId,
-                'status' => $this->stringValue($job, 'status'),
+                'status' => $jobStatus,
             ]);
         }
     }

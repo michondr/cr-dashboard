@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { normalizeCiState } from '../../public/ci-status.js';
 import {
     KANBAN_COLUMN_ORDER,
     VIEW_TABLE,
@@ -8,6 +9,10 @@ import {
     saveWorkspaceView,
     loadShowStale,
     saveShowStale,
+    loadShowMyMrs,
+    saveShowMyMrs,
+    loadHideDraftsPref,
+    saveHideDraftsPref,
     prepareKanbanColumns,
     formatCiPill,
 } from '../../public/kanban.js';
@@ -103,7 +108,7 @@ test('prepareKanbanColumns excludes stale MRs from Needs my review by default, r
     assert.equal(loadShowStale(store), false);
 });
 
-test('formatCiPill maps pipeline statuses to compact CI pills and flags running pipelines', () => {
+test('formatCiPill and normalizeCiState map success, warning, error, running, pending, and canceled cleanly', () => {
     assert.equal(formatCiPill(null), null);
     assert.equal(formatCiPill({ status: '', indicator: 'none' }), null);
     assert.deepEqual(formatCiPill({ status: 'success', indicator: 'check' }), {
@@ -111,7 +116,13 @@ test('formatCiPill maps pipeline statuses to compact CI pills and flags running 
         cls: 'pill-ci-pass',
         running: false,
     });
-    assert.deepEqual(formatCiPill({ status: 'failed', indicator: 'cross' }), {
+    assert.deepEqual(formatCiPill({ status: 'warning', indicator: 'warning' }), {
+        label: 'CI: warn',
+        cls: 'pill-ci-warn',
+        running: false,
+    });
+    assert.equal(normalizeCiState({ status: 'success-with-warnings' }).state, 'warning');
+    assert.deepEqual(formatCiPill({ status: 'failed', indicator: 'fail' }), {
         label: 'CI: fail',
         cls: 'pill-ci-fail',
         running: false,
@@ -133,7 +144,7 @@ test('formatCiPill maps pipeline statuses to compact CI pills and flags running 
     });
 });
 
-test('Workspace view preference persists cleanly across Table and Kanban', () => {
+test('Workspace view, Show my MRs, and Hide drafts preferences persist cleanly', () => {
     const store = memoryStorage();
     assert.equal(loadWorkspaceView(store), VIEW_TABLE);
 
@@ -142,6 +153,18 @@ test('Workspace view preference persists cleanly across Table and Kanban', () =>
 
     saveWorkspaceView('invalid-value', store);
     assert.equal(loadWorkspaceView(store), VIEW_TABLE);
+
+    assert.equal(loadShowMyMrs(store), true);
+    saveShowMyMrs(false, store);
+    assert.equal(loadShowMyMrs(store), false);
+    saveShowMyMrs(true, store);
+    assert.equal(loadShowMyMrs(store), true);
+
+    assert.equal(loadHideDraftsPref(store), null);
+    saveHideDraftsPref(true, store);
+    assert.equal(loadHideDraftsPref(store), true);
+    saveHideDraftsPref(false, store);
+    assert.equal(loadHideDraftsPref(store), false);
 });
 
 test('Sidebar width clamping and state persistence work reliably', () => {

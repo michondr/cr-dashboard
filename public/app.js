@@ -8,6 +8,10 @@ import {
     saveWorkspaceView,
     loadShowStale,
     saveShowStale,
+    loadShowMyMrs,
+    saveShowMyMrs,
+    loadHideDraftsPref,
+    saveHideDraftsPref,
     renderKanbanBoard,
 } from './kanban.js';
 import {
@@ -37,6 +41,7 @@ import {
     formatExcludeUsersParam,
     filterVisibleUsers,
 } from './hidden-users.js';
+import { renderCiStatusIcon } from './ci-status.js';
 
 const REFRESH_MS = 60_000;
 
@@ -66,6 +71,7 @@ const TABLE_COLUMNS = [
 // and draft setting back even after closing the tab.
 const USER_COOKIE = 'cr-user';
 const HIDE_DRAFTS_COOKIE = 'cr-hide-drafts';
+const SHOW_MY_MRS_COOKIE = 'cr-show-my-mrs';
 const COOKIE_MAX_AGE = 'max-age=31536000; path=/; samesite=lax';
 
 function cookieValue(name) {
@@ -217,9 +223,9 @@ let state = {
     userId: readUserId(),
     hideDrafts: readHideDrafts(),
     showStale: loadShowStale(),
+    showMyMrs: readShowMyMrs(),
     view: loadWorkspaceView(),
     sidebar: loadSidebarState(),
-    showAuthoredStrip: false,
     focusedMetricKey: null,
     refreshIntervalSeconds: readRefreshInterval(),
     refreshDeadline: null,
@@ -234,6 +240,8 @@ let usersById = new Map();
 let allUsers = [];
 let leaderboardData = null;
 let busyMrIds = new Set();
+let refreshQueuedIds = new Set();
+let refreshFetchingIds = new Set();
 let sseErrorStreak = 0;
 let kanbanSyncTimer = null;
 let phase2Ui = null;
@@ -460,6 +468,10 @@ function refreshProgressRow(mrId) {
     return document.querySelector(`.mr-row[data-mr-id="${CSS.escape(String(mrId))}"]`);
 }
 
+function refreshProgressCard(mrId) {
+    return document.querySelector(`.k-card[data-mr-id="${CSS.escape(String(mrId))}"]`);
+}
+
 function handleRefreshEvent(payload) {
     if (payload.type === 'health') {
         if (phase2Ui) {
@@ -484,11 +496,18 @@ function handleRefreshEvent(payload) {
     }
 
     if (payload.type === 'cycle_started') {
-        // Follow-up F1: mark every row the worker just queued so the queue
-        // order is visible before the first progress event for it arrives.
+        // Follow-up F1: mark every row & Kanban card the worker just queued so
+        // the queue order is visible before the first progress event arrives.
         const queuedIds = new Set((payload.mr_ids || []).map(String));
+        refreshQueuedIds = queuedIds;
+        refreshFetchingIds = new Set();
         for (const row of document.querySelectorAll('.mr-row')) {
             row.classList.toggle('refresh-queued', queuedIds.has(row.dataset.mrId));
+            row.classList.remove('refresh-fetching');
+        }
+        for (const card of document.querySelectorAll('.k-card')) {
+            card.classList.toggle('refresh-queued', queuedIds.has(card.dataset.mrId));
+            card.classList.remove('refresh-fetching');
         }
         setPullActivity({
             active: true,
@@ -502,9 +521,11 @@ function handleRefreshEvent(payload) {
     }
 
     if (payload.type === 'cycle_done') {
-        for (const row of document.querySelectorAll('.refresh-queued, .refresh-fetching')) {
-            row.classList.remove('refresh-queued', 'refresh-fetching');
-            row.style.removeProperty('--refresh-progress');
+        refreshQueuedIds = new Set();
+        refreshFetchingIds = new Set();
+        for (const elNode of document.querySelectorAll('.refresh-queued, .refresh-fetching')) {
+            elNode.classList.remove('refresh-queued', 'refresh-fetching');
+            elNode.style.removeProperty('--refresh-progress');
         }
         setPullActivity({ active: false });
         // Rows were already patched in place per `done` event; the charts and
@@ -515,13 +536,23 @@ function handleRefreshEvent(payload) {
     }
 
     if (payload.type === 'progress') {
+        const idStr = String(payload.mr_id);
+        refreshQueuedIds.delete(idStr);
+        refreshFetchingIds.add(idStr);
+        const expected = payload.requests_expected || 0;
+        const ratio = expected > 0 ? payload.requests_done / expected : 0;
+        const clamped = String(Math.min(1, Math.max(0, ratio)));
         const row = refreshProgressRow(payload.mr_id);
         if (row) {
             row.classList.remove('refresh-queued');
             row.classList.add('refresh-fetching');
-            const expected = payload.requests_expected || 0;
-            const ratio = expected > 0 ? payload.requests_done / expected : 0;
-            row.style.setProperty('--refresh-progress', String(Math.min(1, Math.max(0, ratio))));
+            row.style.setProperty('--refresh-progress', clamped);
+        }
+        const card = refreshProgressCard(payload.mr_id);
+        if (card) {
+            card.classList.remove('refresh-queued');
+            card.classList.add('refresh-fetching');
+            card.style.setProperty('--refresh-progress', clamped);
         }
         setPullActivity({ active: true });
         triggerApiShot('gitlab');
@@ -530,10 +561,18 @@ function handleRefreshEvent(payload) {
     }
 
     if (payload.type === 'done') {
+        const idStr = String(payload.mr_id);
+        refreshQueuedIds.delete(idStr);
+        refreshFetchingIds.delete(idStr);
         const row = refreshProgressRow(payload.mr_id);
         if (row) {
             row.classList.remove('refresh-fetching', 'refresh-queued');
             row.style.removeProperty('--refresh-progress');
+        }
+        const card = refreshProgressCard(payload.mr_id);
+        if (card) {
+            card.classList.remove('refresh-fetching', 'refresh-queued');
+            card.style.removeProperty('--refresh-progress');
         }
         bumpPullDone();
 
@@ -726,11 +765,49 @@ async function refetchAndPatchRow(mrId) {
 }
 
 function readHideDrafts() {
-    return cookieValue(HIDE_DRAFTS_COOKIE) === '1';
+    const fromCookie = cookieValue(HIDE_DRAFTS_COOKIE);
+    if (fromCookie !== null) {
+        return fromCookie === '1';
+    }
+    const stored = loadHideDraftsPref();
+    return stored === true;
 }
 
 function saveHideDrafts(hidden) {
+    saveHideDraftsPref(hidden);
     setCookie(HIDE_DRAFTS_COOKIE, hidden ? '1' : '0');
+}
+
+function readShowMyMrs() {
+    const fromCookie = cookieValue(SHOW_MY_MRS_COOKIE);
+    if (fromCookie !== null) {
+        return fromCookie !== '0';
+    }
+    return loadShowMyMrs();
+}
+
+function saveShowMyMrsPref(show) {
+    const normalized = saveShowMyMrs(show);
+    setCookie(SHOW_MY_MRS_COOKIE, normalized ? '1' : '0');
+    return normalized;
+}
+
+function syncTopbarToggleButtons() {
+    const hideBtn = document.getElementById('hide-drafts');
+    if (hideBtn) {
+        hideBtn.classList.toggle('is-active', Boolean(state.hideDrafts));
+        hideBtn.setAttribute('aria-pressed', String(Boolean(state.hideDrafts)));
+    }
+    const myMrsBtn = document.getElementById('btn-show-my-mrs');
+    if (myMrsBtn) {
+        const hasUser = Boolean(state.userId);
+        myMrsBtn.disabled = !hasUser;
+        myMrsBtn.classList.toggle('is-active', hasUser && Boolean(state.showMyMrs));
+        myMrsBtn.setAttribute('aria-pressed', String(hasUser && Boolean(state.showMyMrs)));
+        myMrsBtn.title = hasUser
+            ? 'Show or hide your authored MRs in Table and Kanban'
+            : 'Select a reviewer to show or hide your authored MRs in Table and Kanban';
+    }
 }
 
 function syncAggModeSwitch() {
@@ -926,9 +1003,11 @@ function renderKanban() {
         userId: state.userId,
         hideDrafts: state.hideDrafts,
         showStale: state.showStale,
-        showAuthoredStrip: state.showAuthoredStrip,
+        showAuthoredStrip: state.showMyMrs,
         jiraUrl: state.jiraUrl || '',
         busyMrIds,
+        refreshQueuedIds,
+        refreshFetchingIds,
         onSelectUser: (uid) => {
             state.userId = uid || null;
             const select = document.getElementById('user-filter-select');
@@ -937,29 +1016,14 @@ function renderKanban() {
             }
             setUrlUser(state.userId);
             saveUserId(state.userId);
+            syncTopbarToggleButtons();
             lastRenderedFingerprint = null;
             loadData(state.bucket);
-        },
-        onToggleHideDrafts: () => {
-            state.hideDrafts = !state.hideDrafts;
-            saveHideDrafts(state.hideDrafts);
-            const hideCb = document.getElementById('hide-drafts');
-            if (hideCb) {
-                hideCb.checked = state.hideDrafts;
-            }
-            if (chartData) {
-                renderMrList(chartData);
-                renderKanban();
-            }
         },
         onToggleShowStale: () => {
             state.showStale = saveShowStale(!state.showStale);
             lastRenderedFingerprint = null;
             loadData(state.bucket);
-        },
-        onToggleAuthoredStrip: () => {
-            state.showAuthoredStrip = !state.showAuthoredStrip;
-            renderKanban();
         },
         onClearApproved: () => clearStandupApproved(),
         onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
@@ -1191,15 +1255,24 @@ function reconcileMrList(data) {
 
     const expectedMrs = (data.mrs || []).filter((mr) => {
         if (isDraftHidden(mr)) return false;
-        if (state.userId && String(mr.author.id) !== state.userId && mr.stale && !state.showStale) {
-            return false;
+        if (state.userId) {
+            if (String(mr.author.id) === state.userId) {
+                return Boolean(state.showMyMrs);
+            }
+            if (mr.stale && !state.showStale) {
+                return false;
+            }
         }
         return true;
     });
     const expectedById = new Map(expectedMrs.map((mr) => [String(mr.id), mr]));
 
-    const hasSections = container.querySelector('.mr-section') !== null;
-    const structureMatches = state.userId ? hasSections : !hasSections;
+    const sections = [...container.querySelectorAll('.mr-section')];
+    const hasSections = sections.length > 0;
+    const hasAuthoredSection = sections.some((s) => (s.querySelector('.mr-section-heading')?.textContent || '').startsWith('Authored by me ('));
+    const structureMatches = state.userId
+        ? (hasSections && hasAuthoredSection === Boolean(state.showMyMrs))
+        : !hasSections;
     if (!structureMatches) {
         renderMrList(data);
         if (tableSurface) {
@@ -1567,26 +1640,10 @@ function hideDescTip() {
 
 function renderPipeline(p) {
     const cell = el('span', 'pipe-cell');
-    if (!p || p.indicator === 'none') {
-        return cell;
+    const icon = renderCiStatusIcon(p, { size: 18, includePipeClasses: true });
+    if (icon) {
+        cell.appendChild(icon);
     }
-
-    const mark = el('span', `pipe ${p.indicator}`);
-    if (p.indicator === 'check') {
-        mark.textContent = '✓';
-    } else if (p.indicator === 'fail') {
-        mark.textContent = '✗';
-    } else if (p.indicator === 'neutral') {
-        mark.textContent = '–';
-    } else if (p.indicator === 'spinner') {
-        mark.classList.add('spinner');
-        if (p.tint === 'fail') {
-            mark.classList.add('tint-fail');
-        } else if (p.tint === 'warn') {
-            mark.classList.add('tint-warn');
-        }
-    }
-    cell.appendChild(mark);
 
     return cell;
 }
@@ -2277,14 +2334,17 @@ function renderMrList(data) {
             return a.created_at < b.created_at ? -1 : 1;
         });
         if (headingEl) {
-            headingEl.textContent = `Open Merge Requests (${mine.length + toReview.length})`;
+            const visibleCount = (state.showMyMrs ? mine.length : 0) + toReview.length;
+            headingEl.textContent = `Open Merge Requests (${visibleCount})`;
         }
         if (returnedSummary) {
             const returnedCount = toReview.filter((mr) => mr.returned_after_changes === true).length;
             returnedSummary.hidden = returnedCount === 0;
             returnedSummary.textContent = `${returnedCount} returned after changes`;
         }
-        container.appendChild(renderMrSection('Authored by me', mine));
+        if (state.showMyMrs) {
+            container.appendChild(renderMrSection('Authored by me', mine));
+        }
         container.appendChild(renderMrSection('Awaiting my review', toReview));
         return;
     }
@@ -2429,7 +2489,9 @@ function spliceNewMrRow(mr) {
 
     if (state.userId) {
         if (String(mr.author.id) === state.userId) {
-            insertIntoSection(container, 'Authored by me', mr, row);
+            if (state.showMyMrs) {
+                insertIntoSection(container, 'Authored by me', mr, row);
+            }
         } else if (!mr.stale || state.showStale) {
             insertIntoSection(container, 'Awaiting my review', mr, row);
         }
@@ -2970,6 +3032,7 @@ function renderUserFilter(data) {
     if (clear) {
         clear.hidden = !state.userId;
     }
+    syncTopbarToggleButtons();
 }
 
 async function fetchAndStoreTogglMetadata(token) {
@@ -3526,6 +3589,7 @@ document.addEventListener('DOMContentLoaded', () => {
             state.userId = select.value || null;
             setUrlUser(state.userId);
             saveUserId(state.userId);
+            syncTopbarToggleButtons();
             loadData(state.bucket);
         });
     }
@@ -3538,6 +3602,7 @@ document.addEventListener('DOMContentLoaded', () => {
             clear.hidden = true;
             setUrlUser(null);
             saveUserId(null);
+            syncTopbarToggleButtons();
             loadData(state.bucket);
         });
     }
@@ -3547,12 +3612,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // cookie from a previous session.
     saveUserId(state.userId);
 
-    const hideDrafts = document.getElementById('hide-drafts');
-    if (hideDrafts) {
-        hideDrafts.checked = state.hideDrafts;
-        hideDrafts.addEventListener('change', () => {
-            state.hideDrafts = hideDrafts.checked;
-            saveHideDrafts(state.hideDrafts);
+    const showMyMrsBtn = document.getElementById('btn-show-my-mrs');
+    if (showMyMrsBtn) {
+        showMyMrsBtn.addEventListener('click', () => {
+            if (!state.userId) {
+                return;
+            }
+            state.showMyMrs = saveShowMyMrsPref(!state.showMyMrs);
+            syncTopbarToggleButtons();
             if (chartData) {
                 renderMrList(chartData);
                 if (state.view === VIEW_KANBAN) {
@@ -3561,6 +3628,22 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+
+    const hideDraftsBtn = document.getElementById('hide-drafts');
+    if (hideDraftsBtn) {
+        hideDraftsBtn.addEventListener('click', () => {
+            state.hideDrafts = !state.hideDrafts;
+            saveHideDrafts(state.hideDrafts);
+            syncTopbarToggleButtons();
+            if (chartData) {
+                renderMrList(chartData);
+                if (state.view === VIEW_KANBAN) {
+                    renderKanban();
+                }
+            }
+        });
+    }
+    syncTopbarToggleButtons();
 
     document.addEventListener('click', (e) => {
         if (!e.target.closest('.split-dropdown, .col-req-wrap, .col-picker-wrap')) {

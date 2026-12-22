@@ -29,6 +29,11 @@ import {
     formatExcludeUsersParam,
     filterVisibleUsers,
 } from '../../public/hidden-users.js';
+import {
+    estimateFileBodyHeight,
+    computeVirtualWindow,
+    pickNextFetchBatch,
+} from '../../public/diff-virtualizer.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -254,4 +259,57 @@ test('Hidden users preference persists in localStorage and filters users cleanly
     assert.deepEqual(hidden, []);
     // Username matching works too
     assert.equal(isUserHidden(users[0], ['JANE']), true);
+});
+
+test('Diff virtualizer bounds mounted files, keeps pinned composers mounted, and prioritizes visible chunks', () => {
+    assert.ok(estimateFileBodyHeight({ additions: 20, deletions: 5 }, 'unified') >= 200);
+    assert.ok(estimateFileBodyHeight({ additions: 5000, deletions: 0 }, 'split') <= 2200);
+
+    // 40 stacked files (each 300px tall) scrolled to middle (scrollTop=4500, viewport=900)
+    const items = [];
+    for (let i = 0; i < 40; i++) {
+        items.push({
+            key: `c1::src/File${i}.php`,
+            commitSha: i < 25 ? 'c1' : 'c2',
+            path: `src/File${i}.php`,
+            top: i * 300,
+            height: 290,
+            pinned: i === 2, // open composer far above viewport
+            seen: i === 16,  // collapsed seen file inside viewport
+        });
+    }
+
+    const mounted = computeVirtualWindow(items, 4500, 900, 900, 8);
+    // Pinned file #2 stays mounted, seen file #16 stays collapsed, total non-pinned <= 8
+    assert.equal(mounted.has('c1::src/File2.php'), true);
+    assert.equal(mounted.has('c1::src/File16.php'), false);
+    assert.equal(mounted.has('c1::src/File15.php'), true);
+    assert.equal(mounted.has('c1::src/File39.php'), false);
+    assert.ok(mounted.size <= 9);
+
+    // Priority fetch picks visible jumped-to commit c2 files BEFORE earlier unloaded c1 files
+    const loaded = new Set(['c1::src/File0.php', 'c1::src/File1.php']);
+    const inFlight = new Set();
+    const priorityBatch = pickNextFetchBatch(
+        items,
+        loaded,
+        inFlight,
+        ['c1::src/File30.php', 'c1::src/File31.php'],
+        4,
+    );
+    assert.equal(priorityBatch.isPriority, true);
+    assert.equal(priorityBatch.commitSha, 'c2');
+    assert.deepEqual(
+        priorityBatch.items.map((it) => it.path),
+        ['src/File30.php', 'src/File31.php', 'src/File32.php', 'src/File33.php'],
+    );
+
+    // Without priority keys, falls back to sequential background batching
+    const bgBatch = pickNextFetchBatch(items, loaded, inFlight, [], 4);
+    assert.equal(bgBatch.isPriority, false);
+    assert.equal(bgBatch.commitSha, 'c1');
+    assert.deepEqual(
+        bgBatch.items.map((it) => it.path),
+        ['src/File2.php', 'src/File3.php', 'src/File4.php', 'src/File5.php'],
+    );
 });

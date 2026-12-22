@@ -44,6 +44,7 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
 use function array_column;
+use function count;
 use function gzencode;
 use function is_array;
 use function json_decode;

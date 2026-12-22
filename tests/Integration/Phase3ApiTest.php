@@ -325,6 +325,141 @@ final class Phase3ApiTest extends TestCase
         self::assertCount(3, $neutral);
     }
 
+    public function testStaleMrsExcludedFromKanbanNeedsReviewAndMyViewByDefaultWithIncludeStaleToggle(): void
+    {
+        $now = time();
+        $this->seedBasicUsersAndMrs($now);
+
+        // MR 604: stale (65 days old), untouched by Bob -> must NOT appear in Needs my review by default
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (604, 64, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
+            [
+                'REC-604 - Stale untouched MR',
+                'desc',
+                'opened',
+                PortableTimestamp::toStorage($now - (65 * self::DAY)),
+                PortableTimestamp::toStorage($now - 3600),
+                'https://gitlab.example/mr/64',
+                'sha_604',
+            ],
+        );
+
+        // MR 605: stale (70 days old), already approved by Bob -> MUST stay in Approved (Standup)
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (605, 65, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
+            [
+                'REC-605 - Stale approved MR',
+                'desc',
+                'opened',
+                PortableTimestamp::toStorage($now - (70 * self::DAY)),
+                PortableTimestamp::toStorage($now - 3600),
+                'https://gitlab.example/mr/65',
+                'sha_605',
+            ],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (605, 2, ?)',
+            [PortableTimestamp::toStorage($now - 1800)],
+        );
+
+        // Default buildKanban ($includeStale = false): MR 604 excluded, MR 605 retained in Approved (Standup)
+        $kanbanDefault = $this->apiBuilder->buildKanban(2, $now);
+        self::assertSame([603], array_column($kanbanDefault['needs_review'], 'id'));
+        self::assertSame(1, $kanbanDefault['stale_needs_review_count']);
+        self::assertContains(605, array_column($kanbanDefault['approved_standup'], 'id'));
+
+        // Opt-in buildKanban ($includeStale = true): MR 604 included in Needs my review
+        $kanbanWithStale = $this->apiBuilder->buildKanban(2, $now, [], true);
+        self::assertContains(603, array_column($kanbanWithStale['needs_review'], 'id'));
+        self::assertContains(604, array_column($kanbanWithStale['needs_review'], 'id'));
+        self::assertSame(1, $kanbanWithStale['stale_needs_review_count']);
+
+        // Table /api/data?user=2 also excludes stale MR 604 by default and includes it with include_stale=1
+        $dataDefault = $this->apiBuilder->build('day', $now, 2);
+        /** @var list<array{id: int}> $defaultMrs */
+        $defaultMrs = $dataDefault['mrs'];
+        self::assertNotContains(604, array_column($defaultMrs, 'id'));
+        self::assertNull($this->apiBuilder->buildMr(604, $now, 2, [], false));
+        self::assertNotNull($this->apiBuilder->buildMr(604, $now, 2, [], true));
+    }
+
+    public function testSynchronizerDetectsPipelineWarningFromDetailedStatusAndAllowFailureJob(): void
+    {
+        $now = time();
+        $client = new FakeGitLabClient();
+        $client->projects = [
+            ['id' => 1, 'path_with_namespace' => 'group/app', 'name' => 'App'],
+        ];
+        $client->mergeRequests['opened'] = [
+            [
+                'id' => 701,
+                'iid' => 71,
+                'project_id' => 1,
+                'title' => 'MR with allow_failure warning job',
+                'description' => 'desc',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice'],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => gmdate('c', $now - 7200),
+                'updated_at' => gmdate('c', $now - 300),
+                'web_url' => 'https://gitlab.example/mr/71',
+                'diff_refs' => ['head_sha' => 'sha_701'],
+            ],
+            [
+                'id' => 702,
+                'iid' => 72,
+                'project_id' => 1,
+                'title' => 'MR with detailed_status success-with-warnings',
+                'description' => 'desc',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice'],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => gmdate('c', $now - 7200),
+                'updated_at' => gmdate('c', $now - 300),
+                'web_url' => 'https://gitlab.example/mr/72',
+                'diff_refs' => ['head_sha' => 'sha_702'],
+            ],
+        ];
+        $client->pipelinesByIid[71] = [
+            ['id' => 9101, 'status' => 'success', 'created_at' => gmdate('c', $now - 600)],
+        ];
+        $client->jobsByPipeline[9101] = [
+            ['id' => 5001, 'status' => 'success', 'allow_failure' => false],
+            ['id' => 5002, 'status' => 'failed', 'allow_failure' => true],
+        ];
+        $client->pipelinesByIid[72] = [
+            [
+                'id' => 9102,
+                'status' => 'success',
+                'detailed_status' => ['group' => 'success-with-warnings', 'icon' => 'status_warning'],
+                'created_at' => gmdate('c', $now - 600),
+            ],
+        ];
+
+        $sync = $this->createSynchronizer($client);
+        $sync->full($now);
+
+        $mr701 = $this->apiBuilder->buildMr(701, $now);
+        self::assertNotNull($mr701);
+        self::assertSame(
+            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            $mr701['pipeline'],
+        );
+
+        $mr702 = $this->apiBuilder->buildMr(702, $now);
+        self::assertNotNull($mr702);
+        self::assertSame(
+            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            $mr702['pipeline'],
+        );
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();
@@ -404,70 +539,6 @@ final class Phase3ApiTest extends TestCase
                 'sha_603',
             ],
         );
-    }
-
-    public function testStaleMrsExcludedFromKanbanNeedsReviewAndMyViewByDefaultWithIncludeStaleToggle(): void
-    {
-        $now = time();
-        $this->seedBasicUsersAndMrs($now);
-
-        // MR 604: stale (65 days old), untouched by Bob -> must NOT appear in Needs my review by default
-        $this->connection->executeStatement(
-            'INSERT INTO merge_requests (
-                id, iid, project_id, title, description, author_id, state, draft,
-                created_at, merged_at, closed_at, updated_at, web_url, head_sha
-            ) VALUES (604, 64, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
-            [
-                'REC-604 - Stale untouched MR',
-                'desc',
-                'opened',
-                PortableTimestamp::toStorage($now - (65 * self::DAY)),
-                PortableTimestamp::toStorage($now - 3600),
-                'https://gitlab.example/mr/64',
-                'sha_604',
-            ],
-        );
-
-        // MR 605: stale (70 days old), already approved by Bob -> MUST stay in Approved (Standup)
-        $this->connection->executeStatement(
-            'INSERT INTO merge_requests (
-                id, iid, project_id, title, description, author_id, state, draft,
-                created_at, merged_at, closed_at, updated_at, web_url, head_sha
-            ) VALUES (605, 65, 1, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
-            [
-                'REC-605 - Stale approved MR',
-                'desc',
-                'opened',
-                PortableTimestamp::toStorage($now - (70 * self::DAY)),
-                PortableTimestamp::toStorage($now - 3600),
-                'https://gitlab.example/mr/65',
-                'sha_605',
-            ],
-        );
-        $this->connection->executeStatement(
-            'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (605, 2, ?)',
-            [PortableTimestamp::toStorage($now - 1800)],
-        );
-
-        // Default buildKanban ($includeStale = false): MR 604 excluded, MR 605 retained in Approved (Standup)
-        $kanbanDefault = $this->apiBuilder->buildKanban(2, $now);
-        self::assertSame([603], array_column($kanbanDefault['needs_review'], 'id'));
-        self::assertSame(1, $kanbanDefault['stale_needs_review_count']);
-        self::assertContains(605, array_column($kanbanDefault['approved_standup'], 'id'));
-
-        // Opt-in buildKanban ($includeStale = true): MR 604 included in Needs my review
-        $kanbanWithStale = $this->apiBuilder->buildKanban(2, $now, [], true);
-        self::assertContains(603, array_column($kanbanWithStale['needs_review'], 'id'));
-        self::assertContains(604, array_column($kanbanWithStale['needs_review'], 'id'));
-        self::assertSame(1, $kanbanWithStale['stale_needs_review_count']);
-
-        // Table /api/data?user=2 also excludes stale MR 604 by default and includes it with include_stale=1
-        $dataDefault = $this->apiBuilder->build('day', $now, 2);
-        /** @var list<array{id: int}> $defaultMrs */
-        $defaultMrs = $dataDefault['mrs'];
-        self::assertNotContains(604, array_column($defaultMrs, 'id'));
-        self::assertNull($this->apiBuilder->buildMr(604, $now, 2, [], false));
-        self::assertNotNull($this->apiBuilder->buildMr(604, $now, 2, [], true));
     }
 
     private function createSynchronizer(FakeGitLabClient $client): Synchronizer

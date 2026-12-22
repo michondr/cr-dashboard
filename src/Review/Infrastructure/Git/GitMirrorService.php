@@ -10,6 +10,7 @@ use RuntimeException;
 
 use function array_merge;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function base64_encode;
 use function count;
@@ -23,6 +24,7 @@ use function is_dir;
 use function is_resource;
 use function ltrim;
 use function max;
+use function min;
 use function mkdir;
 use function preg_replace;
 use function rtrim;
@@ -330,6 +332,424 @@ final class GitMirrorService
             $limit,
             $testPatterns,
         );
+    }
+
+    /**
+     * Extracts a lightweight manifest of all commits and files (NO hunk/line
+     * arrays) PLUS full parsed diff payloads for only the first
+     * `$initialFilesLimit` files so large MRs open near-instantly.
+     *
+     * @param list<string> $testPatterns
+     *
+     * @return array{
+     *   manifest: bool,
+     *   mode: string,
+     *   head_sha: string,
+     *   base_sha: null|string,
+     *   target_branch: string,
+     *   total_blocks: int,
+     *   total_files: int,
+     *   commits: list<array<string, mixed>>,
+     *   files: list<array<string, mixed>>,
+     *   initial_files: array<string, array<string, mixed>>
+     * }
+     */
+    public function extractDiffManifest(
+        int $projectId,
+        string $headSha,
+        string $targetBranch = 'master',
+        string $mode = 'commits',
+        array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
+        int $initialFilesLimit = 4,
+    ): array {
+        if (!$this->hasMirror($projectId)) {
+            throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $cleanHead = trim($headSha);
+        $resolvedHead = $this->resolveCommitRef($repoPath, $cleanHead);
+        if ($resolvedHead === null) {
+            throw new RuntimeException(sprintf(
+                'Commit "%s" is not present in local mirror for project %d.',
+                $cleanHead,
+                $projectId,
+            ));
+        }
+
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
+        $safeInitial = max(0, min(12, $initialFilesLimit));
+
+        if ($normalizedMode === 'squashed') {
+            $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $resolvedHead) : $resolvedHead;
+            $rawRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'diff',
+                '--raw',
+                '--find-renames',
+                $range,
+            ]);
+            $numRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'diff',
+                '--numstat',
+                '-z',
+                '--find-renames',
+                $range,
+            ]);
+            $rawMeta = $rawRes->isSuccess() ? GitDiffParser::parseRawTree($rawRes->stdout) : [];
+            $numstat = $numRes->isSuccess() ? GitDiffParser::parseNumstatZ($numRes->stdout) : [];
+            $manifestFiles = GitDiffParser::buildManifestFiles($rawMeta, $numstat, $testPatterns);
+
+            $initialFiles = [];
+            if ($safeInitial > 0 && $manifestFiles !== []) {
+                $firstSlice = array_slice($manifestFiles, 0, $safeInitial);
+                $paths = $this->collectGitPaths($firstSlice);
+                $loaded = $this->runTargetedPatch($repoPath, 'squashed', $range, null, $paths, $rawMeta, $testPatterns);
+                foreach ($loaded as $fileDiff) {
+                    $initialFiles['squashed::' . $fileDiff['path']] = $fileDiff;
+                }
+            }
+
+            $totalFiles = count($manifestFiles);
+
+            return [
+                'manifest' => true,
+                'mode' => 'squashed',
+                'head_sha' => $resolvedHead,
+                'base_sha' => $baseSha,
+                'target_branch' => $targetBranch,
+                'total_blocks' => $totalFiles,
+                'total_files' => $totalFiles,
+                'commits' => [],
+                'files' => $manifestFiles,
+                'initial_files' => $initialFiles,
+            ];
+        }
+
+        // Commit-by-commit manifest
+        $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $resolvedHead) : $resolvedHead;
+        $commitHeaders = $this->listCommitHeaders($repoPath, $range);
+        $commits = [];
+        $totalFiles = 0;
+        $initialFiles = [];
+        $remainingInitial = $safeInitial;
+
+        foreach ($commitHeaders as $idx => $meta) {
+            $sha = $meta['sha'];
+            $rawRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'diff-tree',
+                '--no-commit-id',
+                '-r',
+                '--raw',
+                '--root',
+                '--find-renames',
+                $sha,
+            ]);
+            $numRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'diff-tree',
+                '--no-commit-id',
+                '-r',
+                '--numstat',
+                '-z',
+                '--root',
+                '--find-renames',
+                $sha,
+            ]);
+            $rawMeta = $rawRes->isSuccess() ? GitDiffParser::parseRawTree($rawRes->stdout) : [];
+            $numstat = $numRes->isSuccess() ? GitDiffParser::parseNumstatZ($numRes->stdout) : [];
+            $manifestFiles = GitDiffParser::buildManifestFiles($rawMeta, $numstat, $testPatterns);
+
+            $additions = 0;
+            $deletions = 0;
+            foreach ($manifestFiles as $f) {
+                $additions += $f['additions'];
+                $deletions += $f['deletions'];
+            }
+            $totalFiles += count($manifestFiles);
+
+            $commits[] = [
+                'index' => $idx,
+                'sha' => $sha,
+                'short_sha' => $meta['short_sha'],
+                'title' => $meta['title'],
+                'author_name' => $meta['author_name'],
+                'author_email' => $meta['author_email'],
+                'committed_at' => $meta['committed_at'],
+                'additions' => $additions,
+                'deletions' => $deletions,
+                'files' => $manifestFiles,
+            ];
+
+            if ($remainingInitial > 0 && $manifestFiles !== []) {
+                $firstSlice = array_slice($manifestFiles, 0, $remainingInitial);
+                $paths = $this->collectGitPaths($firstSlice);
+                $loaded = $this->runTargetedPatch($repoPath, 'commits', $range, $sha, $paths, $rawMeta, $testPatterns);
+                foreach ($loaded as $fileDiff) {
+                    $initialFiles[$sha . '::' . $fileDiff['path']] = $fileDiff;
+                }
+                $remainingInitial = max(0, $remainingInitial - count($firstSlice));
+            }
+        }
+
+        return [
+            'manifest' => true,
+            'mode' => 'commits',
+            'head_sha' => $resolvedHead,
+            'base_sha' => $baseSha,
+            'target_branch' => $targetBranch,
+            'total_blocks' => $totalFiles,
+            'total_files' => $totalFiles,
+            'commits' => $commits,
+            'files' => [],
+            'initial_files' => $initialFiles,
+        ];
+    }
+
+    /**
+     * Extracts full diff hunks ONLY for the requested small batch of file paths
+     * (for lazy on-demand & priority chunk loading).
+     *
+     * @param list<string> $paths
+     * @param list<string> $testPatterns
+     *
+     * @return array{
+     *   mode: string,
+     *   head_sha: string,
+     *   base_sha: null|string,
+     *   target_branch: string,
+     *   commit_sha: null|string,
+     *   files: list<array<string, mixed>>
+     * }
+     */
+    public function extractFileDiffs(
+        int $projectId,
+        string $headSha,
+        string $targetBranch = 'master',
+        string $mode = 'commits',
+        null|string $commitSha = null,
+        array $paths = [],
+        array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
+    ): array {
+        if (!$this->hasMirror($projectId)) {
+            throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $cleanHead = trim($headSha);
+        $resolvedHead = $this->resolveCommitRef($repoPath, $cleanHead);
+        if ($resolvedHead === null) {
+            throw new RuntimeException(sprintf(
+                'Commit "%s" is not present in local mirror for project %d.',
+                $cleanHead,
+                $projectId,
+            ));
+        }
+
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
+        $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $resolvedHead) : $resolvedHead;
+
+        $cleanPaths = [];
+        foreach ($paths as $p) {
+            $t = trim($p);
+            if ($t !== '') {
+                $cleanPaths[] = $t;
+            }
+        }
+        $cleanPaths = array_values(array_unique($cleanPaths));
+        if ($cleanPaths === []) {
+            return [
+                'mode' => $normalizedMode,
+                'head_sha' => $resolvedHead,
+                'base_sha' => $baseSha,
+                'target_branch' => $targetBranch,
+                'commit_sha' => $normalizedMode === 'commits' ? $commitSha : null,
+                'files' => [],
+            ];
+        }
+
+        $targetSha = null;
+        if ($normalizedMode === 'commits') {
+            $targetSha = $commitSha !== null && trim($commitSha) !== '' ? trim($commitSha) : $resolvedHead;
+            $rawRes = $this->runner->run(array_merge([
+                '--git-dir=' . $repoPath,
+                'diff-tree',
+                '--no-commit-id',
+                '-r',
+                '--raw',
+                '--root',
+                '--find-renames',
+                $targetSha,
+                '--',
+            ], $cleanPaths));
+        } else {
+            $rawRes = $this->runner->run(array_merge([
+                '--git-dir=' . $repoPath,
+                'diff',
+                '--raw',
+                '--find-renames',
+                $range,
+                '--',
+            ], $cleanPaths));
+        }
+        $rawMeta = $rawRes->isSuccess() ? GitDiffParser::parseRawTree($rawRes->stdout) : [];
+        $files = $this->runTargetedPatch(
+            $repoPath,
+            $normalizedMode,
+            $range,
+            $targetSha,
+            $cleanPaths,
+            $rawMeta,
+            $testPatterns,
+        );
+
+        return [
+            'mode' => $normalizedMode,
+            'head_sha' => $resolvedHead,
+            'base_sha' => $baseSha,
+            'target_branch' => $targetBranch,
+            'commit_sha' => $targetSha,
+            'files' => $files,
+        ];
+    }
+
+    /**
+     * @param list<array{path: string, old_path: null|string}> $manifestFiles
+     *
+     * @return list<string>
+     */
+    private function collectGitPaths(array $manifestFiles): array
+    {
+        $paths = [];
+        foreach ($manifestFiles as $f) {
+            if ($f['path'] !== '') {
+                $paths[] = $f['path'];
+            }
+            if ($f['old_path'] !== null && $f['old_path'] !== '' && $f['old_path'] !== $f['path']) {
+                $paths[] = $f['old_path'];
+            }
+        }
+
+        return array_values(array_unique($paths));
+    }
+
+    /**
+     * @param list<string> $paths
+     * @param array<string, array{status: string, blob_sha: string, old_path: null|string}> $rawMeta
+     * @param list<string> $testPatterns
+     *
+     * @return list<array{
+     *     path: string,
+     *     old_path: null|string,
+     *     status: string,
+     *     blob_sha: string,
+     *     is_test: bool,
+     *     additions: int,
+     *     deletions: int,
+     *     binary: bool,
+     *     hunks: list<array{
+     *         header: string,
+     *         old_start: int,
+     *         new_start: int,
+     *         lines: list<array{type: string, old_no: null|int, new_no: null|int, text: string}>,
+     *     }>,
+     * }>
+     */
+    private function runTargetedPatch(
+        string $repoPath,
+        string $mode,
+        string $range,
+        null|string $commitSha,
+        array $paths,
+        array $rawMeta,
+        array $testPatterns,
+    ): array {
+        if ($paths === []) {
+            return [];
+        }
+
+        if ($mode === 'commits' && $commitSha !== null) {
+            $args = array_merge([
+                '--git-dir=' . $repoPath,
+                'show',
+                '--format=',
+                '--patch',
+                '--find-renames',
+                '--unified=3',
+                $commitSha,
+                '--',
+            ], $paths);
+        } else {
+            $args = array_merge([
+                '--git-dir=' . $repoPath,
+                'diff',
+                '--patch',
+                '--find-renames',
+                '--unified=3',
+                $range,
+                '--',
+            ], $paths);
+        }
+
+        $patchRes = $this->runner->run($args);
+        if (!$patchRes->isSuccess()) {
+            return [];
+        }
+
+        return GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns);
+    }
+
+    /**
+     * @return list<array{
+     *   sha: string,
+     *   short_sha: string,
+     *   title: string,
+     *   author_name: string,
+     *   author_email: string,
+     *   committed_at: string
+     * }>
+     */
+    private function listCommitHeaders(string $repoPath, string $range): array
+    {
+        $logRes = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'log',
+            '--reverse',
+            '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI',
+            $range,
+        ]);
+        if (!$logRes->isSuccess()) {
+            throw new RuntimeException(
+                'Failed to list commits for diff: '
+                . self::redactSecrets(trim($logRes->stderr), $this->gitlabToken()),
+            );
+        }
+
+        $commitHeaders = [];
+        foreach (explode("\n", str_replace("\r\n", "\n", $logRes->stdout)) as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '') {
+                continue;
+            }
+            $parts = explode("\x1f", $trimmed);
+            if (count($parts) < 6) {
+                continue;
+            }
+            $commitHeaders[] = [
+                'sha' => $parts[0],
+                'short_sha' => $parts[1],
+                'title' => $parts[2],
+                'author_name' => $parts[3],
+                'author_email' => $parts[4],
+                'committed_at' => $parts[5],
+            ];
+        }
+
+        return $commitHeaders;
     }
 
     /**

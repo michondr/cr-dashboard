@@ -4,12 +4,64 @@
 //   2. Needs my review                  [middle: Returned pinned at top + Show/Hide Drafts]
 //   3. Approved (Standup)               [right: includes merged MRs + Clear approved]
 
+import { normalizeCiState, renderCiPill } from './ci-status.js';
+
 export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved'];
 
 export const VIEW_STORAGE_KEY = 'cr-dashboard-view-v3';
 export const SHOW_STALE_STORAGE_KEY = 'cr-dashboard-show-stale-v3';
+export const SHOW_MY_MRS_STORAGE_KEY = 'cr-dashboard-show-my-mrs-v3';
+export const HIDE_DRAFTS_STORAGE_KEY = 'cr-dashboard-hide-drafts-v3';
 export const VIEW_TABLE = 'table';
 export const VIEW_KANBAN = 'kanban';
+
+export function loadShowMyMrs(storage = getLocalStorage()) {
+    try {
+        const raw = storage ? storage.getItem(SHOW_MY_MRS_STORAGE_KEY) : null;
+        if (raw === null) {
+            return true;
+        }
+        return raw !== '0' && raw !== 'false';
+    } catch {
+        return true;
+    }
+}
+
+export function saveShowMyMrs(showMyMrs, storage = getLocalStorage()) {
+    const normalized = Boolean(showMyMrs);
+    try {
+        if (storage) {
+            storage.setItem(SHOW_MY_MRS_STORAGE_KEY, normalized ? '1' : '0');
+        }
+    } catch {
+        // Ignore storage errors
+    }
+    return normalized;
+}
+
+export function loadHideDraftsPref(storage = getLocalStorage()) {
+    try {
+        const raw = storage ? storage.getItem(HIDE_DRAFTS_STORAGE_KEY) : null;
+        if (raw === null) {
+            return null;
+        }
+        return raw === '1' || raw === 'true';
+    } catch {
+        return null;
+    }
+}
+
+export function saveHideDraftsPref(hideDrafts, storage = getLocalStorage()) {
+    const normalized = Boolean(hideDrafts);
+    try {
+        if (storage) {
+            storage.setItem(HIDE_DRAFTS_STORAGE_KEY, normalized ? '1' : '0');
+        }
+    } catch {
+        // Ignore storage errors
+    }
+    return normalized;
+}
 
 export function loadShowStale(storage = getLocalStorage()) {
     try {
@@ -154,6 +206,8 @@ export function renderKanbanBoard(container, {
     showAuthoredStrip,
     jiraUrl,
     busyMrIds,
+    refreshQueuedIds,
+    refreshFetchingIds,
     onSelectUser,
     onToggleHideDrafts,
     onToggleShowStale,
@@ -208,24 +262,14 @@ export function renderKanbanBoard(container, {
         el('span', 'toolbar-heading', `${activeUser.name}'s Review Board`),
         el('span', 'toolbar-hint', 'Click any MR card to open the smooth CR Viewer'),
     );
-    const right = el('div', 'toolbar-right kanban-toolbar-right');
-    if (cols.authored.length > 0) {
-        const authBtn = el(
-            'button',
-            `btn btn-ghost btn-sm ${showAuthoredStrip ? 'is-active' : ''}`,
-            `My authored MRs (${cols.authored.length})`,
-        );
-        authBtn.type = 'button';
-        authBtn.id = 'btn-kanban-authored-toggle';
-        authBtn.addEventListener('click', onToggleAuthoredStrip);
-        right.appendChild(authBtn);
-    }
-    toolbar.append(left, right);
+    toolbar.append(left);
     container.appendChild(toolbar);
 
     const cardOpts = (mr) => ({
         jiraUrl,
         busy: busyMrIds && busyMrIds.has(mr.id),
+        refreshQueued: refreshQueuedIds && refreshQueuedIds.has(String(mr.id)),
+        refreshFetching: refreshFetchingIds && refreshFetchingIds.has(String(mr.id)),
         onApproveMr,
         onRequestChangesMr,
         onOpenMr,
@@ -235,15 +279,20 @@ export function renderKanbanBoard(container, {
         avatarImage,
     });
 
-    // Optional collapsible Authored-by-me strip
-    if (showAuthoredStrip && cols.authored.length > 0) {
+    // Authored-by-me strip controlled by unified top-bar "Show my MRs" button
+    if (showAuthoredStrip) {
         const strip = el('div', 'authored-strip');
+        strip.id = 'kanban-authored-strip';
         strip.appendChild(el('div', 'authored-strip-label', `Authored by ${activeUser.name} (${cols.authored.length})`));
-        const list = el('div', 'authored-strip-cards');
-        for (const mr of cols.authored) {
-            list.appendChild(buildKanbanCard(mr, 'authored', cardOpts(mr)));
+        if (cols.authored.length === 0) {
+            strip.appendChild(el('div', 'kanban-col-empty', `No open MRs authored by ${activeUser.name}.`));
+        } else {
+            const list = el('div', 'authored-strip-cards');
+            for (const mr of cols.authored) {
+                list.appendChild(buildKanbanCard(mr, 'authored', cardOpts(mr)));
+            }
+            strip.appendChild(list);
         }
-        strip.appendChild(list);
         container.appendChild(strip);
     }
 
@@ -297,14 +346,7 @@ export function renderKanbanBoard(container, {
     if (onToggleShowStale) {
         staleBtn.addEventListener('click', onToggleShowStale);
     }
-    const draftsBtn = el('button', 'btn btn-ghost btn-xs kanban-drafts-toggle');
-    draftsBtn.type = 'button';
-    draftsBtn.id = 'btn-kanban-drafts-toggle';
-    draftsBtn.setAttribute('aria-pressed', String(!hideDrafts));
-    draftsBtn.textContent = hideDrafts ? 'Show drafts' : 'Hide drafts';
-    draftsBtn.title = 'Toggle visibility of Draft MRs in Needs my review';
-    draftsBtn.addEventListener('click', onToggleHideDrafts);
-    needsControls.append(staleBtn, draftsBtn);
+    needsControls.append(staleBtn);
     needsHead.append(needsTitleWrap, needsControls);
     colNeeds.appendChild(needsHead);
 
@@ -383,45 +425,30 @@ function formatClockMini(seconds) {
  * Returns null when the MR has no pipeline yet.
  */
 export function formatCiPill(pipeline) {
-    if (!pipeline || typeof pipeline !== 'object') {
+    const info = normalizeCiState(pipeline);
+    if (!info) {
         return null;
     }
-    const status = String(pipeline.status || '').trim().toLowerCase();
-    const indicator = String(pipeline.indicator || '').trim().toLowerCase();
-    if (!status && (!indicator || indicator === 'none')) {
-        return null;
-    }
-    if (status === 'success' || (!status && indicator === 'check')) {
-        return { label: 'CI: pass', cls: 'pill-ci-pass', running: false };
-    }
-    if (status === 'failed' || (!status && indicator === 'cross')) {
-        return { label: 'CI: fail', cls: 'pill-ci-fail', running: false };
-    }
-    if (status === 'running' || status === 'preparing' || (!status && indicator === 'spinner')) {
-        return { label: 'CI: running', cls: 'pill-ci-running', running: true };
-    }
-    if (status === 'pending' || status === 'created' || status === 'waiting_for_resource' || status === 'scheduled') {
-        return { label: 'CI: pending', cls: 'pill-ci-pending', running: false };
-    }
-    if (status === 'canceled' || status === 'cancelled') {
-        return { label: 'CI: canceled', cls: 'pill-ci-muted', running: false };
-    }
-    if (status === 'skipped' || status === 'manual') {
-        return { label: `CI: ${status}`, cls: 'pill-ci-muted', running: false };
-    }
-    return { label: `CI: ${status || indicator}`, cls: 'pill-ci-muted', running: false };
+    return {
+        label: info.label,
+        cls: info.pillClass,
+        running: info.running,
+    };
 }
 
 function buildKanbanCard(mr, variant, {
     jiraUrl,
+    refreshQueued = false,
+    refreshFetching = false,
     onOpenMr,
     elapsedSec,
     seenCount,
     avatarImage,
 }) {
+    const refreshCls = refreshFetching ? ' refresh-fetching' : (refreshQueued ? ' refresh-queued' : '');
     const card = el(
         'article',
-        `k-card k-variant-${variant}${mr.state === 'merged' ? ' is-merged' : ''}`,
+        `k-card k-variant-${variant}${mr.state === 'merged' ? ' is-merged' : ''}${refreshCls}`,
     );
     card.dataset.mrId = String(mr.id);
     card.dataset.variant = variant;
@@ -493,17 +520,8 @@ function buildKanbanCard(mr, variant, {
 
     // Status & CI pills (compact single flex-wrap strip)
     const badges = el('div', 'k-card-badges');
-    const ci = formatCiPill(mr.pipeline);
-    if (ci) {
-        const ciTag = mr.pipeline && mr.pipeline.url ? 'a' : 'span';
-        const ciEl = el(ciTag, `status-pill pill-ci ${ci.cls}`, ci.label);
-        if (ciTag === 'a') {
-            ciEl.href = mr.pipeline.url;
-            ciEl.target = '_blank';
-            ciEl.rel = 'noopener noreferrer';
-            ciEl.addEventListener('click', (e) => e.stopPropagation());
-        }
-        ciEl.title = `Pipeline: ${mr.pipeline.status || ci.label}`;
+    const ciEl = renderCiPill(mr.pipeline, { iconSize: 13 });
+    if (ciEl) {
         badges.appendChild(ciEl);
     }
     if (variant === 'returned') {

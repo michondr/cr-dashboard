@@ -37,6 +37,14 @@ final class PipelineIndicator
         usort($pipelines, static fn (array $a, array $b): int => $b['id'] <=> $a['id']);
         $latest = $pipelines[0];
         $status = $latest['status'];
+
+        if (
+            $status === 'warning'
+            || ($status === 'success' && self::hasJobStatus($jobs, $latest['id'], 'warning'))
+        ) {
+            return ['status' => 'warning', 'indicator' => 'warning', 'tint' => null];
+        }
+
         $indicator = match (true) {
             $status === 'success' => 'check',
             $status === 'failed' => 'fail',
@@ -48,6 +56,20 @@ final class PipelineIndicator
         $tint = $indicator === 'spinner' ? self::spinnerTint($jobs, $latest['id']) : null;
 
         return ['status' => $status, 'indicator' => $indicator, 'tint' => $tint];
+    }
+
+    /**
+     * @param list<array{pipeline_id: int, status: string}> $jobs
+     */
+    private static function hasJobStatus(array $jobs, int $pipelineId, string $targetStatus): bool
+    {
+        foreach ($jobs as $job) {
+            if ($job['pipeline_id'] === $pipelineId && $job['status'] === $targetStatus) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

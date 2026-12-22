@@ -150,6 +150,48 @@ final class GitMirrorServiceTest extends TestCase
             ['src/App.php', 'src/Helper.ts', 'src/Helper.spec.ts', 'tests/AppTest.php'],
             [$sqFiles[0]['path'], $sqFiles[1]['path'], $sqFiles[2]['path'], $sqFiles[3]['path']],
         );
+
+        // Manifest-first lazy diff loading (commits mode): returns all 4 file metadata entries WITHOUT hunks,
+        // plus full hunks for ONLY the first 2 files!
+        $manifestCommits = $service->extractDiffManifest(
+            42,
+            $commit2,
+            'master',
+            'commits',
+            GitDiffParser::DEFAULT_TEST_PATTERNS,
+            2,
+        );
+        self::assertTrue($manifestCommits['manifest']);
+        self::assertSame(4, $manifestCommits['total_files']);
+        self::assertCount(2, $manifestCommits['commits']);
+        self::assertCount(2, $manifestCommits['initial_files']);
+        /** @var list<array<string, mixed>> $mc0Files */
+        $mc0Files = $manifestCommits['commits'][0]['files'];
+        self::assertArrayNotHasKey('hunks', $mc0Files[0]);
+        self::assertArrayHasKey('estimated_lines', $mc0Files[0]);
+        self::assertArrayHasKey($commit1 . '::src/App.php', $manifestCommits['initial_files']);
+
+        // Targeted lazy fetch returns hunks ONLY for the requested file(s) in commit2
+        $targetedCommit = $service->extractFileDiffs(42, $commit2, 'master', 'commits', $commit2, ['src/Helper.ts']);
+        self::assertCount(1, $targetedCommit['files']);
+        self::assertSame('src/Helper.ts', $targetedCommit['files'][0]['path']);
+        self::assertNotEmpty($targetedCommit['files'][0]['hunks']);
+
+        // Manifest + targeted fetch in squashed mode
+        $manifestSquashed = $service->extractDiffManifest(
+            42,
+            $commit2,
+            'master',
+            'squashed',
+            GitDiffParser::DEFAULT_TEST_PATTERNS,
+            1,
+        );
+        self::assertSame(4, $manifestSquashed['total_files']);
+        self::assertCount(1, $manifestSquashed['initial_files']);
+        self::assertArrayHasKey('squashed::src/App.php', $manifestSquashed['initial_files']);
+        $targetedSq = $service->extractFileDiffs(42, $commit2, 'master', 'squashed', null, ['tests/AppTest.php']);
+        self::assertCount(1, $targetedSq['files']);
+        self::assertSame('tests/AppTest.php', $targetedSq['files'][0]['path']);
     }
 
     public function testTokenRedactionNeverLeaksSyncTokenInErrors(): void
@@ -158,7 +200,7 @@ final class GitMirrorServiceTest extends TestCase
         $basicEncoded = base64_encode('oauth2:' . $secret);
         $redacted = GitMirrorService::redactSecrets(
             sprintf(
-                'fatal: Authorization: Basic %s and Authorization: Bearer %s and https://oauth2:%s@gitlab.internal/repo.git failed',
+                'fatal: Authorization: Basic %s and Authorization: Bearer %s and https://oauth2:%s@gitlab.test/r.git',
                 $basicEncoded,
                 $secret,
                 $secret,

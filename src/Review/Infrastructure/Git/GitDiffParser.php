@@ -7,10 +7,12 @@ namespace App\Review\Infrastructure\Git;
 use function array_merge;
 use function basename;
 use function count;
+use function ctype_digit;
 use function explode;
 use function fnmatch;
 use function is_string;
 use function ltrim;
+use function max;
 use function preg_match;
 use function str_contains;
 use function str_ends_with;
@@ -140,6 +142,120 @@ final class GitDiffParser
         }
 
         return $result;
+    }
+
+    /**
+     * Parses `git diff --numstat -z` / `git diff-tree -r --numstat -z` output
+     * into `newPath => ['additions' => int, 'deletions' => int, 'binary' => bool]`.
+     *
+     * @return array<string, array{additions: int, deletions: int, binary: bool}>
+     */
+    public static function parseNumstatZ(string $output): array
+    {
+        if ($output === '') {
+            return [];
+        }
+
+        $tokens = explode("\0", $output);
+        $count = count($tokens);
+        $result = [];
+        $i = 0;
+
+        while ($i < $count) {
+            $token = $tokens[$i];
+            $i++;
+            if ($token === '') {
+                continue;
+            }
+            $cols = explode("\t", $token, 3);
+            if (count($cols) < 3) {
+                continue;
+            }
+            $addRaw = trim($cols[0]);
+            $delRaw = trim($cols[1]);
+            $pathPart = $cols[2];
+
+            // With -z, renames emit `<add>\t<del>\t\0<old>\0<new>\0`
+            if ($pathPart === '' && $i + 1 < $count) {
+                $i++; // skip old path
+                $newPath = $tokens[$i];
+                $i++;
+            } else {
+                $newPath = $pathPart;
+            }
+
+            if ($newPath === '') {
+                continue;
+            }
+
+            $binary = $addRaw === '-' || $delRaw === '-';
+            $result[$newPath] = [
+                'additions' => !$binary && ctype_digit($addRaw) ? (int) $addRaw : 0,
+                'deletions' => !$binary && ctype_digit($delRaw) ? (int) $delRaw : 0,
+                'binary' => $binary,
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Builds lightweight manifest file metadata (NO hunks/diff lines) from
+     * `parseRawTree()` + `parseNumstatZ()`, partitioned production-first then
+     * test files matching `parseUnifiedDiff()`.
+     *
+     * @param array<string, array{status: string, blob_sha: string, old_path: null|string}> $rawMeta
+     * @param array<string, array{additions: int, deletions: int, binary: bool}> $numstat
+     * @param list<string> $testPatterns
+     *
+     * @return list<array{
+     *   path: string,
+     *   old_path: null|string,
+     *   status: string,
+     *   blob_sha: string,
+     *   is_test: bool,
+     *   additions: int,
+     *   deletions: int,
+     *   binary: bool,
+     *   estimated_lines: int
+     * }>
+     */
+    public static function buildManifestFiles(
+        array $rawMeta,
+        array $numstat,
+        array $testPatterns = self::DEFAULT_TEST_PATTERNS,
+    ): array {
+        $prod = [];
+        $tests = [];
+
+        foreach ($rawMeta as $path => $meta) {
+            $stats = $numstat[$path] ?? ['additions' => 0, 'deletions' => 0, 'binary' => false];
+            $isTest = self::isTestFile($path, $testPatterns);
+            $estLines = $stats['binary']
+                ? 4
+                : max(6, $stats['additions'] + $stats['deletions'] + 8);
+            $entry = [
+                'path' => $path,
+                'old_path' => $meta['old_path'],
+                'status' => $meta['status'],
+                'blob_sha' => $meta['blob_sha'],
+                'is_test' => $isTest,
+                'additions' => $stats['additions'],
+                'deletions' => $stats['deletions'],
+                'binary' => $stats['binary'],
+                'estimated_lines' => $estLines,
+            ];
+            if ($isTest) {
+                $tests[] = $entry;
+            } else {
+                $prod[] = $entry;
+            }
+        }
+
+        usort($prod, static fn (array $a, array $b): int => strcmp($a['path'], $b['path']));
+        usort($tests, static fn (array $a, array $b): int => strcmp($a['path'], $b['path']));
+
+        return array_merge($prod, $tests);
     }
 
     /**

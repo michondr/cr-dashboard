@@ -195,10 +195,10 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 When a specific user is selected in **My view**, the Kanban board renders three reviewer columns ordered **left-to-right** as:
 
 1. **Rejected (waiting for fixes)** *(left)*
-2. **Needs my review** *(middle — Returned pinned at top + untouched MRs + Show/Hide Drafts)*
+2. **Needs my review** *(middle — Returned pinned at top + untouched MRs + Show stale)*
 3. **Approved (Standup)** *(right — with Clear approved)*
 
-An optional compact collapsible bar or filter pill surfaces *"Authored by me"* MRs so authors never lose visibility of their own MRs. When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
+Unified top-bar toggle buttons (`Show my MRs` — selected ON by default — and `Hide drafts`, persisted in the same preference cookie + `localStorage` store as the user selector) control authored-MR visibility and draft filtering consistently across **both Table and Kanban** views (removing duplicate column/toolbar toggles). Active SSE refresh states (`.refresh-queued` / `.refresh-fetching`) apply to both Table rows and Kanban MR cards (rendered on Kanban cards with the same rotating conic-gradient border animation used by `CI: running` pills). When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
 
 #### Column Classification Rules (Deterministic & Precedence-Ordered)
 
@@ -255,7 +255,7 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
     1. **Test files** first.
     2. **Distinct Tests End / Production Code Separator Line** (`TESTS END · PRODUCTION CODE · N files`) separating test files from production files.
     3. **Production files** below.
-  - **Distinct Commit Boundary Separator Line** — full-width structural divider showing commit index (`Commit 2 of 3`), short SHA, commit title/message, author, timestamp, and `+add / -del` stats.
+  - **Sticky Commit Boundary Bar** — each commit's files are wrapped in a commit section whose full-width header (commit index `Commit 2 of 3`, short SHA, commit title/message, author, and `+add / -del` stats) sticks at `top: 0` while scrolling through that commit's files until pushed away by the next commit. Non-test production files render cleanly without a `PROD` badge (only test files show the `TEST` pill alongside the test separator bar).
 - **Navigation & Ergonomics:**
   - Smooth native mouse wheel & laptop touchscreen scrolling (`touch-action: pan-y`, inertial scroll).
   - **Vim keyboard shortcuts** (active whenever no text input is focused):
@@ -296,7 +296,7 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
 - **Per-File "Seen" Checkmarks & Automatic Saving:**
   - Every change to a file's `Seen` state saves **immediately and automatically** (no manual save button) with a subtle live `Saved` flash in the checkpoint indicator, persisting across MR switches and full page reloads.
   - **Auto-mark on scroll-through:** As the reviewer scrolls cleanly past a file in the CR Viewer, that file is automatically marked `Seen` and persisted without collapsing it mid-scroll (preventing viewport jump). If the reviewer explicitly unchecks a file's `Seen` box, the viewer respects that manual uncheck and will not auto-recheck it during the session.
-  - Manual checking collapses the file to a compact strip (reopening the MR also shows seen files marked and collapsed).
+  - **No collapse or dimming on Seen:** Marking a file `Seen` (either manually or via scroll-through) keeps the file fully expanded at full opacity/brightness — the green `Seen ✓` indicator in the top right of the file header is the sole visual indicator.
 - **New-Commit Diff Invalidation:** When a newer `head_sha` arrives on an MR with an existing checkpoint, the backend computes `git diff --name-only <checkpoint.head_sha>..<new_head_sha>` from the local mirror and **automatically unchecks only files modified since the last seen SHA**, keeping all unchanged files checked as "Seen".
 - **Persistence & Explicit Fallback Rule:**
   - **Primary:** Always attempt to save to PostgreSQL (`review_checkpoints`, keyed by `(gitlab_user_id, mr_id)` resolved from the user's personal PAT).
@@ -374,5 +374,7 @@ Audit and remove all private deployment artifacts so the repository is cleanly s
   - **Cobertura Report Download:** Downloads GitLab `file_type: "cobertura"` report artifacts via `GET /api/v4/projects/{id}/jobs/{job_id}/artifacts?file_type=cobertura` (with gzip auto-decompression and archive-path fallback).
   - **Toggl Track v9 Discovery:** `GET /api/toggl/metadata` (`/api/toggl/me`) proxies `/api/v9/me?with_related_data=true` using `X-Toggl-Token` so users select real numeric workspaces and projects by name in Settings and the Toggl Log Modal, surfacing sanitized upstream errors clearly.
   - **Live SSE Catch-Up:** `RefreshWorker`, `CronScheduler`, and `SyncCommand` publish `sync_complete` on the `data` Mercure topic (and `RefreshWorker` updates `last_sync` on incremental as well as full cycles and emits `changed` on closed transitions); the frontend reconciles Table rows in place without losing scroll position, keeps `chartData.mrs` / Kanban / Leaderboard synchronized, and catches up automatically on SSE reconnect.
-  - **Hidden Users (`Users & Filters`):** Per-browser `localStorage` preference (`cr-dashboard-hidden-users-v2`) with searchable checkbox list & Reset in Settings; passes `?exclude_users=...` to `/api/data`, `/api/mr/{id}`, `/api/kanban`, and `/api/leaderboard` so hidden users are excluded from open MRs, stacked graphs, 30-day re-ranked leaderboards, and the top-right user selector while `all_users` / `GET /api/users` remains available to unhide them.
+  - **Hidden Users (`Users & Filters`):** Per-browser `localStorage` preference (`cr-dashboard-hidden-users-v2`) with compact single-line 2-column checkbox grid, search, and Reset in Settings; passes `?exclude_users=...` to `/api/data`, `/api/mr/{id}`, `/api/kanban`, and `/api/leaderboard` so hidden users are excluded from open MRs, stacked graphs, 30-day re-ranked leaderboards, and the top-right user selector while `all_users` / `GET /api/users` remains available to unhide them.
+  - **Compact Kanban Cards & Refresh Border:** Compact cards (~86px avg) with CI status pills (`CI: pass`, `CI: fail`, `CI: running` with `@property` rotating conic-gradient border, `CI: pending`, `CI: skipped/canceled`), right-aligned author avatar, card-level Approve/Reject buttons removed (actions live in CR Viewer), and live rotating border (`refresh-fetching`) matching the table row SSE refresh condition.
+  - **CR Viewer Manifest-First Lazy Diffs & DOM Virtualization:** `GET /api/mrs/{id}/diff?manifest=1&initial_limit=4` returns a lightweight commit/file manifest (via `git diff-tree --numstat -z` + `--raw`) plus full hunks for only the first 4 files; remaining files lazy-load in targeted batches (`?files[]=...&commit_sha=...`) with strict priority for visible/jumped-to/checkpoint files before gentle background caching. `public/cr-viewer.js` + `public/diff-virtualizer.js` mount diff line DOM nodes only for a bounded overscan window (`<= 10` files + pinned open composers), dehydrating off-screen files into exact-height spacers with synchronous scroll-jump compensation and a zero-thrash manifest-driven minimap.
 - **Quality Gate (Phases 2–5):** Every backend PR/commit must pass PHPUnit, PHPStan level 10, `phpcs` (PSR-12 + Slevomat), and Playwright frontend tests.

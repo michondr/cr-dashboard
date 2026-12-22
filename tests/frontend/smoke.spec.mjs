@@ -372,47 +372,84 @@ test('description stays collapsed and hovers to a markdown-rendered tooltip', as
     await expect(tip).toBeHidden();
 });
 
-test('my view filter splits the list into authored and awaiting review', async ({ page }) => {
+test('my view filter defaults "Show my MRs" ON and toggles authored MRs across Table and Kanban with persistence', async ({ page }) => {
     await page.goto('/?user=1');
     await page.waitForSelector('.mr-section');
 
-    const headings = await page.locator('.mr-section-heading').allTextContents();
+    const showMyBtn = page.locator('#btn-show-my-mrs');
+    await expect(showMyBtn).toBeVisible();
+    await expect(showMyBtn).toBeEnabled();
+    await expect(showMyBtn).toHaveText('Show my MRs');
+    await expect(showMyBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(showMyBtn).toHaveClass(/is-active/);
+
+    // Default ON: Table splits into "Authored by me" and "Awaiting my review"
+    let headings = await page.locator('.mr-section-heading').allTextContents();
     expect(headings.length).toBe(2);
     expect(headings.join(' | ')).toContain('Authored by me');
     expect(headings.join(' | ')).toContain('Awaiting my review');
+    expect(await page.locator('.mr-section').nth(1).locator('.status-stale').count()).toBe(0);
 
     // The bookmarked filter is reflected in the select, and Clear is visible.
     expect(await page.locator('#user-filter-select').inputValue()).toBe('1');
     await expect(page.locator('#user-clear')).toBeVisible();
 
-    // Stale MRs are not waiting on anyone's review: none appear in the
-    // "awaiting my review" list.
-    expect(await page.locator('.mr-section').nth(1).locator('.status-stale').count()).toBe(0);
+    // Switching to Kanban shows the authored strip by default and has no duplicate Kanban authored/drafts buttons
+    await page.locator('#view-switch .seg-option[data-view="kanban"]').click();
+    await expect(page.locator('#kanban-authored-strip')).toBeVisible();
+    await expect(page.locator('#btn-kanban-authored-toggle')).toHaveCount(0);
+    await expect(page.locator('#btn-kanban-drafts-toggle')).toHaveCount(0);
+
+    // Toggling "Show my MRs" OFF hides authored MRs in Kanban and persists in cookie + localStorage across reload
+    await showMyBtn.click();
+    await expect(showMyBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(showMyBtn).not.toHaveClass(/is-active/);
+    await expect(page.locator('#kanban-authored-strip')).toHaveCount(0);
+    const persistedCookie = await page.evaluate(() => document.cookie);
+    expect(persistedCookie).toContain('cr-show-my-mrs=0');
+
+    await page.reload();
+    await expect(page.locator('#btn-show-my-mrs')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#kanban-authored-strip')).toHaveCount(0);
+
+    // Table also hides "Authored by me" while "Show my MRs" is OFF
+    await page.locator('#view-switch .seg-option[data-view="table"]').click();
+    await expect(page.locator('.mr-section', { hasText: 'Authored by me' })).toHaveCount(0);
+    await expect(page.locator('.mr-section', { hasText: 'Awaiting my review' })).toHaveCount(1);
+
+    // Toggling back ON restores authored MRs in both Table and Kanban
+    await page.locator('#btn-show-my-mrs').click();
+    await expect(page.locator('#btn-show-my-mrs')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.mr-section', { hasText: 'Authored by me' })).toHaveCount(1);
 });
 
-test('the "Hide drafts" checkbox filters draft MRs and persists across reloads', async ({ page }) => {
+test('the top-bar "Hide drafts" toggle filters draft MRs in Table and Kanban and persists across reloads', async ({ page }) => {
     await page.goto('/');
     await page.waitForSelector('#mr-list > .mr-row');
 
-    const checkbox = page.locator('#hide-drafts');
-    await expect(checkbox).not.toBeChecked();
+    const hideDraftsBtn = page.locator('#hide-drafts');
+    await expect(hideDraftsBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(hideDraftsBtn).not.toHaveClass(/is-active/);
     expect(await page.locator('.col-state .status-draft').count()).toBeGreaterThanOrEqual(1);
 
-    await checkbox.check();
+    await hideDraftsBtn.click();
+    await expect(hideDraftsBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(hideDraftsBtn).toHaveClass(/is-active/);
     await expect(page.locator('.col-state .status-draft')).toHaveCount(0);
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
 
     // The preference is persisted, so a reload keeps drafts hidden.
     await page.reload();
     await page.waitForSelector('#mr-list > .mr-row');
-    await expect(page.locator('#hide-drafts')).toBeChecked();
+    await expect(page.locator('#hide-drafts')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
 
-    // Unchecking restores the draft row without a reload.
-    await page.locator('#hide-drafts').uncheck();
+    // Clicking again restores the draft row without a reload.
+    await page.locator('#hide-drafts').click();
+    await expect(page.locator('#hide-drafts')).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(1);
 
-    // "My view" section counts follow the filter too.
+    // "My view" section counts follow the filter too (Show my MRs is ON by default).
     await page.goto('/?user=1');
     await page.waitForSelector('.mr-section');
     const authored = page.locator('.mr-section', { hasText: 'Authored by me' });
@@ -420,7 +457,7 @@ test('the "Hide drafts" checkbox filters draft MRs and persists across reloads',
         const text = await authored.locator('.mr-section-heading').textContent();
         return parseInt(text.match(/\((\d+)\)/)?.[1] ?? '0', 10);
     };
-    await page.locator('#hide-drafts').check();
+    await page.locator('#hide-drafts').click();
     await expect(authored.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
     await expect.poll(countInHeading).toBe(await authored.locator('.mr-row').count());
 });
@@ -553,6 +590,7 @@ test('hovering a chart shows a toolbar with each avatar and its value at that ti
 
 test('cell headers show the latest team-level value and update with the mean/median toggle', async ({ page }) => {
     await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
     await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
@@ -1038,11 +1076,13 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     expect(firstNeedsId).toBe('207');
     await expect(needsCards.first().locator('.pill-returned')).toContainText('Returned after changes');
 
-    // 6. Drafts toggle in Needs my review column header hides & restores Draft MR 212
+    // 6. Top-bar "Hide drafts" toggle controls Kanban Draft MR 212 (no duplicate column drafts button)
+    await expect(page.locator('#btn-kanban-drafts-toggle')).toHaveCount(0);
+    await expect(page.locator('#btn-kanban-authored-toggle')).toHaveCount(0);
     await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
-    await page.locator('#btn-kanban-drafts-toggle').click();
+    await page.locator('#hide-drafts').click();
     await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(0);
-    await page.locator('#btn-kanban-drafts-toggle').click();
+    await page.locator('#hide-drafts').click();
     await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
 
     // 7. Approved (Standup) (right):
@@ -1328,10 +1368,26 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(page.locator('#cr-checkpoint-fallback-banner')).toBeVisible();
     await expect(page.locator('#cr-cp-status')).toContainText('Saved to localStorage');
 
-    // Auto-save Seen flag on first file -> persists across close & reopen
-    const firstSeenCb = page.locator('.cr-file-card').first().locator('.seen-checkbox-input');
+    // Sticky commit headers wrap each commit section, and non-test files omit PROD badges (only TEST pills appear)
+    expect(await page.locator('.cr-commit-section').count()).toBe(2);
+    const stickyStyle = await page.locator('.cr-commit-boundary').first().evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { position: cs.position, top: cs.top };
+    });
+    expect(stickyStyle).toEqual({ position: 'sticky', top: '0px' });
+    await expect(page.locator('.file-kind-pill.is-prod')).toHaveCount(0);
+    await expect(page.locator('.file-kind-pill', { hasText: 'PROD' })).toHaveCount(0);
+    expect(await page.locator('.file-kind-pill.is-test').count()).toBeGreaterThanOrEqual(1);
+
+    // Auto-save Seen flag on first file -> keeps file expanded & full opacity (no collapse, no darken) and persists across reopen
+    const firstCard = page.locator('.cr-file-card').first();
+    const firstSeenCb = firstCard.locator('.seen-checkbox-input');
     await firstSeenCb.check();
-    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
+    await expect(firstCard).toHaveClass(/is-seen/);
+    await expect(firstCard.locator('.cr-hunks-host')).toBeVisible();
+    expect(await firstCard.locator('.diff-line').count()).toBeGreaterThan(0);
+    const seenOpacity = await firstCard.evaluate((el) => getComputedStyle(el).opacity);
+    expect(seenOpacity).toBe('1');
 
     // Switch Unified -> Side-by-side & verify aligned split rows
     await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
@@ -1677,4 +1733,196 @@ test('Stale MRs are excluded from Kanban Needs my review by default and toggled 
     await page.locator('#btn-kanban-stale-toggle').click();
     await expect(page.locator('#btn-kanban-stale-toggle')).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="202"]')).toHaveCount(0);
+});
+
+test('Large 45-file MR uses manifest-first lazy loading and DOM virtualization to keep mounted files bounded', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9500,
+            iid: 950,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-950',
+            title: 'REC-950 - Large 45-file virtualized MR',
+            description: 'Verifies manifest-first lazy loading and file-level DOM virtualization.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T14:00:00+00:00',
+            updated_at: '2026-11-24T14:30:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/950',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 630,
+            deletions: 180,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/large-mr',
+            head_sha: 'c9500big200',
+            __largeFileCount: 45,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9500"]');
+
+    const diffRequests = [];
+    page.on('request', (req) => {
+        if (req.url().includes('/api/mrs/9500/diff')) {
+            diffRequests.push(req.url());
+        }
+    });
+
+    await page.locator('.mr-row[data-mr-id="9500"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-file-card')).toHaveCount(45);
+
+    // Initial request uses manifest=1&initial_limit=4 (never loads all 45 files at once!)
+    expect(diffRequests[0]).toContain('manifest=1');
+    expect(diffRequests[0]).toContain('initial_limit=4');
+
+    // Wait for gentle background preload to reach 100% cached
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Even at 100% cached, ONLY a bounded window (<= 10) of files is mounted in the DOM!
+    const topStats = await page.evaluate(() => ({
+        totalCards: document.querySelectorAll('.cr-file-card').length,
+        mountedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="mounted"]').length,
+        dehydratedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="dehydrated"]').length,
+    }));
+    expect(topStats.totalCards).toBe(45);
+    expect(topStats.mountedCards).toBeGreaterThan(0);
+    expect(topStats.mountedCards).toBeLessThanOrEqual(10);
+    expect(topStats.dehydratedCards).toBeGreaterThanOrEqual(35);
+
+    // Scroll to the bottom of the 45-file MR -> bottom files mount & top files dehydrate!
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        scroller.scrollTop = scroller.scrollHeight;
+    });
+    await page.waitForTimeout(200);
+    const bottomStats = await page.evaluate(() => ({
+        mountedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="mounted"]').length,
+        firstState: document.querySelectorAll('.cr-file-card')[0].dataset.virtualState,
+        lastState: document.querySelectorAll('.cr-file-card')[44].dataset.virtualState,
+    }));
+    expect(bottomStats.mountedCards).toBeGreaterThan(0);
+    expect(bottomStats.mountedCards).toBeLessThanOrEqual(10);
+    expect(bottomStats.firstState).toBe('dehydrated');
+    expect(bottomStats.lastState).toBe('mounted');
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Kanban cards show rotating refresh-fetching border on live SSE refresh matching table row condition', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="207"]');
+    await page.waitForTimeout(300);
+
+    const card207 = page.locator('.k-card[data-mr-id="207"]');
+
+    await request.post('/__test/sse', {
+        data: { type: 'cycle_started', total: 2, mr_ids: [207, 201], mode: 'incremental' },
+    });
+    await expect(card207).toHaveClass(/refresh-queued/);
+
+    await request.post('/__test/sse', {
+        data: { type: 'progress', mr_id: 207, requests_done: 2, requests_expected: 4 },
+    });
+    await expect(card207).toHaveClass(/refresh-fetching/);
+    const animName = await card207.evaluate((el) => getComputedStyle(el).animationName);
+    expect(animName).toBe('ciBorderSpin');
+
+    await request.post('/__test/sse', {
+        data: { type: 'done', mr_id: 207 },
+    });
+    await expect(card207).not.toHaveClass(/refresh-fetching/);
+    await expect(card207).not.toHaveClass(/refresh-queued/);
+});
+
+test('GitLab-style circular CI icons render for success, warning, error, and running across Table, Kanban, and CR Viewer', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+
+    const makeMr = (id, iid, title, pipeline) => ({
+        id,
+        iid,
+        project_id: 1,
+        project: { id: 1, name: 'App', path_with_namespace: 'group/app', avatar_url: null },
+        jira_ticket: `REC-${id}`,
+        title: `REC-${id} - ${title}`,
+        description: 'CI icon test',
+        author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+        state: 'opened',
+        draft: false,
+        needs_rebase: false,
+        stale: false,
+        approved: false,
+        ready: false,
+        labels: [],
+        age_seconds: 1800,
+        created_at: '2026-11-24T13:00:00+00:00',
+        updated_at: '2026-11-24T14:00:00+00:00',
+        web_url: `https://gitlab.example.test/group/app/-/merge_requests/${iid}`,
+        approvers: [],
+        approvals_count: 0,
+        unresolved_discussions: 0,
+        pipeline,
+        commit_count: 1,
+        commit_diff_urls: [],
+        additions: 10,
+        deletions: 2,
+        commits_behind_target: 0,
+        target_branch: 'master',
+        source_branch: `feat/ci-${id}`,
+        head_sha: `sha_ci_${id}`,
+    });
+
+    await request.post('/__test/mr', {
+        data: makeMr(9601, 961, 'CI warning MR', { status: 'warning', indicator: 'warning', tint: null }),
+    });
+    await request.post('/__test/mr', {
+        data: makeMr(9602, 962, 'CI error MR', { status: 'failed', indicator: 'fail', tint: null }),
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9601"]');
+
+    // Table view renders GitLab circular SVG icons for success, warning, error, and running
+    await expect(page.locator('.mr-row[data-mr-id="211"] .ci-icon-success svg')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="9601"] .ci-icon-warning svg')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="9602"] .ci-icon-error svg')).toHaveCount(1);
+
+    // Kanban cards render circular SVG icons inside CI pills for success, warning, error, and running
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="9601"]');
+    await expect(page.locator('.k-card[data-mr-id="211"] .pill-ci-pass .ci-icon-success svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9601"] .pill-ci-warn .ci-icon-warning svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9601"] .pill-ci-warn')).toHaveText('CI: warn');
+    await expect(page.locator('.k-card[data-mr-id="9602"] .pill-ci-fail .ci-icon-error svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9602"] .pill-ci-fail')).toHaveText('CI: fail');
+    await expect(page.locator('.k-card[data-mr-id="204"] .pill-ci-running .ci-icon-running svg')).toHaveCount(1);
+
+    // CR Viewer header also displays the GitLab circular CI icon pill
+    await page.locator('.k-card[data-mr-id="9601"]').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .pill-ci-warn .ci-icon-warning svg')).toHaveCount(1);
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true } });
 });

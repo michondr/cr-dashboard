@@ -16,10 +16,13 @@ use Throwable;
 
 use function array_filter;
 use function array_map;
+use function array_unique;
 use function array_values;
 use function explode;
+use function is_array;
 use function is_string;
 use function max;
+use function min;
 use function trim;
 
 /**
@@ -61,6 +64,11 @@ final class DiffController
             : 'master';
 
         $mode = $request->query->get('mode') === 'squashed' ? 'squashed' : 'commits';
+        $manifestOnly = $request->query->get('manifest') === '1';
+        $initialLimit = max(0, min(12, (int) $request->query->get('initial_limit', '4')));
+        $commitShaParam = $request->query->get('commit_sha');
+        $commitSha = is_string($commitShaParam) && trim($commitShaParam) !== '' ? trim($commitShaParam) : null;
+        $requestedFiles = $this->parseFilesParam($request);
         $offset = max(0, (int) $request->query->get('offset', '0'));
         $limit = max(0, (int) $request->query->get('limit', '0'));
         $refresh = $request->query->get('refresh') === '1';
@@ -80,6 +88,52 @@ final class DiffController
         $personalPat = trim((string) $request->headers->get('X-GitLab-Token', ''));
         $fallbackToken = $personalPat !== '' ? $personalPat : null;
 
+        $runExtract = function () use (
+            $manifestOnly,
+            $requestedFiles,
+            $projectId,
+            $headSha,
+            $targetBranch,
+            $mode,
+            $initialLimit,
+            $commitSha,
+            $offset,
+            $limit,
+            $testPatterns,
+        ): array {
+            if ($manifestOnly) {
+                return $this->gitMirror->extractDiffManifest(
+                    $projectId,
+                    $headSha,
+                    $targetBranch,
+                    $mode,
+                    $testPatterns,
+                    $initialLimit,
+                );
+            }
+            if ($requestedFiles !== []) {
+                return $this->gitMirror->extractFileDiffs(
+                    $projectId,
+                    $headSha,
+                    $targetBranch,
+                    $mode,
+                    $commitSha,
+                    $requestedFiles,
+                    $testPatterns,
+                );
+            }
+
+            return $this->gitMirror->extractDiff(
+                $projectId,
+                $headSha,
+                $targetBranch,
+                $mode,
+                $offset,
+                $limit,
+                $testPatterns,
+            );
+        };
+
         try {
             if (!$this->gitMirror->hasMirror($projectId) || $refresh) {
                 if ($projectPath === '') {
@@ -89,29 +143,13 @@ final class DiffController
             }
 
             try {
-                $diff = $this->gitMirror->extractDiff(
-                    $projectId,
-                    $headSha,
-                    $targetBranch,
-                    $mode,
-                    $offset,
-                    $limit,
-                    $testPatterns,
-                );
+                $diff = $runExtract();
             } catch (Throwable) {
                 // Commit might be newer than the mirror; fetch once and retry.
                 if ($projectPath !== '') {
                     $this->gitMirror->ensureMirrored($projectId, $projectPath, true, $fallbackToken);
                 }
-                $diff = $this->gitMirror->extractDiff(
-                    $projectId,
-                    $headSha,
-                    $targetBranch,
-                    $mode,
-                    $offset,
-                    $limit,
-                    $testPatterns,
-                );
+                $diff = $runExtract();
             }
         } catch (Throwable $e) {
             return new JsonResponse([
@@ -127,5 +165,32 @@ final class DiffController
             'commits_behind_target' => $commitsBehind,
             ...$diff,
         ]);
+    }
+
+    /**
+     * Parses `?files[]=a&files[]=b` or `?files=a,b` into a deduplicated list.
+     *
+     * @return list<string>
+     */
+    private function parseFilesParam(Request $request): array
+    {
+        $all = $request->query->all();
+        $raw = $all['files'] ?? null;
+        $items = [];
+        if (is_array($raw)) {
+            foreach ($raw as $entry) {
+                if (is_string($entry) && trim($entry) !== '') {
+                    $items[] = trim($entry);
+                }
+            }
+        } elseif (is_string($raw) && trim($raw) !== '') {
+            foreach (explode(',', $raw) as $entry) {
+                if (trim($entry) !== '') {
+                    $items[] = trim($entry);
+                }
+            }
+        }
+
+        return array_values(array_unique($items));
     }
 }

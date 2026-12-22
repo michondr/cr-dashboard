@@ -139,7 +139,97 @@ let mrCheckpoints = new Map();
 let coverageOverrides = new Map();
 let loggedTogglEntries = [];
 
+function buildLargeFixtureCommits(mr, fileCount = 45) {
+    const id = mr.id;
+    const sha1 = `c${id}big100`;
+    const sha2 = `c${id}big200`;
+    const makeFile = (idx, isTest) => {
+        const num = String(idx + 1).padStart(2, '0');
+        const path = isTest ? `tests/Unit/Module${num}Test.php` : `src/Module/Service${num}.php`;
+        const lines = [];
+        for (let ln = 1; ln <= 26; ln++) {
+            lines.push({
+                type: ln % 3 === 0 ? 'add' : (ln % 7 === 0 ? 'del' : 'ctx'),
+                old_no: ln % 3 === 0 ? null : ln,
+                new_no: ln % 7 === 0 ? null : ln,
+                text: `    // File ${num} line ${ln}: deterministic fixture content for virtualization test`,
+            });
+        }
+        return {
+            path,
+            old_path: path,
+            status: 'modified',
+            blob_sha: `blob_${id}_${num}`,
+            is_test: isTest,
+            additions: 14,
+            deletions: 4,
+            binary: false,
+            hunks: [{
+                header: `@@ -1,22 +1,26 @@ final class Module${num}`,
+                old_start: 1,
+                new_start: 1,
+                lines,
+            }],
+        };
+    };
+
+    const c1Count = Math.ceil(fileCount * 0.6);
+    const c1Files = [];
+    for (let i = 0; i < c1Count; i++) {
+        c1Files.push(makeFile(i, i >= c1Count - 4));
+    }
+    const c2Files = [];
+    for (let i = c1Count; i < fileCount; i++) {
+        c2Files.push(makeFile(i, i >= fileCount - 4));
+    }
+    return [
+        {
+            index: 0,
+            sha: sha1,
+            short_sha: sha1.slice(0, 7),
+            title: 'feat: large refactor across core modules',
+            author_name: mr.author?.name || 'Author',
+            author_email: 'dev@example.test',
+            committed_at: '2026-11-24T11:00:00+00:00',
+            additions: c1Files.length * 14,
+            deletions: c1Files.length * 4,
+            files: c1Files,
+        },
+        {
+            index: 1,
+            sha: sha2,
+            short_sha: sha2.slice(0, 7),
+            title: 'feat: secondary batch of module updates & tests',
+            author_name: mr.author?.name || 'Author',
+            author_email: 'dev@example.test',
+            committed_at: '2026-11-24T12:00:00+00:00',
+            additions: c2Files.length * 14,
+            deletions: c2Files.length * 4,
+            files: c2Files,
+        },
+    ];
+}
+
+function stripFileToManifest(f) {
+    const estLines = (f.hunks || []).reduce((acc, h) => acc + (h.lines || []).length + 2, 0)
+        || Math.max(6, (f.additions || 0) + (f.deletions || 0) + 8);
+    return {
+        path: f.path,
+        old_path: f.old_path ?? null,
+        status: f.status || 'modified',
+        blob_sha: f.blob_sha || '',
+        is_test: Boolean(f.is_test),
+        additions: f.additions || 0,
+        deletions: f.deletions || 0,
+        binary: Boolean(f.binary),
+        estimated_lines: estLines,
+    };
+}
+
 function buildFixtureCommitsForMr(mr) {
+    if (mr.__largeFileCount && mr.__largeFileCount > 0) {
+        return buildLargeFixtureCommits(mr, mr.__largeFileCount);
+    }
     const id = mr.id;
     const sha1 = `c${id}a1100`;
     const sha2 = mr.head_sha || `c${id}b2200`;
@@ -834,9 +924,115 @@ const server = http.createServer((req, res) => {
             return;
         }
         const mode = url.searchParams.get('mode') === 'squashed' ? 'squashed' : 'commits';
+        const manifestOnly = url.searchParams.get('manifest') === '1';
+        const initialLimit = Math.max(0, Math.min(12, Number(url.searchParams.get('initial_limit') || '4')));
+        const commitShaParam = (url.searchParams.get('commit_sha') || '').trim();
+        const filesMulti = [
+            ...url.searchParams.getAll('files[]'),
+            ...url.searchParams.getAll('files').flatMap((v) => v.split(',')),
+        ].map((s) => s.trim()).filter(Boolean);
         const offset = Math.max(0, Number(url.searchParams.get('offset') || '0'));
         const limit = Math.max(0, Number(url.searchParams.get('limit') || '0'));
         const commits = buildFixtureCommitsForMr(mr);
+
+        if (manifestOnly) {
+            if (mode === 'squashed') {
+                const allFiles = [];
+                for (const c of commits) {
+                    for (const f of c.files) allFiles.push(f);
+                }
+                const ordered = [...allFiles.filter((f) => !f.is_test), ...allFiles.filter((f) => f.is_test)];
+                const initialFiles = {};
+                for (const f of ordered.slice(0, initialLimit)) {
+                    initialFiles[`squashed::${f.path}`] = f;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    mr_id: mrId,
+                    project_id: mr.project?.id || 1,
+                    commits_behind_target: mr.commits_behind_target ?? 0,
+                    manifest: true,
+                    mode: 'squashed',
+                    head_sha: mr.head_sha,
+                    base_sha: 'base0000',
+                    target_branch: mr.target_branch || 'master',
+                    total_blocks: ordered.length,
+                    total_files: ordered.length,
+                    commits: [],
+                    files: ordered.map(stripFileToManifest),
+                    initial_files: initialFiles,
+                }));
+                return;
+            }
+
+            let totalFiles = 0;
+            let remainingInitial = initialLimit;
+            const initialFiles = {};
+            const manifestCommits = commits.map((c) => {
+                totalFiles += c.files.length;
+                if (remainingInitial > 0) {
+                    const take = c.files.slice(0, remainingInitial);
+                    for (const f of take) {
+                        initialFiles[`${c.sha}::${f.path}`] = f;
+                    }
+                    remainingInitial = Math.max(0, remainingInitial - take.length);
+                }
+                return {
+                    ...c,
+                    files: c.files.map(stripFileToManifest),
+                };
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                mr_id: mrId,
+                project_id: mr.project?.id || 1,
+                commits_behind_target: mr.commits_behind_target ?? 0,
+                manifest: true,
+                mode: 'commits',
+                head_sha: mr.head_sha,
+                base_sha: 'base0000',
+                target_branch: mr.target_branch || 'master',
+                total_blocks: totalFiles,
+                total_files: totalFiles,
+                commits: manifestCommits,
+                files: [],
+                initial_files: initialFiles,
+            }));
+            return;
+        }
+
+        if (filesMulti.length > 0) {
+            const wanted = new Set(filesMulti);
+            let matched = [];
+            if (mode === 'squashed') {
+                for (const c of commits) {
+                    for (const f of c.files) {
+                        if (wanted.has(f.path) || (f.old_path && wanted.has(f.old_path))) {
+                            matched.push(f);
+                        }
+                    }
+                }
+            } else {
+                const commit = commits.find((c) => c.sha === commitShaParam) || commits[0];
+                if (commit) {
+                    matched = commit.files.filter((f) => wanted.has(f.path) || (f.old_path && wanted.has(f.old_path)));
+                }
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                mr_id: mrId,
+                project_id: mr.project?.id || 1,
+                commits_behind_target: mr.commits_behind_target ?? 0,
+                mode,
+                head_sha: mr.head_sha,
+                base_sha: 'base0000',
+                target_branch: mr.target_branch || 'master',
+                commit_sha: mode === 'commits' ? (commitShaParam || commits[0]?.sha || null) : null,
+                files: matched,
+            }));
+            return;
+        }
 
         if (mode === 'squashed') {
             const allFiles = [];

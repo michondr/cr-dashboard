@@ -519,7 +519,9 @@ final class ApiBuilder
         $approvers = $this->approversFor($dataset, $id);
         $unresolvedDiscussions = $this->unresolvedDiscussionCount($dataset, $id);
         $approved = count($approvers) >= $this->requiredApprovals();
-        $ready = $approved && $pipeline['indicator'] === 'check' && $unresolvedDiscussions === 0;
+        $ready = $approved
+            && ($pipeline['indicator'] === 'check' || $pipeline['indicator'] === 'warning')
+            && $unresolvedDiscussions === 0;
         $mergeStatus = (string) ($mr['merge_status'] ?? '');
         $needsRebase = (int) ($mr['has_conflicts'] ?? 0) === 1
             || $mergeStatus === 'cannot_be_merged'

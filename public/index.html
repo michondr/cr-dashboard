@@ -127,17 +127,28 @@
             <div class="popover-panel col-req-popover" id="col-req-popover" hidden></div>
         </div>
 
-        <!-- Active Reviewer Filter ("My view") + Drafts Toggle -->
+        <!-- Active Reviewer Filter ("My view") + Unified Top-Bar Toggles -->
         <div class="user-controls">
             <label for="user-filter-select" class="sr-only">Active reviewer</label>
             <select id="user-filter-select" class="compact-select user-select" title="Select active reviewer for Kanban &amp; returned-after-changes">
                 <option value="">Everyone</option>
             </select>
             <button type="button" id="user-clear" class="btn btn-ghost btn-xs user-clear" hidden title="Reset reviewer filter to Everyone">Clear</button>
-            <label class="drafts-toggle" for="hide-drafts" title="Hide or show Draft MRs">
-                <input type="checkbox" id="hide-drafts">
-                <span>Hide drafts</span>
-            </label>
+            <button
+                type="button"
+                id="btn-show-my-mrs"
+                class="btn btn-ghost btn-sm topbar-toggle-btn"
+                aria-pressed="false"
+                disabled
+                title="Select a reviewer to show or hide your authored MRs in Table and Kanban"
+            >Show my MRs</button>
+            <button
+                type="button"
+                id="hide-drafts"
+                class="btn btn-ghost btn-sm topbar-toggle-btn"
+                aria-pressed="false"
+                title="Hide or show Draft MRs in Table and Kanban"
+            >Hide drafts</button>
         </div>
 
         <!-- Settings Icon Button -->

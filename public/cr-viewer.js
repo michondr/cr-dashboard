@@ -1,34 +1,37 @@
 // Smooth CR Viewer:
-// - Commit-by-commit (default) | Squashed diff streaming with progressive block loading
-//   into in-memory + IndexedDB cache (visualized live on the Sublime minimap toward 100%)
-// - Unified | Side-by-side diff layout toggle (persisted in localStorage)
-// - Production files first -> TESTS START dashed amber separator -> test files
-// - Distinct commit boundary bars with blue gradient line
-// - Cobertura line-level coverage gutter on production files + mandatory non-blocking
-//   warning banner whenever coverage is unavailable
-// - Inline GitLab discussions (GET/POST/reply/PATCH resolve) in Unified & Side-by-side
-// - Continuous review checkpoints (GET/PUT /api/mrs/{id}/checkpoint) with immediate
-//   Seen auto-save, scroll-through auto-mark (respecting manual unchecks), beforeunload
-//   flush, selective invalidation on new commits, and explicit localStorage fallback banner
-// - Sublime-style minimap (Left / Right / Hidden) that remains visible & interactive
-//   (click & pointer-drag scrub) after 100% cache load
-// - Vim navigation (j/k, Ctrl+d/u, n/p, s, c, ?, Esc) + smooth mouse/touch scroll
-// - Toggl live timer bar (auto-start/pause/resume) + Approve / Request changes triggers
+// - Manifest-first lazy diff loading: fetches lightweight commit/file manifest +
+//   first small subset immediately, then priority-fetches visible/jumped-to files
+//   and gently preloads remaining chunks into memory + IndexedDB cache.
+// - File-level DOM virtualization: only mounts diff line DOM nodes for files
+//   within the viewport + overscan window (capped to a bounded subset),
+//   dehydrating off-screen files into height-preserving spacers with zero scroll
+//   jump and preserved composer drafts / Seen state.
+// - Unified | Side-by-side diff layout, Commit-by-commit | Squashed stream,
+//   Test File Placement (End/Start), Cobertura line coverage gutter + missing
+//   coverage warning, inline GitLab discussions, continuous checkpoints,
+//   Sublime-style minimap, Vim shortcuts, and Toggl live timer.
 
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
+import { renderCiPill } from './ci-status.js';
 import {
     loadViewerPrefs,
     saveViewerPrefs,
     buildSplitHunkPairs,
-    isTestFilePath,
     orderCommitFiles,
 } from './viewer-prefs.js';
+import {
+    INITIAL_MANIFEST_FILES,
+    FETCH_BATCH_SIZE,
+    DEFAULT_MAX_MOUNTED_FILES,
+    estimateFileBodyHeight,
+    computeVirtualWindow,
+    pickNextFetchBatch,
+} from './diff-virtualizer.js';
 import { triggerApiShot } from './activity.js';
 
 const LOCAL_CHECKPOINT_KEY = 'cr-dashboard-checkpoints-v4';
-const IDB_NAME = 'cr-dashboard-diff-cache-v1';
+const IDB_NAME = 'cr-dashboard-diff-cache-v2';
 const IDB_STORE = 'diffs';
-const CHUNK_LIMIT = 1; // Stream 1 commit / block per chunk so minimap preload progresses smoothly
 
 function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -123,7 +126,6 @@ class DiffBlockCache {
 
 export class CrViewerController {
     constructor(deps) {
-        // deps: { root, getPersonalPat, getActiveUser, togglTimer, onClose, onReviewAction, onToast, onVpnDown, onOpenSettings }
         this.deps = deps;
         this.root = deps.root;
         this.cache = new DiffBlockCache();
@@ -134,10 +136,20 @@ export class CrViewerController {
         this.diffMode = this.prefs.defaultDiffMode || 'commits';
         this.diffLayout = this.prefs.diffLayout || 'unified';
 
-        this.diffState = null; // { head_sha, base_sha, target_branch, total_blocks, loaded_blocks, commits[], files[], loading, error }
-        this.coverage = null; // { available, reason, files, pipeline_id }
+        this.diffState = null;
+        this.manifest = null;
+        this.fileDiffCache = new Map(); // fileKey -> full file payload with hunks
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.priorityKeys = new Set();
+        this.inFlightKeys = new Set();
+        this.fetchLoopRunning = false;
+        this.virtualRaf = null;
+        this.minimapRaf = null;
+
+        this.coverage = null;
         this.discussions = [];
-        this.checkpoint = null; // { head_sha, last_commit_sha, last_file_path, scroll_offset, seen_files, updated_at }
+        this.checkpoint = null;
         this.checkpointFallback = false;
         this.checkpointFallbackReason = '';
 
@@ -145,16 +157,25 @@ export class CrViewerController {
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
         this.isRestoringScroll = false;
+        this.checkpointRestored = false;
         this.lastSavedFlashTimer = null;
         this.scrollSaveTimer = null;
         this.activeFileIndex = 0;
         this.fileAnchors = [];
         this.openComposerKey = null;
+        this.composerDrafts = new Map();
         this.collapsedDiscussions = new Set();
         this.showVimHelp = false;
 
         this.boundKeydown = (e) => this.handleKeydown(e);
+        this.boundResize = () => {
+            if (this.mr) {
+                this.scheduleVirtualUpdate();
+                this.scheduleMinimapDraw();
+            }
+        };
         window.addEventListener('keydown', this.boundKeydown);
+        window.addEventListener('resize', this.boundResize);
         window.addEventListener('beforeunload', () => this.flushCheckpointBeacon());
     }
 
@@ -166,6 +187,8 @@ export class CrViewerController {
         this.prefs = loadViewerPrefs();
         if (this.mr) {
             this.render();
+            this.renderDiffShell();
+            this.updateVirtualWindow();
         }
     }
 
@@ -188,28 +211,19 @@ export class CrViewerController {
         this.localCheckpoints = loadLocalCheckpoints();
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
+        this.checkpointRestored = false;
         this.openComposerKey = null;
+        this.composerDrafts = new Map();
         this.showVimHelp = false;
         this.collapsedDiscussions = new Set();
+        this.resetDiffRuntimeState(mr);
 
-        this.diffState = {
-            head_sha: mr.head_sha || '',
-            base_sha: null,
-            target_branch: mr.target_branch || 'master',
-            total_blocks: Math.max(1, mr.commit_count || 1),
-            loaded_blocks: 0,
-            commits: [],
-            files: [],
-            loading: true,
-            error: null,
-        };
         this.coverage = null;
         this.discussions = [];
         this.checkpoint = this.getLocalCheckpoint(mr.id);
         this.checkpointFallback = false;
         this.checkpointFallbackReason = '';
 
-        // Auto-start or auto-resume Toggl timer for this MR
         const timerInfo = this.deps.togglTimer.enterMr(mr.id);
         if (timerInfo.resumed) {
             this.deps.onToast(`Toggl timer auto-resumed for !${mr.iid} at ${formatTimerClock(timerInfo.elapsedSec)}`, 'info');
@@ -219,36 +233,55 @@ export class CrViewerController {
         document.body.classList.add('cr-open');
         this.render();
 
-        // Load checkpoint, coverage, discussions, and progressive diff blocks concurrently
         await Promise.all([
             this.loadCheckpointFromServer(mr, token),
             this.loadCoverage(mr, token),
             this.loadDiscussions(mr, token),
-            this.loadDiffProgressive(mr, token),
+            this.loadDiffManifestAndStream(mr, token),
         ]);
 
         if (token !== this.openToken || !this.mr) return;
+        this.restoreCheckpointPosition();
+    }
 
-        // Restore saved reading position smoothly without triggering auto-seen
-        const scroller = this.root.querySelector('#cr-diff-scroll');
-        const savedScroll = Number(this.checkpoint?.scroll_offset || 0);
-        if (scroller && savedScroll > 0) {
-            this.isRestoringScroll = true;
-            requestAnimationFrame(() => {
-                scroller.scrollTop = savedScroll;
-                this.lastScrollTop = scroller.scrollTop;
-                this.syncMinimapViewport();
-                setTimeout(() => { this.isRestoringScroll = false; }, 160);
-            });
-        }
+    resetDiffRuntimeState(mr) {
+        this.manifest = null;
+        this.fileDiffCache = new Map();
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.fileAnchors = [];
+        this.priorityKeys = new Set();
+        this.inFlightKeys = new Set();
+        this.fetchLoopRunning = false;
+        this.diffState = {
+            head_sha: mr?.head_sha || '',
+            base_sha: null,
+            target_branch: mr?.target_branch || 'master',
+            total_blocks: Math.max(1, mr?.commit_count || 1),
+            loaded_blocks: 0,
+            loading: true,
+            error: null,
+            complete: false,
+        };
     }
 
     async close() {
         if (!this.mr) return;
         await this.persistCheckpointImmediate();
         this.openToken++;
+        if (this.virtualRaf !== null) {
+            cancelAnimationFrame(this.virtualRaf);
+            this.virtualRaf = null;
+        }
+        if (this.minimapRaf !== null) {
+            cancelAnimationFrame(this.minimapRaf);
+            this.minimapRaf = null;
+        }
         this.deps.togglTimer.leaveViewer();
         this.mr = null;
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.fileAnchors = [];
         this.root.hidden = true;
         document.body.classList.remove('cr-open');
         this.deps.onClose();
@@ -267,124 +300,247 @@ export class CrViewerController {
         if (statusDot) statusDot.classList.toggle('is-paused', !running);
     }
 
-    // --- Backend Data Loading (Diff Blocks, Coverage, Discussions, Checkpoints) ---
+    // --- Backend Data Loading (Manifest-First + Lazy Per-File Chunk Queue) ---
 
     diffCacheKey(mrId, headSha, mode) {
-        return `mr:${mrId}:${headSha || 'latest'}:${mode}`;
+        return `mr:${mrId}:${headSha || 'latest'}:${mode}:manifest-v2`;
     }
 
-    async loadDiffProgressive(mr, token) {
+    async loadDiffManifestAndStream(mr, token) {
         const cacheKey = this.diffCacheKey(mr.id, mr.head_sha, this.diffMode);
         const cached = await this.cache.get(cacheKey);
         if (token !== this.openToken) return;
 
-        if (cached && cached.complete) {
+        if (cached && cached.manifest && cached.complete && cached.filesByKey) {
+            this.manifest = cached.manifest;
+            this.fileDiffCache = new Map(Object.entries(cached.filesByKey));
+            const totalFiles = Math.max(0, Number(this.manifest.total_files) || this.fileDiffCache.size);
             this.diffState = {
-                ...cached,
+                head_sha: this.manifest.head_sha || mr.head_sha || '',
+                base_sha: this.manifest.base_sha ?? null,
+                target_branch: this.manifest.target_branch || mr.target_branch || 'master',
+                total_blocks: Math.max(1, totalFiles),
+                loaded_blocks: Math.max(1, totalFiles),
                 loading: false,
                 error: null,
+                complete: true,
             };
-            this.renderDiffAreaOnly();
+            this.renderDiffShell();
+            this.restoreCheckpointPosition();
+            this.updateVirtualWindow();
             this.updateCachePill();
+            this.scheduleMinimapDraw();
             return;
         }
 
         const patterns = (this.prefs.testPatterns || []).join(',');
-        let offset = 0;
-        const commits = [];
-        const files = [];
-        let totalBlocks = 0;
-        let headSha = mr.head_sha || '';
-        let baseSha = null;
-        let targetBranch = mr.target_branch || 'master';
+        const params = new URLSearchParams({
+            manifest: '1',
+            mode: this.diffMode,
+            initial_limit: String(INITIAL_MANIFEST_FILES),
+        });
+        if (patterns) params.set('test_patterns', patterns);
 
-        while (token === this.openToken) {
-            const params = new URLSearchParams({
-                mode: this.diffMode,
-                offset: String(offset),
-                limit: String(CHUNK_LIMIT),
-            });
-            if (patterns) params.set('test_patterns', patterns);
-
-            let resp;
-            let body;
-            try {
-                const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
-                resp = await fetch(
-                    `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
-                    pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
-                );
-                body = await resp.json().catch(() => ({}));
-            } catch (err) {
-                if (token !== this.openToken) return;
-                this.diffState = {
-                    ...this.diffState,
-                    loading: false,
-                    error: `Failed to fetch diff: ${err.message}`,
-                };
-                this.renderDiffAreaOnly();
-                return;
-            }
-
+        let resp;
+        let body;
+        try {
+            const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+            resp = await fetch(
+                `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
+                pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
+            );
+            body = await resp.json().catch(() => ({}));
+        } catch (err) {
             if (token !== this.openToken) return;
+            this.diffState = {
+                ...this.diffState,
+                loading: false,
+                error: `Failed to fetch diff manifest: ${err.message}`,
+            };
+            this.renderDiffShell();
+            return;
+        }
 
-            if (!resp.ok) {
+        if (token !== this.openToken) return;
+        if (!resp.ok) {
+            this.diffState = {
+                ...this.diffState,
+                loading: false,
+                error: body.error || `Unable to load diff (HTTP ${resp.status}).`,
+            };
+            this.renderDiffShell();
+            return;
+        }
+
+        this.manifest = {
+            mode: body.mode || this.diffMode,
+            head_sha: body.head_sha || mr.head_sha || '',
+            base_sha: body.base_sha ?? null,
+            target_branch: body.target_branch || mr.target_branch || 'master',
+            total_files: Math.max(0, Number(body.total_files ?? body.total_blocks) || 0),
+            commits: Array.isArray(body.commits) ? body.commits : [],
+            files: Array.isArray(body.files) ? body.files : [],
+        };
+
+        this.fileDiffCache = new Map();
+        if (body.initial_files && typeof body.initial_files === 'object') {
+            for (const [k, filePayload] of Object.entries(body.initial_files)) {
+                this.fileDiffCache.set(k, filePayload);
+            }
+        }
+
+        // Render lightweight virtual shell immediately (zero diff line DOM nodes yet!)
+        this.renderDiffShell();
+
+        const totalFiles = this.virtualItems.length;
+        const allLoaded = totalFiles === 0 || this.fileDiffCache.size >= totalFiles;
+        this.diffState = {
+            head_sha: this.manifest.head_sha,
+            base_sha: this.manifest.base_sha,
+            target_branch: this.manifest.target_branch,
+            total_blocks: Math.max(1, totalFiles),
+            loaded_blocks: totalFiles === 0 ? 1 : this.fileDiffCache.size,
+            loading: !allLoaded,
+            error: null,
+            complete: allLoaded,
+        };
+
+        // Restore checkpoint before first virtual window calculation so checkpoint files fetch first
+        this.restoreCheckpointPosition();
+        this.updateVirtualWindow();
+        this.updateCachePill();
+        this.scheduleMinimapDraw();
+
+        if (allLoaded) {
+            await this.persistCompleteDiffCache();
+        } else {
+            this.pumpFetchQueue(token);
+        }
+    }
+
+    async persistCompleteDiffCache() {
+        if (!this.mr || !this.manifest) return;
+        const cacheKey = this.diffCacheKey(this.mr.id, this.manifest.head_sha || this.mr.head_sha, this.diffMode);
+        await this.cache.set(cacheKey, {
+            manifest: this.manifest,
+            filesByKey: Object.fromEntries(this.fileDiffCache),
+            complete: true,
+        });
+    }
+
+    async pumpFetchQueue(token) {
+        if (this.fetchLoopRunning || token !== this.openToken || !this.mr || !this.manifest) {
+            return;
+        }
+        this.fetchLoopRunning = true;
+        const mr = this.mr;
+        const mode = this.diffMode;
+        const patterns = (this.prefs.testPatterns || []).join(',');
+
+        try {
+            while (token === this.openToken && this.mr && this.mr.id === mr.id && this.diffMode === mode) {
+                const batch = pickNextFetchBatch(
+                    this.virtualItems,
+                    this.fileDiffCache,
+                    this.inFlightKeys,
+                    this.priorityKeys,
+                    FETCH_BATCH_SIZE,
+                );
+
+                if (!batch) {
+                    const total = this.virtualItems.length;
+                    this.diffState = {
+                        ...this.diffState,
+                        total_blocks: Math.max(1, total),
+                        loaded_blocks: Math.max(1, total),
+                        loading: false,
+                        complete: true,
+                    };
+                    this.updateCachePill();
+                    this.scheduleMinimapDraw();
+                    await this.persistCompleteDiffCache();
+                    break;
+                }
+
+                // Gentle yield for background preloads so scroll & input stay 60fps
+                if (!batch.isPriority) {
+                    await new Promise((resolve) => setTimeout(resolve, 45));
+                    if (token !== this.openToken || this.diffMode !== mode) break;
+                }
+
+                for (const item of batch.items) {
+                    this.inFlightKeys.add(item.key);
+                }
+
+                const params = new URLSearchParams({ mode });
+                if (mode === 'commits' && batch.commitSha && batch.commitSha !== 'squashed') {
+                    params.set('commit_sha', batch.commitSha);
+                }
+                if (patterns) params.set('test_patterns', patterns);
+                for (const item of batch.items) {
+                    params.append('files[]', item.path);
+                    if (item.oldPath && item.oldPath !== item.path) {
+                        params.append('files[]', item.oldPath);
+                    }
+                }
+
+                let fetched = null;
+                try {
+                    const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+                    const resp = await fetch(
+                        `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
+                        pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
+                    );
+                    if (resp.ok) {
+                        fetched = await resp.json().catch(() => null);
+                    }
+                } catch {
+                    fetched = null;
+                }
+
+                if (token !== this.openToken || this.diffMode !== mode) {
+                    break;
+                }
+
+                const returnedByPath = new Map();
+                for (const fileObj of (fetched && Array.isArray(fetched.files) ? fetched.files : [])) {
+                    if (fileObj && fileObj.path) {
+                        returnedByPath.set(fileObj.path, fileObj);
+                    }
+                }
+
+                for (const item of batch.items) {
+                    this.inFlightKeys.delete(item.key);
+                    this.priorityKeys.delete(item.key);
+                    const payload = returnedByPath.get(item.path) || {
+                        ...item.meta,
+                        hunks: [],
+                    };
+                    this.fileDiffCache.set(item.key, payload);
+                }
+
+                const total = this.virtualItems.length;
+                const loadedCount = this.fileDiffCache.size;
+                const done = loadedCount >= total;
                 this.diffState = {
                     ...this.diffState,
-                    loading: false,
-                    error: body.error || `Unable to load diff (HTTP ${resp.status}).`,
+                    total_blocks: Math.max(1, total),
+                    loaded_blocks: Math.min(Math.max(1, total), loadedCount),
+                    loading: !done,
+                    complete: done,
                 };
-                this.renderDiffAreaOnly();
-                return;
-            }
 
-            headSha = body.head_sha || headSha;
-            baseSha = body.base_sha ?? baseSha;
-            targetBranch = body.target_branch || targetBranch;
-            totalBlocks = Math.max(0, Number(body.total_blocks) || 0);
+                this.updateCachePill();
+                this.updateVirtualWindow();
+                this.scheduleMinimapDraw();
 
-            if (this.diffMode === 'commits') {
-                for (const c of body.commits || []) {
-                    commits.push(c);
-                }
-            } else {
-                for (const f of body.files || []) {
-                    files.push(f);
+                if (done) {
+                    await this.persistCompleteDiffCache();
+                    break;
                 }
             }
-
-            const loadedCount = this.diffMode === 'commits' ? commits.length : files.length;
-            const hasMore = Boolean(body.has_more) && loadedCount < totalBlocks;
-
-            this.diffState = {
-                head_sha: headSha,
-                base_sha: baseSha,
-                target_branch: targetBranch,
-                total_blocks: Math.max(1, totalBlocks),
-                loaded_blocks: totalBlocks === 0 ? 1 : loadedCount,
-                commits: [...commits],
-                files: [...files],
-                loading: hasMore,
-                error: null,
-                complete: !hasMore,
-            };
-
-            // Preserve scroll while appending subsequent streamed blocks
-            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
-            this.renderDiffAreaOnly();
-            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
-            if (scrollerAfter && offset > 0) {
-                scrollerAfter.scrollTop = prevScroll;
-            }
-            this.updateCachePill();
-            this.drawMinimap();
-            this.syncMinimapViewport();
-
-            if (!hasMore) {
-                await this.cache.set(cacheKey, this.diffState);
-                break;
-            }
-            offset = loadedCount;
+        } finally {
+            this.fetchLoopRunning = false;
         }
     }
 
@@ -421,7 +577,8 @@ export class CrViewerController {
             };
         }
         this.renderBannersOnly();
-        this.renderDiffAreaOnly();
+        this.refreshItemHeaderBadges();
+        this.rehydrateMountedItems();
     }
 
     async loadDiscussions(mr, token) {
@@ -436,7 +593,9 @@ export class CrViewerController {
             if (token !== this.openToken) return;
             if (resp.ok && body && Array.isArray(body.discussions)) {
                 this.discussions = body.discussions;
-                this.renderDiffAreaOnly();
+                this.refreshItemHeaderBadges();
+                this.rehydrateMountedItems();
+                this.scheduleMinimapDraw();
             } else if (body && body.vpn_down && this.deps.onVpnDown) {
                 this.deps.onVpnDown(body.error || 'GitLab unreachable while loading discussions.');
             }
@@ -483,8 +642,8 @@ export class CrViewerController {
             this.checkpointFallbackReason = 'No personal GitLab PAT configured in Settings — review checkpoints are stored in browser localStorage.';
             this.checkpoint = this.getLocalCheckpoint(mr.id);
             this.renderBannersOnly();
+            this.syncSeenStateToShell();
             this.updateCheckpointStatusBadge(false);
-            this.renderDiffAreaOnly();
             return;
         }
 
@@ -500,7 +659,6 @@ export class CrViewerController {
                 this.checkpointFallbackReason = '';
                 const serverCp = body.checkpoint;
                 const localCp = this.getLocalCheckpoint(mr.id);
-                // Prefer server checkpoint when it exists, merging cleanly
                 if (body.exists) {
                     this.checkpoint = {
                         head_sha: serverCp.head_sha || mr.head_sha || '',
@@ -534,8 +692,38 @@ export class CrViewerController {
         }
 
         this.renderBannersOnly();
+        this.syncSeenStateToShell();
         this.updateCheckpointStatusBadge(false);
-        this.renderDiffAreaOnly();
+    }
+
+    restoreCheckpointPosition() {
+        if (this.checkpointRestored || !this.mr || !this.checkpoint || this.virtualItems.length === 0) {
+            return;
+        }
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+
+        const savedScroll = Number(this.checkpoint.scroll_offset || 0);
+        const savedPath = this.checkpoint.last_file_path || null;
+        let targetScroll = savedScroll;
+        if (targetScroll <= 0 && savedPath) {
+            const match = this.virtualItems.find((it) => it.path === savedPath);
+            if (match) {
+                targetScroll = Math.max(0, match.cardEl.offsetTop - 16);
+            }
+        }
+        if (targetScroll <= 0) {
+            this.checkpointRestored = true;
+            return;
+        }
+
+        this.checkpointRestored = true;
+        this.isRestoringScroll = true;
+        scroller.scrollTop = targetScroll;
+        this.lastScrollTop = scroller.scrollTop;
+        this.updateVirtualWindow();
+        this.syncMinimapViewport();
+        setTimeout(() => { this.isRestoringScroll = false; }, 160);
     }
 
     async persistCheckpointImmediate({ flashSaved = false } = {}) {
@@ -561,15 +749,13 @@ export class CrViewerController {
             return;
         }
 
-        const headers = {
-            'Content-Type': 'application/json',
-            'X-GitLab-Token': pat,
-        };
-
         try {
             const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/checkpoint`, {
                 method: 'PUT',
-                headers,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-GitLab-Token': pat,
+                },
                 body: JSON.stringify(payload),
             });
             const body = await resp.json().catch(() => null);
@@ -579,7 +765,7 @@ export class CrViewerController {
             } else {
                 this.checkpointFallback = true;
                 this.checkpointFallbackReason = (body && body.error)
-                    || (pat ? `Server checkpoint save failed (HTTP ${resp.status}).` : 'No personal GitLab PAT configured in Settings.');
+                    || `Server checkpoint save failed (HTTP ${resp.status}).`;
             }
         } catch {
             this.checkpointFallback = true;
@@ -622,18 +808,12 @@ export class CrViewerController {
         }
     }
 
-    // --- Rendering ---
+    // --- Shell Rendering & Status Badges ---
 
     uniqueFilePaths() {
         const set = new Set();
-        if (this.diffState) {
-            if (this.diffMode === 'commits') {
-                for (const c of this.diffState.commits || []) {
-                    for (const f of c.files || []) set.add(f.path);
-                }
-            } else {
-                for (const f of this.diffState.files || []) set.add(f.path);
-            }
+        for (const item of this.virtualItems) {
+            set.add(item.path);
         }
         return [...set];
     }
@@ -717,13 +897,16 @@ export class CrViewerController {
             el('span', 'sep-dot', '·'),
             el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
             el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
-            el('span', 'sep-dot', '·'),
-            cpPill,
         );
+        const headerCiPill = renderCiPill(mr.pipeline, { iconSize: 14 });
+        if (headerCiPill) {
+            subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
+        }
+        subLine.append(el('span', 'sep-dot', '·'), cpPill);
         meta.append(topLine, subLine);
         left.append(backBtn, meta);
 
-        // Right header controls: Commit-by-commit|Squashed, Unified|Side-by-side, Request changes, Approve
+        // Right header controls
         const right = el('div', 'cr-header-right');
 
         const modeGroup = el('div', 'seg-control');
@@ -739,16 +922,10 @@ export class CrViewerController {
             if (this.diffMode === nextMode) return;
             this.diffMode = nextMode;
             this.prefs = saveViewerPrefs({ ...this.prefs, defaultDiffMode: nextMode });
-            this.diffState = {
-                ...this.diffState,
-                loaded_blocks: 0,
-                commits: [],
-                files: [],
-                loading: true,
-                error: null,
-            };
+            const token = ++this.openToken;
+            this.resetDiffRuntimeState(this.mr);
             this.render();
-            await this.loadDiffProgressive(this.mr, this.openToken);
+            await this.loadDiffManifestAndStream(this.mr, token);
         };
         btnCommits.addEventListener('click', () => switchMode('commits'));
         btnSquash.addEventListener('click', () => switchMode('squashed'));
@@ -768,10 +945,21 @@ export class CrViewerController {
             const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
             this.diffLayout = nextLayout;
             this.prefs = saveViewerPrefs({ ...this.prefs, diffLayout: nextLayout });
-            this.render();
+            btnUnified.classList.toggle('active', nextLayout === 'unified');
+            btnSplit.classList.toggle('active', nextLayout === 'split');
+            // Recompute estimates for unmeasured items & rehydrate only mounted files!
+            for (const item of this.virtualItems) {
+                item.measuredHeight = null;
+                item.estimatedHeight = estimateFileBodyHeight(item.meta, nextLayout);
+                if (!item.mounted && !item.collapsed) {
+                    item.bodyEl.style.minHeight = `${item.estimatedHeight}px`;
+                }
+            }
+            this.rehydrateMountedItems();
             const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
             if (scrollerAfter) {
                 scrollerAfter.scrollTop = prevScroll;
+                this.updateVirtualWindow();
                 this.syncMinimapViewport();
             }
         };
@@ -850,8 +1038,14 @@ export class CrViewerController {
             mapPosSel.appendChild(opt);
         });
         mapPosSel.addEventListener('change', () => {
+            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
             this.prefs = saveViewerPrefs({ ...this.prefs, minimapPosition: mapPosSel.value });
             this.render();
+            this.renderDiffShell();
+            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+            if (scrollerAfter) scrollerAfter.scrollTop = prevScroll;
+            this.updateVirtualWindow();
+            this.scheduleMinimapDraw();
         });
 
         const vimBtn = el('button', 'btn btn-ghost btn-xs mono-sm', '? Vim');
@@ -866,18 +1060,19 @@ export class CrViewerController {
         subBar.append(togglBar, crTools);
         this.root.appendChild(subBar);
 
-        // 3. Explicit Banners Container (Missing Coverage + localStorage Fallback)
+        // 3. Explicit Banners Container
         const banners = el('div', 'cr-banners');
         banners.id = 'cr-banners';
         this.root.appendChild(banners);
         this.renderBannersOnly();
 
-        // 4. Main CR Body: Diff Stream + Optional Sublime Minimap (Left or Right)
+        // 4. Main CR Body: Virtualized Diff Stream + Optional Sublime Minimap
         const body = el('div', `cr-body minimap-${minimapPos}`);
         const scroller = el('div', 'cr-diff-scroll');
         scroller.id = 'cr-diff-scroll';
 
         scroller.addEventListener('scroll', () => {
+            this.scheduleVirtualUpdate();
             this.syncMinimapViewport();
             this.updateActiveFileFromScroll();
             this.checkAutoSeenOnScroll(scroller);
@@ -898,14 +1093,12 @@ export class CrViewerController {
 
         this.root.appendChild(body);
 
-        // Vim cheat-sheet overlay
         const vimSlot = el('div', 'vim-help-popover');
         vimSlot.id = 'vim-help-popover';
         vimSlot.hidden = !this.showVimHelp;
         this.root.appendChild(vimSlot);
         this.renderVimHelpOverlay();
 
-        this.renderDiffAreaOnly();
         this.updateCachePill();
         this.updateCheckpointStatusBadge(false);
         this.updateTimerDisplay();
@@ -916,7 +1109,6 @@ export class CrViewerController {
         if (!banners) return;
         banners.textContent = '';
 
-        // Mandatory Missing Coverage Warning Banner (never hide silently!)
         if (this.coverage && this.coverage.available === false) {
             const b = el('div', 'cr-banner is-warn');
             b.id = 'cr-coverage-warning';
@@ -931,7 +1123,6 @@ export class CrViewerController {
             banners.appendChild(b);
         }
 
-        // Mandatory localStorage Checkpoint Fallback Notice Banner
         if (this.checkpointFallback) {
             const b = el('div', 'cr-banner is-info');
             b.id = 'cr-checkpoint-fallback-banner';
@@ -949,10 +1140,36 @@ export class CrViewerController {
         }
     }
 
-    renderDiffAreaOnly() {
+    // --- Lightweight Virtual Shell & File-Level DOM Virtualization ---
+
+    isFileSeen(filePath) {
+        return Boolean(this.checkpoint?.seen_files?.[filePath]);
+    }
+
+    discussionsCountForFile(filePath, commitSha) {
+        let count = 0;
+        for (const d of this.discussions) {
+            if (d.file_path !== filePath) continue;
+            if (
+                commitSha !== 'squashed'
+                && d.head_sha
+                && commitSha
+                && d.head_sha !== commitSha
+                && d.head_sha !== this.diffState?.head_sha
+            ) {
+                continue;
+            }
+            count++;
+        }
+        return count;
+    }
+
+    renderDiffShell() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller || !this.mr) return;
         scroller.textContent = '';
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
         this.fileAnchors = [];
 
         if (!this.diffState) return;
@@ -967,66 +1184,83 @@ export class CrViewerController {
             return;
         }
 
-        const showCoverage = Boolean(this.coverage && this.coverage.available);
-        const testPatterns = this.prefs.testPatterns || [];
-
-        if (this.diffMode === 'commits') {
-            this.renderCommitByCommitStream(scroller, showCoverage, testPatterns);
-        } else {
-            this.renderSquashedStream(scroller, showCoverage, testPatterns);
-        }
-
-        // Render pending block placeholders while progressive preloading runs
-        const total = this.diffState.total_blocks || 0;
-        const loaded = this.diffState.loaded_blocks || 0;
-        if (this.diffState.loading && loaded < total) {
-            for (let i = loaded; i < total; i++) {
-                const pendingCard = el('article', 'cr-file-card is-lazy-pending');
-                const head = el('div', 'cr-file-head');
-                head.appendChild(el('span', 'muted-sm mono-sm', `Preloading diff block ${i + 1} of ${total}…`));
-                pendingCard.appendChild(head);
-                scroller.appendChild(pendingCard);
-            }
-        }
-
-        this.updateCheckpointStatusBadge(false);
-        requestAnimationFrame(() => {
-            this.drawMinimap();
-            this.syncMinimapViewport();
-        });
-    }
-
-    renderCommitByCommitStream(scroller, showCoverage, testPatterns) {
-        const commits = this.diffState.commits || [];
-        const totalCommits = Math.max(commits.length, this.diffState.total_blocks || 0);
-
-        if (commits.length === 0 && !this.diffState.loading) {
-            scroller.appendChild(el('div', 'cr-empty-state', 'No commit diffs found for this merge request.'));
+        if (!this.manifest) {
+            const loadingBox = el('div', 'cr-empty-state');
+            loadingBox.appendChild(el('span', 'muted-sm mono-sm', 'Loading diff manifest…'));
+            scroller.appendChild(loadingBox);
             return;
         }
 
-        commits.forEach((commit, idx) => {
-            const boundary = el('div', 'cr-commit-boundary');
-            boundary.dataset.commitSha = commit.sha;
-            boundary.innerHTML = '<div class="cr-commit-line"></div>';
-            const card = el('div', 'cr-commit-card');
-            card.append(
-                el('span', 'cr-commit-index', `Commit ${(commit.index ?? idx) + 1} of ${totalCommits}`),
-                el('span', 'mono-sha', commit.short_sha || String(commit.sha || '').slice(0, 8)),
-                el('span', 'cr-commit-title', commit.title || ''),
-                el('span', 'cr-commit-meta', `${commit.author_name || ''} · +${commit.additions ?? 0} -${commit.deletions ?? 0}`),
-            );
-            boundary.appendChild(card);
-            scroller.appendChild(boundary);
+        const testPatterns = this.prefs.testPatterns || [];
+        const placement = this.prefs.testPlacement || 'end';
+        const frag = document.createDocumentFragment();
 
-            const shortSha = commit.short_sha || String(commit.sha || '').slice(0, 8);
-            const placement = this.prefs.testPlacement || 'end';
-            const ordered = orderCommitFiles(commit.files || [], testPatterns, placement, shortSha);
+        if (this.diffMode === 'commits') {
+            const commits = this.manifest.commits || [];
+            if (commits.length === 0) {
+                scroller.appendChild(el('div', 'cr-empty-state', 'No commit diffs found for this merge request.'));
+                return;
+            }
+            commits.forEach((commit, idx) => {
+                const section = el('section', 'cr-commit-section');
+                section.dataset.commitSha = commit.sha;
 
-            for (const file of ordered.first) {
-                scroller.appendChild(
-                    this.buildFileCard(commit.sha, file, ordered.firstIsTest, ordered.firstIsTest ? false : showCoverage),
+                const boundary = el('div', 'cr-commit-boundary');
+                boundary.dataset.commitSha = commit.sha;
+                boundary.innerHTML = '<div class="cr-commit-line"></div>';
+                const card = el('div', 'cr-commit-card');
+                card.append(
+                    el('span', 'cr-commit-index', `Commit ${(commit.index ?? idx) + 1} of ${commits.length}`),
+                    el('span', 'mono-sha', commit.short_sha || String(commit.sha || '').slice(0, 8)),
+                    el('span', 'cr-commit-title', commit.title || ''),
+                    el('span', 'cr-commit-meta', `${commit.author_name || ''} · +${commit.additions ?? 0} -${commit.deletions ?? 0}`),
                 );
+                boundary.appendChild(card);
+                section.appendChild(boundary);
+
+                const shortSha = commit.short_sha || String(commit.sha || '').slice(0, 8);
+                const ordered = orderCommitFiles(commit.files || [], testPatterns, placement, shortSha);
+
+                for (const fileMeta of ordered.first) {
+                    section.appendChild(this.createVirtualFileShell(commit.sha, fileMeta, ordered.firstIsTest));
+                }
+                if (ordered.separatorLabel) {
+                    const sep = el('div', 'cr-test-separator');
+                    sep.append(
+                        el('span', 'cr-test-sep-line'),
+                        el('span', 'cr-test-sep-pill', ordered.separatorLabel),
+                        el('span', 'cr-test-sep-line'),
+                    );
+                    section.appendChild(sep);
+                }
+                for (const fileMeta of ordered.second) {
+                    section.appendChild(this.createVirtualFileShell(commit.sha, fileMeta, ordered.secondIsTest));
+                }
+
+                frag.appendChild(section);
+            });
+        } else {
+            const files = this.manifest.files || [];
+            const section = el('section', 'cr-commit-section is-squashed');
+            const banner = el('div', 'cr-commit-boundary is-squashed');
+            const badge = el('div', 'cr-commit-card');
+            badge.append(
+                el('span', 'cr-commit-index', 'Squashed MR Diff'),
+                el('span', 'mono-sha', `${String(this.manifest.base_sha || 'base').slice(0, 8)}..${String(this.manifest.head_sha || '').slice(0, 8)}`),
+                el('span', 'cr-commit-title', `Combined diff against ${this.manifest.target_branch || 'master'}`),
+                el('span', 'cr-commit-meta', `+${this.mr.additions ?? 0} -${this.mr.deletions ?? 0}`),
+            );
+            banner.appendChild(badge);
+            section.appendChild(banner);
+
+            if (files.length === 0) {
+                scroller.appendChild(el('div', 'cr-empty-state', 'No file changes in squashed diff.'));
+                return;
+            }
+
+            const ordered = orderCommitFiles(files, testPatterns, placement);
+            for (const fileMeta of ordered.first) {
+                section.appendChild(this.createVirtualFileShell('squashed', fileMeta, ordered.firstIsTest));
             }
             if (ordered.separatorLabel) {
                 const sep = el('div', 'cr-test-separator');
@@ -1035,56 +1269,303 @@ export class CrViewerController {
                     el('span', 'cr-test-sep-pill', ordered.separatorLabel),
                     el('span', 'cr-test-sep-line'),
                 );
-                scroller.appendChild(sep);
+                section.appendChild(sep);
             }
-            for (const file of ordered.second) {
-                scroller.appendChild(
-                    this.buildFileCard(commit.sha, file, ordered.secondIsTest, ordered.secondIsTest ? false : showCoverage),
+            for (const fileMeta of ordered.second) {
+                section.appendChild(this.createVirtualFileShell('squashed', fileMeta, ordered.secondIsTest));
+            }
+            frag.appendChild(section);
+        }
+
+        scroller.appendChild(frag);
+        this.refreshItemHeaderBadges();
+        this.updateCheckpointStatusBadge(false);
+    }
+
+    createVirtualFileShell(commitSha, fileMeta, isTest) {
+        const key = `${commitSha}::${fileMeta.path}`;
+        const seen = this.isFileSeen(fileMeta.path);
+        const estimatedHeight = estimateFileBodyHeight(fileMeta, this.diffLayout);
+
+        const card = el('article', `cr-file-card ${seen ? 'is-seen' : ''} ${isTest ? 'is-test-file' : ''}`);
+        card.dataset.fileKey = key;
+        card.dataset.filePath = fileMeta.path;
+        card.dataset.commitSha = commitSha;
+        card.dataset.blobSha = fileMeta.blob_sha || this.diffState?.head_sha || '';
+        card.dataset.virtualState = 'dehydrated';
+
+        const head = el('div', 'cr-file-head');
+        const headLeft = el('div', 'cr-file-head-left');
+        if (isTest) {
+            headLeft.appendChild(el('span', 'file-kind-pill is-test', 'TEST'));
+        }
+        headLeft.append(
+            el('span', 'cr-file-path mono-sm', fileMeta.path),
+            el('span', 'changes-add mono-sm', `+${fileMeta.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${fileMeta.deletions ?? 0}`),
+        );
+
+        const headRight = el('div', 'cr-file-head-right');
+        const badgesSlot = el('span', 'cr-file-head-badges');
+        const seenLabel = el('label', 'seen-checkbox-label');
+        const seenCb = document.createElement('input');
+        seenCb.type = 'checkbox';
+        seenCb.className = 'seen-checkbox-input';
+        seenCb.checked = seen;
+        seenCb.addEventListener('change', () => {
+            this.toggleFileSeen(fileMeta.path, seenCb.checked, {
+                manual: true,
+                collapseOnSeen: false,
+                blobSha: fileMeta.blob_sha || this.diffState?.head_sha || '',
+            });
+        });
+        const seenText = el('span', 'seen-label-text', seen ? 'Seen ✓' : 'Seen');
+        seenLabel.append(seenCb, seenText);
+        headRight.append(badgesSlot, seenLabel);
+
+        head.append(headLeft, headRight);
+        card.appendChild(head);
+
+        const bodyEl = el('div', 'cr-hunks-host');
+        bodyEl.style.minHeight = `${estimatedHeight}px`;
+        card.appendChild(bodyEl);
+
+        const item = {
+            key,
+            commitSha,
+            path: fileMeta.path,
+            oldPath: fileMeta.old_path || null,
+            blobSha: fileMeta.blob_sha || '',
+            isTest,
+            meta: fileMeta,
+            cardEl: card,
+            bodyEl,
+            badgesSlot,
+            collapsed: false,
+            mounted: false,
+            loadingSkeleton: false,
+            measuredHeight: null,
+            estimatedHeight,
+        };
+
+        this.virtualItems.push(item);
+        this.virtualByKey.set(key, item);
+        this.fileAnchors.push({ el: card, key, path: fileMeta.path, commitSha, blobSha: item.blobSha });
+
+        return card;
+    }
+
+    refreshItemHeaderBadges() {
+        const showCoverage = Boolean(this.coverage && this.coverage.available);
+        for (const item of this.virtualItems) {
+            item.badgesSlot.textContent = '';
+            const discCount = this.discussionsCountForFile(item.path, item.commitSha);
+            if (discCount > 0) {
+                item.badgesSlot.appendChild(
+                    el('span', 'disc-count-pill', `${discCount} ${discCount === 1 ? 'thread' : 'threads'}`),
                 );
             }
+            if (!item.isTest && showCoverage && this.coverage?.files?.[item.path]) {
+                item.badgesSlot.appendChild(el('span', 'cov-pill', 'Cobertura overlay'));
+            }
+        }
+    }
+
+    syncSeenStateToShell() {
+        for (const item of this.virtualItems) {
+            const seen = this.isFileSeen(item.path);
+            item.cardEl.classList.toggle('is-seen', seen);
+            const cb = item.cardEl.querySelector('.seen-checkbox-input');
+            if (cb) cb.checked = seen;
+            const txt = item.cardEl.querySelector('.seen-label-text');
+            if (txt) txt.textContent = seen ? 'Seen ✓' : 'Seen';
+        }
+        this.scheduleMinimapDraw();
+    }
+
+    scheduleVirtualUpdate() {
+        if (this.virtualRaf !== null) return;
+        this.virtualRaf = requestAnimationFrame(() => {
+            this.virtualRaf = null;
+            this.updateVirtualWindow();
         });
     }
 
-    renderSquashedStream(scroller, showCoverage, testPatterns) {
-        const files = this.diffState.files || [];
-        const banner = el('div', 'cr-commit-boundary is-squashed');
-        const badge = el('div', 'cr-commit-card');
-        badge.append(
-            el('span', 'cr-commit-index', 'Squashed MR Diff'),
-            el('span', 'mono-sha', `${String(this.diffState.base_sha || 'base').slice(0, 8)}..${String(this.diffState.head_sha || '').slice(0, 8)}`),
-            el('span', 'cr-commit-title', `Combined diff against ${this.diffState.target_branch || 'master'}`),
-            el('span', 'cr-commit-meta', `+${this.mr.additions ?? 0} -${this.mr.deletions ?? 0}`),
+    pinnedFileKey() {
+        if (!this.openComposerKey) return null;
+        const parts = this.openComposerKey.split('::');
+        return parts.length >= 2 ? `${parts[0]}::${parts[1]}` : null;
+    }
+
+    updateVirtualWindow() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller || this.virtualItems.length === 0) return;
+
+        const scrollTop = scroller.scrollTop;
+        const viewH = Math.max(300, scroller.clientHeight || 800);
+        const overscan = Math.max(700, Math.round(viewH * 1.4));
+        const pinnedKey = this.pinnedFileKey();
+
+        const measureInput = this.virtualItems.map((item) => ({
+            key: item.key,
+            top: item.cardEl.offsetTop,
+            height: item.cardEl.offsetHeight || (item.measuredHeight || item.estimatedHeight),
+            pinned: item.key === pinnedKey,
+            seen: item.collapsed,
+        }));
+
+        const activeSet = computeVirtualWindow(
+            measureInput,
+            scrollTop,
+            viewH,
+            overscan,
+            DEFAULT_MAX_MOUNTED_FILES,
         );
-        banner.appendChild(badge);
-        scroller.appendChild(banner);
 
-        if (files.length === 0 && !this.diffState.loading) {
-            scroller.appendChild(el('div', 'cr-empty-state', 'No file changes in squashed diff.'));
-            return;
+        // 1. Dehydrate files leaving the active window (preserves exact measured height -> 0 scroll jump)
+        for (const item of this.virtualItems) {
+            if (!activeSet.has(item.key) && (item.mounted || item.loadingSkeleton)) {
+                this.dehydrateItem(item);
+            }
         }
 
-        const placement = this.prefs.testPlacement || 'end';
-        const ordered = orderCommitFiles(files, testPatterns, placement);
+        // 2. Hydrate files entering the active window (or enqueue priority fetch if unloaded)
+        let addedPriority = false;
+        for (const item of this.virtualItems) {
+            if (!activeSet.has(item.key)) continue;
+            if (item.collapsed) {
+                item.bodyEl.hidden = true;
+                item.bodyEl.textContent = '';
+                item.bodyEl.style.minHeight = '';
+                item.mounted = false;
+                item.loadingSkeleton = false;
+                item.cardEl.dataset.virtualState = 'collapsed';
+                continue;
+            }
+            if (this.fileDiffCache.has(item.key)) {
+                if (!item.mounted) {
+                    this.mountFileBody(item, scroller);
+                }
+            } else {
+                this.priorityKeys.add(item.key);
+                addedPriority = true;
+                if (!item.loadingSkeleton) {
+                    this.renderLoadingSkeleton(item);
+                }
+            }
+        }
 
-        for (const file of ordered.first) {
-            scroller.appendChild(
-                this.buildFileCard('squashed', file, ordered.firstIsTest, ordered.firstIsTest ? false : showCoverage),
-            );
+        if (addedPriority && this.diffState && !this.diffState.complete) {
+            this.pumpFetchQueue(this.openToken);
         }
-        if (ordered.separatorLabel) {
-            const sep = el('div', 'cr-test-separator');
-            sep.append(
-                el('span', 'cr-test-sep-line'),
-                el('span', 'cr-test-sep-pill', ordered.separatorLabel),
-                el('span', 'cr-test-sep-line'),
-            );
-            scroller.appendChild(sep);
+        this.syncMinimapViewport();
+    }
+
+    dehydrateItem(item) {
+        if (!item.collapsed && item.mounted) {
+            const h = item.bodyEl.offsetHeight;
+            if (h > 20) {
+                item.measuredHeight = h;
+            }
         }
-        for (const file of ordered.second) {
-            scroller.appendChild(
-                this.buildFileCard('squashed', file, ordered.secondIsTest, ordered.secondIsTest ? false : showCoverage),
-            );
+        item.bodyEl.textContent = '';
+        item.mounted = false;
+        item.loadingSkeleton = false;
+        if (item.collapsed) {
+            item.bodyEl.hidden = true;
+            item.bodyEl.style.minHeight = '';
+            item.cardEl.dataset.virtualState = 'collapsed';
+        } else {
+            item.bodyEl.hidden = false;
+            item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+            item.cardEl.dataset.virtualState = 'dehydrated';
         }
+    }
+
+    renderLoadingSkeleton(item) {
+        item.bodyEl.hidden = false;
+        item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+        item.bodyEl.textContent = '';
+        const skel = el('div', 'cr-diff-skeleton');
+        const widths = ['62%', '84%', '48%', '76%'];
+        for (const w of widths) {
+            const bar = el('div', 'cr-skel-line');
+            bar.style.width = w;
+            skel.appendChild(bar);
+        }
+        item.bodyEl.appendChild(skel);
+        item.loadingSkeleton = true;
+        item.mounted = false;
+        item.cardEl.dataset.virtualState = 'loading';
+    }
+
+    mountFileBody(item, scroller) {
+        const file = this.fileDiffCache.get(item.key);
+        if (!file) return;
+
+        const showCoverage = !item.isTest && Boolean(this.coverage && this.coverage.available);
+        const beforeHeight = item.cardEl.offsetHeight;
+        const aboveViewport = scroller && (item.cardEl.offsetTop + beforeHeight <= scroller.scrollTop + 4);
+
+        const tableWrap = el('div', `cr-hunks ${this.diffLayout === 'split' ? 'is-split-layout' : 'is-unified-layout'}`);
+        const hunks = file.hunks || [];
+        if (hunks.length === 0) {
+            const emptyNote = el(
+                'div',
+                'diff-hunk-header mono-sm',
+                file.binary ? 'Binary file changed (no text diff)' : 'No text hunks changed (mode/rename only)',
+            );
+            tableWrap.appendChild(emptyNote);
+        } else {
+            for (const hunk of hunks) {
+                tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
+                if (this.diffLayout === 'split') {
+                    this.renderSplitHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage);
+                } else {
+                    this.renderUnifiedHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage);
+                }
+            }
+        }
+
+        item.bodyEl.hidden = false;
+        item.bodyEl.style.minHeight = '';
+        item.bodyEl.textContent = '';
+        item.bodyEl.appendChild(tableWrap);
+
+        const afterHeight = item.cardEl.offsetHeight;
+        const bodyH = item.bodyEl.offsetHeight;
+        if (bodyH > 20) {
+            item.measuredHeight = bodyH;
+        }
+        if (aboveViewport && afterHeight !== beforeHeight) {
+            scroller.scrollTop += (afterHeight - beforeHeight);
+            this.lastScrollTop = scroller.scrollTop;
+        }
+
+        item.mounted = true;
+        item.loadingSkeleton = false;
+        item.cardEl.dataset.virtualState = 'mounted';
+    }
+
+    rehydrateMountedItems() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+        for (const item of this.virtualItems) {
+            if (item.mounted && this.fileDiffCache.has(item.key) && !item.collapsed) {
+                this.mountFileBody(item, scroller);
+            }
+        }
+        this.syncMinimapViewport();
+    }
+
+    rehydrateSingleItem(fileKey) {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const item = this.virtualByKey.get(fileKey);
+        if (!scroller || !item || !this.fileDiffCache.has(item.key)) return;
+        if (!item.collapsed) {
+            this.mountFileBody(item, scroller);
+        }
+        this.refreshItemHeaderBadges();
     }
 
     lookupCoverageHits(filePath, lineNo) {
@@ -1095,67 +1576,6 @@ export class CrViewerController {
         if (!entry || !entry.lines) return null;
         const val = entry.lines[String(lineNo)] ?? entry.lines[lineNo];
         return typeof val === 'number' ? val : null;
-    }
-
-    buildFileCard(commitSha, file, isTest, showCoverage) {
-        const seenFiles = this.checkpoint?.seen_files || {};
-        const seen = Boolean(seenFiles[file.path]);
-        const card = el('article', `cr-file-card ${seen ? 'is-seen' : ''} ${isTest ? 'is-test-file' : ''}`);
-        card.dataset.filePath = file.path;
-        card.dataset.commitSha = commitSha;
-        card.dataset.blobSha = file.blob_sha || this.diffState?.head_sha || '';
-
-        this.fileAnchors.push({ el: card, path: file.path, commitSha, blobSha: file.blob_sha || '' });
-
-        const head = el('div', 'cr-file-head');
-        const headLeft = el('div', 'cr-file-head-left');
-        headLeft.append(
-            el('span', `file-kind-pill ${isTest ? 'is-test' : 'is-prod'}`, isTest ? 'TEST' : 'PROD'),
-            el('span', 'cr-file-path mono-sm', file.path),
-            el('span', 'changes-add mono-sm', `+${file.additions ?? 0}`),
-            el('span', 'changes-del mono-sm', `-${file.deletions ?? 0}`),
-        );
-
-        const headRight = el('div', 'cr-file-head-right');
-        if (!isTest && showCoverage && this.coverage?.files?.[file.path]) {
-            headRight.appendChild(el('span', 'cov-pill', 'Cobertura overlay'));
-        }
-
-        const seenLabel = el('label', 'seen-checkbox-label');
-        const seenCb = document.createElement('input');
-        seenCb.type = 'checkbox';
-        seenCb.className = 'seen-checkbox-input';
-        seenCb.checked = seen;
-        seenCb.addEventListener('change', () => {
-            this.toggleFileSeen(file.path, seenCb.checked, {
-                manual: true,
-                collapseOnSeen: true,
-                blobSha: file.blob_sha || this.diffState?.head_sha || '',
-            });
-        });
-        const seenText = el('span', 'seen-label-text', seen ? 'Seen ✓' : 'Seen');
-        seenLabel.append(seenCb, seenText);
-        headRight.appendChild(seenLabel);
-
-        head.append(headLeft, headRight);
-        card.appendChild(head);
-
-        const tableWrap = el('div', `cr-hunks ${this.diffLayout === 'split' ? 'is-split-layout' : 'is-unified-layout'}`);
-        if (seen) {
-            tableWrap.hidden = true;
-        }
-
-        for (const hunk of file.hunks || []) {
-            tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
-            if (this.diffLayout === 'split') {
-                this.renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage);
-            } else {
-                this.renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage);
-            }
-        }
-
-        card.appendChild(tableWrap);
-        return card;
     }
 
     matchingDiscussionsForLine(filePath, oldNo, newNo, commitSha) {
@@ -1175,6 +1595,7 @@ export class CrViewerController {
     }
 
     renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+        const fileKey = `${commitSha}::${file.path}`;
         const renderedDiscIds = new Set();
         for (const line of hunk.lines || []) {
             const oldNo = line.old_no ?? line.oldNo ?? null;
@@ -1199,7 +1620,7 @@ export class CrViewerController {
             const composerKey = `${commitSha}::${file.path}::${lineNo}`;
             addCommentBtn.addEventListener('click', () => {
                 this.openComposerKey = this.openComposerKey === composerKey ? null : composerKey;
-                this.renderDiffAreaOnly();
+                this.rehydrateSingleItem(fileKey);
             });
 
             const oldCell = el('span', 'diff-ln mono-sm', oldNo ?? '');
@@ -1213,16 +1634,17 @@ export class CrViewerController {
             for (const disc of this.matchingDiscussionsForLine(file.path, oldNo, newNo, commitSha)) {
                 if (renderedDiscIds.has(disc.id)) continue;
                 renderedDiscIds.add(disc.id);
-                tableWrap.appendChild(this.buildInlineDiscussion(disc));
+                tableWrap.appendChild(this.buildInlineDiscussion(disc, fileKey));
             }
 
             if (this.openComposerKey === composerKey) {
-                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, oldNo, newNo));
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, oldNo, newNo, composerKey, fileKey));
             }
         }
     }
 
     renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+        const fileKey = `${commitSha}::${file.path}`;
         const pairs = buildSplitHunkPairs(hunk.lines || []);
         const renderedDiscIds = new Set();
 
@@ -1234,7 +1656,6 @@ export class CrViewerController {
             const leftOldNo = pair.left ? (pair.left.old_no ?? pair.left.oldNo ?? null) : null;
             const rightNewNo = pair.right ? (pair.right.new_no ?? pair.right.newNo ?? null) : null;
 
-            // Left pane (old)
             const leftCell = el('div', `diff-split-pane diff-split-left ${pair.left ? `diff-${pair.left.type}` : 'diff-empty'}`);
             if (pair.left) {
                 const leftAddBtn = el('button', 'diff-comment-trigger', '+');
@@ -1243,7 +1664,7 @@ export class CrViewerController {
                 const leftKey = `${commitSha}::${file.path}::old:${leftOldNo}`;
                 leftAddBtn.addEventListener('click', () => {
                     this.openComposerKey = this.openComposerKey === leftKey ? null : leftKey;
-                    this.renderDiffAreaOnly();
+                    this.rehydrateSingleItem(fileKey);
                 });
                 leftCell.append(
                     leftAddBtn,
@@ -1260,7 +1681,6 @@ export class CrViewerController {
                 );
             }
 
-            // Right pane (new + Cobertura coverage gutter)
             const rightCell = el('div', `diff-split-pane diff-split-right ${pair.right ? `diff-${pair.right.type}` : 'diff-empty'}`);
             const covCell = el('span', 'diff-cov');
             if (pair.right && showCoverage && !isTest && rightNewNo != null) {
@@ -1279,7 +1699,7 @@ export class CrViewerController {
                 const rightKey = `${commitSha}::${file.path}::new:${rightNewNo}`;
                 rightAddBtn.addEventListener('click', () => {
                     this.openComposerKey = this.openComposerKey === rightKey ? null : rightKey;
-                    this.renderDiffAreaOnly();
+                    this.rehydrateSingleItem(fileKey);
                 });
                 rightCell.append(
                     covCell,
@@ -1301,22 +1721,23 @@ export class CrViewerController {
             row.append(leftCell, rightCell);
             tableWrap.appendChild(row);
 
-            // Inline discussions anchored on either side
             for (const disc of this.matchingDiscussionsForLine(file.path, leftOldNo, rightNewNo, commitSha)) {
                 if (renderedDiscIds.has(disc.id)) continue;
                 renderedDiscIds.add(disc.id);
-                tableWrap.appendChild(this.buildInlineDiscussion(disc));
+                tableWrap.appendChild(this.buildInlineDiscussion(disc, fileKey));
             }
 
-            if (leftOldNo != null && this.openComposerKey === `${commitSha}::${file.path}::old:${leftOldNo}`) {
-                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, leftOldNo, null));
-            } else if (rightNewNo != null && this.openComposerKey === `${commitSha}::${file.path}::new:${rightNewNo}`) {
-                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, null, rightNewNo));
+            const leftComposerKey = `${commitSha}::${file.path}::old:${leftOldNo}`;
+            const rightComposerKey = `${commitSha}::${file.path}::new:${rightNewNo}`;
+            if (leftOldNo != null && this.openComposerKey === leftComposerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, leftOldNo, null, leftComposerKey, fileKey));
+            } else if (rightNewNo != null && this.openComposerKey === rightComposerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, null, rightNewNo, rightComposerKey, fileKey));
             }
         }
     }
 
-    buildInlineDiscussion(disc) {
+    buildInlineDiscussion(disc, fileKey) {
         const collapsed = this.collapsedDiscussions.has(disc.id);
         const box = el('div', `inline-disc ${disc.resolved ? 'is-resolved' : ''}`);
         box.dataset.discussionId = String(disc.id);
@@ -1329,7 +1750,7 @@ export class CrViewerController {
         toggleBtn.addEventListener('click', () => {
             if (collapsed) this.collapsedDiscussions.delete(disc.id);
             else this.collapsedDiscussions.add(disc.id);
-            this.renderDiffAreaOnly();
+            this.rehydrateSingleItem(fileKey);
         });
 
         const statusBadge = el('span', `disc-status-pill ${disc.resolved ? 'is-resolved' : 'is-open'}`, disc.resolved ? 'Resolved' : 'Unresolved');
@@ -1366,7 +1787,7 @@ export class CrViewerController {
                 }
                 disc.resolved = nextResolved;
                 this.deps.onToast(nextResolved ? 'Discussion thread resolved' : 'Discussion thread reopened', 'info');
-                this.renderDiffAreaOnly();
+                this.rehydrateSingleItem(fileKey);
             } finally {
                 resolveBtn.disabled = false;
             }
@@ -1437,7 +1858,7 @@ export class CrViewerController {
                         author: this.deps.getActiveUser() || { id: 0, name: 'You' },
                     });
                     this.deps.onToast('Reply posted to inline discussion', 'ok');
-                    this.renderDiffAreaOnly();
+                    this.rehydrateSingleItem(fileKey);
                 } finally {
                     sendBtn.disabled = false;
                 }
@@ -1450,7 +1871,7 @@ export class CrViewerController {
         return box;
     }
 
-    buildNewDiscussionComposer(commitSha, file, oldLine, newLine) {
+    buildNewDiscussionComposer(commitSha, file, oldLine, newLine, composerKey, fileKey) {
         const displayLine = newLine ?? oldLine;
         const form = el('form', 'inline-composer');
         form.appendChild(el('div', 'inline-composer-title', `New inline discussion on ${file.path}:${displayLine}`));
@@ -1459,13 +1880,18 @@ export class CrViewerController {
         textarea.className = 'text-area';
         textarea.rows = 3;
         textarea.placeholder = 'Write a review comment (submitted with your personal GitLab PAT)…';
+        textarea.value = this.composerDrafts.get(composerKey) || '';
+        textarea.addEventListener('input', () => {
+            this.composerDrafts.set(composerKey, textarea.value);
+        });
 
         const actions = el('div', 'inline-composer-actions');
         const cancelBtn = el('button', 'btn btn-ghost btn-sm', 'Cancel');
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => {
+            this.composerDrafts.delete(composerKey);
             this.openComposerKey = null;
-            this.renderDiffAreaOnly();
+            this.rehydrateSingleItem(fileKey);
         });
         const submitBtn = el('button', 'btn btn-primary btn-sm', 'Start thread');
         submitBtn.type = 'submit';
@@ -1514,9 +1940,11 @@ export class CrViewerController {
                 if (body.discussion) {
                     this.discussions.push(body.discussion);
                 }
+                this.composerDrafts.delete(composerKey);
                 this.openComposerKey = null;
                 this.deps.onToast(`Started inline discussion on line ${displayLine}`, 'ok');
-                this.renderDiffAreaOnly();
+                this.rehydrateSingleItem(fileKey);
+                this.scheduleMinimapDraw();
             } finally {
                 submitBtn.disabled = false;
             }
@@ -1528,7 +1956,7 @@ export class CrViewerController {
 
     // --- Auto-Saving "Seen" Flags & Scroll-Through Auto-Mark ---
 
-    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = true, blobSha = '' } = {}) {
+    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = false, blobSha = '' } = {}) {
         if (!this.mr || !this.checkpoint) return;
         if (manual) {
             if (checked) this.manuallyUnchecked.delete(filePath);
@@ -1543,49 +1971,63 @@ export class CrViewerController {
         }
         this.checkpoint = { ...this.checkpoint, seen_files: seenFiles };
 
-        // Update matching DOM cards immediately without losing scroll
-        this.root.querySelectorAll(`.cr-file-card[data-file-path="${CSS.escape(filePath)}"]`).forEach((card) => {
-            card.classList.toggle('is-seen', checked);
-            const hunks = card.querySelector('.cr-hunks');
-            if (hunks && collapseOnSeen) {
-                hunks.hidden = checked;
-            }
-            const cb = card.querySelector('.seen-checkbox-input');
+        for (const item of this.virtualItems) {
+            if (item.path !== filePath) continue;
+            item.cardEl.classList.toggle('is-seen', checked);
+            const cb = item.cardEl.querySelector('.seen-checkbox-input');
             if (cb) cb.checked = checked;
-            const txt = card.querySelector('.seen-label-text');
+            const txt = item.cardEl.querySelector('.seen-label-text');
             if (txt) txt.textContent = checked ? (manual ? 'Seen ✓' : 'Seen · Auto') : 'Seen';
-        });
 
-        this.drawMinimap();
-        this.syncMinimapViewport();
+            if (checked && collapseOnSeen) {
+                item.collapsed = true;
+                item.bodyEl.hidden = true;
+                item.bodyEl.textContent = '';
+                item.bodyEl.style.minHeight = '';
+                item.mounted = false;
+                item.loadingSkeleton = false;
+                item.cardEl.dataset.virtualState = 'collapsed';
+            } else if (!checked) {
+                item.collapsed = false;
+                item.bodyEl.hidden = false;
+                item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+                item.cardEl.dataset.virtualState = item.mounted ? 'mounted' : 'dehydrated';
+            }
+        }
+
+        if (collapseOnSeen || !checked) {
+            this.updateVirtualWindow();
+        }
+        this.scheduleMinimapDraw();
         this.persistCheckpointImmediate({ flashSaved: true });
     }
 
     checkAutoSeenOnScroll(scroller) {
         if (!this.mr || !this.checkpoint || this.isRestoringScroll) return;
+        const prevTop = this.lastScrollTop;
         const curTop = scroller.scrollTop;
-        const scrolledDown = curTop > this.lastScrollTop;
+        const delta = curTop - prevTop;
         this.lastScrollTop = curTop;
-        if (!scrolledDown) return;
+        const viewH = Math.max(300, scroller.clientHeight || 800);
+        // Ignore upward scroll and large teleport jumps (e.g., minimap/scrollbar jumps)
+        if (delta <= 0 || delta > viewH * 2.5) return;
 
-        const scrollerTop = scroller.getBoundingClientRect().top;
         const seenFiles = this.checkpoint.seen_files || {};
-
-        for (const anchor of this.fileAnchors) {
-            if (seenFiles[anchor.path] || this.manuallyUnchecked.has(anchor.path)) continue;
-            if (anchor.el.classList.contains('is-lazy-pending')) continue;
-            const rect = anchor.el.getBoundingClientRect();
-            if (rect.height > 20 && rect.bottom <= scrollerTop + 48) {
-                this.toggleFileSeen(anchor.path, true, {
+        for (const item of this.virtualItems) {
+            if (seenFiles[item.path] || this.manuallyUnchecked.has(item.path)) continue;
+            if (!this.fileDiffCache.has(item.key)) continue;
+            const bottom = item.cardEl.offsetTop + item.cardEl.offsetHeight;
+            if (item.cardEl.offsetHeight > 20 && bottom <= curTop + 48) {
+                this.toggleFileSeen(item.path, true, {
                     manual: false,
                     collapseOnSeen: false,
-                    blobSha: anchor.blobSha,
+                    blobSha: item.blobSha,
                 });
             }
         }
     }
 
-    // --- Sublime-Style Minimap (Left / Right / Hidden, Interactive After 100%) ---
+    // --- Manifest-Driven Sublime Minimap (Zero Layout Thrash) ---
 
     buildMinimapShell(pos) {
         const wrap = el('aside', `cr-minimap is-${pos}`);
@@ -1610,6 +2052,7 @@ export class CrViewerController {
             const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
             const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
             scroller.scrollTop = ratio * maxScroll;
+            this.scheduleVirtualUpdate();
             this.syncMinimapViewport();
         };
 
@@ -1634,6 +2077,15 @@ export class CrViewerController {
         return wrap;
     }
 
+    scheduleMinimapDraw() {
+        if (this.minimapRaf !== null) return;
+        this.minimapRaf = requestAnimationFrame(() => {
+            this.minimapRaf = null;
+            this.drawMinimap();
+            this.syncMinimapViewport();
+        });
+    }
+
     drawMinimap() {
         const canvas = this.root.querySelector('#cr-minimap-canvas');
         const scroller = this.root.querySelector('#cr-diff-scroll');
@@ -1654,66 +2106,64 @@ export class CrViewerController {
 
         const totalH = Math.max(1, scroller.scrollHeight);
         const scaleY = h / totalH;
-        const scrollerTop = scroller.getBoundingClientRect().top;
 
         scroller.querySelectorAll('.cr-commit-boundary').forEach((node) => {
-            const y = (node.getBoundingClientRect().top - scrollerTop + scroller.scrollTop) * scaleY;
-            ctx.fillStyle = 'rgba(88, 157, 246, 0.75)';
+            const y = node.offsetTop * scaleY;
+            ctx.fillStyle = 'rgba(88, 157, 246, 0.78)';
             ctx.fillRect(0, y, w, 2.5);
         });
 
         scroller.querySelectorAll('.cr-test-separator').forEach((node) => {
-            const y = (node.getBoundingClientRect().top - scrollerTop + scroller.scrollTop) * scaleY;
+            const y = node.offsetTop * scaleY;
             ctx.fillStyle = 'rgba(209, 154, 102, 0.85)';
             ctx.fillRect(4, y, w - 8, 2);
         });
 
-        scroller.querySelectorAll('.cr-file-card').forEach((card) => {
-            const r = card.getBoundingClientRect();
-            const topY = (r.top - scrollerTop + scroller.scrollTop) * scaleY;
-            const blockH = Math.max(3, r.height * scaleY);
+        for (const item of this.virtualItems) {
+            const topY = item.cardEl.offsetTop * scaleY;
+            const blockH = Math.max(3, item.cardEl.offsetHeight * scaleY);
+            const loaded = this.fileDiffCache.has(item.key);
+            const seen = this.isFileSeen(item.path);
 
-            if (card.classList.contains('is-lazy-pending')) {
-                ctx.fillStyle = 'rgba(169, 183, 198, 0.12)';
+            if (seen) {
+                ctx.fillStyle = 'rgba(98, 151, 85, 0.28)';
                 ctx.fillRect(4, topY, w - 8, blockH);
+                continue;
+            }
+
+            if (!loaded) {
+                ctx.fillStyle = 'rgba(169, 183, 198, 0.10)';
+                ctx.fillRect(5, topY, w - 10, blockH);
                 ctx.strokeStyle = 'rgba(169, 183, 198, 0.25)';
-                ctx.setLineDash([3, 3]);
-                ctx.strokeRect(4.5, topY + 0.5, w - 9, Math.max(2, blockH - 1));
+                ctx.setLineDash([2, 2]);
+                ctx.strokeRect(5.5, topY + 0.5, w - 11, Math.max(2, blockH - 1));
                 ctx.setLineDash([]);
-                return;
+                continue;
             }
 
-            if (card.classList.contains('is-seen')) {
-                ctx.fillStyle = 'rgba(98, 151, 85, 0.25)';
-                ctx.fillRect(4, topY, w - 8, Math.max(3, blockH));
-                return;
+            const add = Number(item.meta.additions) || 0;
+            const del = Number(item.meta.deletions) || 0;
+            const totalDelta = Math.max(1, add + del);
+            const addShare = add / totalDelta;
+            const delShare = del / totalDelta;
+
+            ctx.fillStyle = 'rgba(169, 183, 198, 0.16)';
+            ctx.fillRect(6, topY, w - 12, blockH);
+
+            if (add > 0) {
+                ctx.fillStyle = 'rgba(98, 151, 85, 0.72)';
+                ctx.fillRect(8, topY + 1, Math.max(4, (w - 18) * addShare), Math.max(1.5, blockH * 0.45));
+            }
+            if (del > 0) {
+                ctx.fillStyle = 'rgba(204, 102, 110, 0.72)';
+                ctx.fillRect(8, topY + Math.max(2, blockH * 0.5), Math.max(4, (w - 18) * delShare), Math.max(1.5, blockH * 0.4));
             }
 
-            const lines = card.querySelectorAll('.diff-line, .diff-split-row');
-            lines.forEach((lineEl) => {
-                const lr = lineEl.getBoundingClientRect();
-                const ly = (lr.top - scrollerTop + scroller.scrollTop) * scaleY;
-                const lh = Math.max(1.5, lr.height * scaleY);
-                const textLen = (lineEl.querySelector('.diff-code')?.textContent || '').trim().length;
-                const barW = Math.min(w - 14, Math.max(10, textLen * 0.95));
-
-                if (lineEl.classList.contains('diff-add') || lineEl.classList.contains('has-add')) {
-                    ctx.fillStyle = 'rgba(98, 151, 85, 0.78)';
-                } else if (lineEl.classList.contains('diff-del') || lineEl.classList.contains('has-del')) {
-                    ctx.fillStyle = 'rgba(204, 102, 110, 0.78)';
-                } else {
-                    ctx.fillStyle = 'rgba(169, 183, 198, 0.22)';
-                }
-                ctx.fillRect(8, ly, barW, lh);
-            });
-        });
-
-        scroller.querySelectorAll('.inline-disc').forEach((disc) => {
-            const dr = disc.getBoundingClientRect();
-            const dy = (dr.top - scrollerTop + scroller.scrollTop) * scaleY;
-            ctx.fillStyle = disc.classList.contains('is-resolved') ? 'rgba(98, 151, 85, 0.8)' : '#b388eb';
-            ctx.fillRect(2, dy, 4, Math.max(4, dr.height * scaleY));
-        });
+            if (this.discussionsCountForFile(item.path, item.commitSha) > 0) {
+                ctx.fillStyle = '#b388eb';
+                ctx.fillRect(2, topY, 3.5, Math.max(4, blockH));
+            }
+        }
     }
 
     syncMinimapViewport() {
@@ -1737,14 +2187,14 @@ export class CrViewerController {
 
     updateActiveFileFromScroll() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
-        if (!scroller || !this.fileAnchors.length) return;
-        const topEdge = scroller.getBoundingClientRect().top + 48;
+        if (!scroller || !this.virtualItems.length) return;
+        const curTop = scroller.scrollTop + 48;
         let bestIdx = 0;
-        this.fileAnchors.forEach((a, idx) => {
-            if (a.el.getBoundingClientRect().top <= topEdge) {
-                bestIdx = idx;
+        for (let i = 0; i < this.virtualItems.length; i++) {
+            if (this.virtualItems[i].cardEl.offsetTop <= curTop) {
+                bestIdx = i;
             }
-        });
+        }
         this.activeFileIndex = bestIdx;
     }
 
@@ -1796,7 +2246,7 @@ export class CrViewerController {
         }
         if (e.key === 'n' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
-            this.jumpToFile(Math.min(this.fileAnchors.length - 1, this.activeFileIndex + 1));
+            this.jumpToFile(Math.min(this.virtualItems.length - 1, this.activeFileIndex + 1));
             return;
         }
         if (e.key === 'p' && !e.ctrlKey && !e.metaKey) {
@@ -1806,12 +2256,12 @@ export class CrViewerController {
         }
         if (e.key === 's' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
-            const cur = this.fileAnchors[this.activeFileIndex];
+            const cur = this.virtualItems[this.activeFileIndex];
             if (cur) {
-                const currentlySeen = Boolean(this.checkpoint?.seen_files?.[cur.path]);
+                const currentlySeen = this.isFileSeen(cur.path);
                 this.toggleFileSeen(cur.path, !currentlySeen, {
                     manual: true,
-                    collapseOnSeen: true,
+                    collapseOnSeen: false,
                     blobSha: cur.blobSha,
                 });
                 this.deps.onToast(`${!currentlySeen ? 'Marked seen' : 'Unmarked'}: ${cur.path}`, 'info');
@@ -1820,12 +2270,18 @@ export class CrViewerController {
     }
 
     jumpToFile(idx) {
-        const target = this.fileAnchors[idx];
-        if (!target) return;
+        const target = this.virtualItems[idx];
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!target || !scroller) return;
         this.activeFileIndex = idx;
-        target.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        target.el.classList.add('is-vim-flash');
-        setTimeout(() => target.el.classList.remove('is-vim-flash'), 650);
+        if (!this.fileDiffCache.has(target.key)) {
+            this.priorityKeys.add(target.key);
+            this.pumpFetchQueue(this.openToken);
+        }
+        scroller.scrollTop = Math.max(0, target.cardEl.offsetTop - 72);
+        this.updateVirtualWindow();
+        target.cardEl.classList.add('is-vim-flash');
+        setTimeout(() => target.cardEl.classList.remove('is-vim-flash'), 650);
     }
 
     renderVimHelpOverlay() {
