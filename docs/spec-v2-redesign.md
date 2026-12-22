@@ -55,10 +55,10 @@ Validate every major UX decision in a realistic, interactive browser sandbox bef
 - **Target ergonomics:** Desktop-first (1280px–2560px) with full keyboard/vim productivity, while remaining laptop touchscreen-friendly (Pointer API drag-resizing for sidebar & table columns, smooth vertical scrolling, ≥36–40px comfortable touch targets).
 
 ### 3.3 Interactive Capabilities in the Prototype
-1. **Main Surface Switcher:** `Table` (with customizable/resizable columns, Returned-after-changes highlight, markdown description tooltip) vs. `3-Column Kanban` (`Needs my review` with Returned pinned at top + Show/Hide Drafts, `Rejected`, `Approved (Standup)` with `Clear approved`).
+1. **Main Surface Switcher:** `Table` (with 100%-width snapping resizable/toggleable columns, Returned-after-changes highlight, markdown description tooltip) vs. `3-Column Kanban` ordered left-to-right as `Rejected (waiting for fixes)` → `Needs my review` (with Returned pinned at top + Show/Hide Drafts) → `Approved (Standup)` (with `Clear approved`).
 2. **Collapsible, Resizable Right Sidebar:** Pointer-draggable splitter; tabs for `Leaderboard` (7 directional + optionally separated 3 neutral metrics, respecting `mean | median`) and `Graphs` (stacked scrollable charts with hover values).
 3. **Operations & Simulation Bar:** Incremental vs. Full refresh dropdown with animated progress, online users counter, **"Request a column"** modal + persistent shared header badge, and **"Simulate VPN Down"** trigger.
-4. **Interactive Smooth CR Viewer:** Commit-by-commit vertical stream (production → test separator → tests → commit boundary) + Squashed toggle, vim shortcuts (`j`/`k`, `Ctrl+d`/`u`, `n`/`p`, `?`), coverage gutter + toggleable missing-coverage warning, Sublime-style minimap (Left / Right / Hidden) with lazy-load progress toward 100% and clickable/draggable navigation that remains active after 100%, inline discussions (reply, resolve, add new comment), continuous scroll + file-seen checkpoints with toggleable `localStorage` fallback notice, and Toggl live timer bar (auto-pause/resume on MR switch) + editable pre-filled Toggl log dialog with templates and `max(15 min, ceil(elapsed))` rounding.
+4. **Interactive Smooth CR Viewer:** Commit-by-commit vertical stream (production → test separator → tests → commit boundary) + Squashed toggle, `Unified | Side-by-side` diff layout toggle, vim shortcuts (`j`/`k`, `Ctrl+d`/`u`, `n`/`p`, `s`, `?`), coverage gutter + toggleable missing-coverage warning, Sublime-style minimap (Left / Right / Hidden) with lazy-load progress toward 100% and clickable/draggable navigation that remains active after 100%, inline discussions (reply, resolve, add new comment), automatic continuous scroll + file-seen saving & scroll-through auto-marking with toggleable `localStorage` fallback notice, and Toggl live timer bar (auto-pause/resume on MR switch) + editable pre-filled Toggl log dialog with templates and `max(15 min, ceil(elapsed))` rounding.
 5. **Setup Wizard / Settings Modal:** Tabs for GitLab & Auth, Cron Schedules (live crontab.guru-style English translation + VPN warning), Theme & Gaussian Lightness Sliders (Darcula default + presets + live `<canvas>` Gaussian curve above each token slider), CR Viewer & Minimap, and Toggl & Templates.
 
 ### 3.4 Exit Criteria for Phase 1
@@ -86,7 +86,7 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
   1. **GitLab & Auth:** Shared GitLab URL, group, optional project filter, `GITLAB_RPS`, `REQUIRED_APPROVALS`, `JIRA_URL`, Slack webhook/token, shared sync token (with live "Test connection" button calling existing probe logic), plus browser-local Personal GitLab PAT input & verification (`GET /api/v4/user`).
   2. **Schedules (Cron):** Live cron configuration (see §4.3).
   3. **Theme & Colors:** Darcula default, presets, Gaussian lightness sliders (see §4.4).
-  4. **CR Viewer & Minimap:** Minimap position (`Left | Right | Hidden`), test file glob/regex patterns, default diff mode (`Commit-by-commit | Squashed`).
+  4. **CR Viewer & Minimap:** Minimap position (`Left | Right | Hidden`), test file glob/regex patterns, default diff mode (`Commit-by-commit | Squashed`), and diff layout (`Unified | Side-by-side`).
   5. **Toggl & Templates:** Browser-local Toggl API token, default workspace/project/tags, and reusable entry templates (see §6.7).
 
 ### 4.3 Live Cron Schedules (PostgreSQL-Backed, Zero Restart)
@@ -113,9 +113,10 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
   - **Ergonomic effect:** Near pure black ($u \to 0$) and pure white ($u \to 1$), $\frac{dL}{du}$ is very small, giving ultra-fine precision for subtle dark surfaces (`#1e1f22` vs `#2b2b2b`) and soft near-white text. In the mid-tones ($u \approx 0.5$), steps are coarser so users traverse the middle range effortlessly.
 
 ### 4.5 Table Column Customization & "Request a Column"
-- **Local customization (`localStorage`):**
-  - Pointer-draggable resize handle on every column header (works with mouse, trackpad, and laptop touchscreen via `PointerEvent` + `setPointerCapture`).
-  - Column visibility popover (checkbox per column) + **Reset columns** button restoring default widths and visibility.
+- **Local customization (`localStorage`) & 100%-width snapping:**
+  - The MR table **always snaps to 100% of the available main-pane width** — on initial load, when the right sidebar is collapsed/expanded/resized, when columns are toggled on/off, and during/after drag-resizing — eliminating dead empty space on the right and stray horizontal overflow.
+  - Column widths are stored as proportional weights normalized to 100% across visible columns. Dragging a column border (`PointerEvent` + `setPointerCapture`, working cleanly with mouse, trackpad, and laptop touchscreen) redistributes width between the adjacent pair while clamping to per-column minimum widths so the total remains strictly 100%.
+  - Column visibility popover (checkbox per column showing its live `%` share) + **Reset** button restoring default proportional widths and visibility.
 - **"Request a column" (Shared PostgreSQL Feature):**
   - Inside the column picker popover (and Table toolbar), a **"Request a column"** button opens a compact modal (`Column name`, `What data should it show?`, `Requested by` optional).
   - Submits `POST /api/column-requests` → stored in PostgreSQL `column_requests (id, title, description, requested_by, status, created_at, resolved_at)`.
@@ -153,7 +154,7 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 |    returned-after-changes highlight)                 | ⋮ | Leaderboard (30d):     |
 |    OR                                                | ⋮ |  7 Directional Metrics |
 |  - 3-Column Kanban (for selected user):              | ⋮ |  + 3 Neutral (toggle)  |
-|    [Needs my review] [Rejected] [Approved (Standup)] | ⋮ |          OR            |
+|    [Rejected] [Needs my review] [Approved (Standup)] | ⋮ |          OR            |
 |                                                      | ⋮ | Stacked uPlot Graphs   |
 |                                                      | ⋮ |  (vertical scroll)     |
 +------------------------------------------------------+---+------------------------+
@@ -182,29 +183,35 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 
 ### 5.3 Table View Enhancements
 - Preserves v1's 12 columns and dense scannability, adding:
-  - Resizable & show/hide columns (§4.5).
+  - Resizable & show/hide columns that always snap proportionally to 100% of the available main-pane width (§4.5).
   - **Returned after changes** visual emphasis: subtle highlight tint + distinct `Returned` badge on rows where the selected reviewer previously requested changes or left an unresolved discussion and a newer commit SHA arrived afterward.
   - Clicking an MR title or row opens the **CR Viewer** (Phase 4); an external icon links directly to GitLab in a new tab.
 
 ### 5.4 3-Column Reviewer Kanban (Selected User)
-When a specific user is selected in **My view**, the Kanban board renders three reviewer columns (with an optional compact collapsible bar above or filter pill for *"Authored by me"* MRs so authors never lose visibility of their own MRs). When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
+When a specific user is selected in **My view**, the Kanban board renders three reviewer columns ordered **left-to-right** as:
+
+1. **Rejected (waiting for fixes)** *(left)*
+2. **Needs my review** *(middle — Returned pinned at top + untouched MRs + Show/Hide Drafts)*
+3. **Approved (Standup)** *(right — with Clear approved)*
+
+An optional compact collapsible bar or filter pill surfaces *"Authored by me"* MRs so authors never lose visibility of their own MRs. When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
 
 #### Column Classification Rules (Deterministic & Precedence-Ordered)
 
-For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$):
+For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$), evaluation precedence is:
 
-1. **Approved (Standup) — Highest Precedence:**
+1. **Approved (Standup) — Right column (Highest Precedence):**
    - **Condition:** $U$ has an active approval on $M$ (OR $M$ was approved by $U$ and subsequently merged, and $M$ has not been cleared by $U$ via **Clear approved**).
    - **Precedence Rule:** Approval **always overrides** open discussions or earlier change requests. If $U$ approves an MR that still has unresolved discussions, it belongs in **Approved (Standup)**, not Rejected or Needs my review.
    - **Standup retention:** Already-merged MRs approved by $U$ remain visible here (badged `Merged`) so the reviewer has an instant daily standup list until clicking **Clear approved** (persisted per user in PostgreSQL `standup_cleared_at` / cleared MR IDs).
 
-2. **Rejected (waiting for fixes):**
+2. **Rejected (waiting for fixes) — Left column:**
    - **Condition:** Not in Approved, $M$ is `opened`, AND $U$ previously issued a negative review signal:
      - Native GitLab reviewer state `requested_changes`, **OR**
      - At least one currently unresolved discussion thread started by $U$ on $M$,
      AND **no newer commit SHA** has been pushed to $M$ since $U$'s latest request-changes / unresolved-discussion timestamp.
 
-3. **Needs my review:**
+3. **Needs my review — Middle column:**
    - **Condition:** Not in Approved, not in Rejected, $M$ is `opened` (non-stale, or stale toggleable), respecting the **Show/Hide Drafts** toggle.
    - **Two sub-groups inside the column:**
      - **Returned after changes (pinned at the top):** MRs where $U$ gave native GitLab `Request changes` OR started an unresolved discussion thread, **AND a newer commit SHA arrived afterward** (`latest_commit.committed_date > user_last_rejection_at` or `head_sha !== sha_at_rejection`). Rendered with a prominent `Returned after changes` badge + commit delta indicator (e.g., `+2 new commits`).
@@ -231,9 +238,10 @@ For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$):
 ### 6.2 Smooth CR Viewer
 Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route with quick back-to-board navigation, preserving scroll/filter state).
 
-- **Diff Modes:**
+- **Diff Modes & Layout:**
   - **Commit-by-commit (default):** One continuous vertical stream from the oldest MR commit to the newest commit — zero clicking between commit pages.
   - **Squashed MR diff:** Single click toggles to the combined `base_sha..head_sha` diff.
+  - **Unified | Side-by-side layout toggle:** Switchable directly in the CR Viewer toolbar and mirrored in Settings → CR Viewer (`localStorage`-persisted). In **Side-by-side** mode, deletions and additions pair into aligned two-column rows (old line # + code left, new line # + Cobertura coverage gutter + code right) while keeping commit/test separator bars, full-width inline discussions (reply, resolve, add new comment), vim navigation, and the Sublime minimap fully functional.
 - **Within-Commit File Ordering & Visual Separators:**
   1. **Production files** (sorted by path).
   2. **Distinct Test Start Separator Line** — clearly labeled horizontal divider (e.g., `TESTS · 2 files`) when a commit includes both production and test files.
@@ -274,9 +282,12 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
   - **Remains available and interactive after 100% load:** Clicking or dragging the highlighted viewport lens smoothly scrubs through the entire CR stream (supports mouse and touch via Pointer Events).
   - **User setting:** Configurable in Settings as **Left**, **Right** (default), or **Hidden**, persisted in `localStorage`.
 
-### 6.6 Continuous Review Checkpoints & File "Seen" State
-- **Continuous Position Saving:** Debounced (~400ms) checkpoint writes track `{mr_id, head_sha, active_commit_sha, active_file_path, scroll_ratio, seen_files: { [path]: blob_sha }}` as the reviewer reads, switches MRs, or closes the tab.
-- **Per-File "Seen" Checkmarks:** GitLab-style checkbox on every file header (`Seen`), optionally collapsing seen files to a single compact strip.
+### 6.6 Continuous Review Checkpoints & Automatic File "Seen" Saving
+- **Continuous Position Saving:** Debounced (~250ms) and `beforeunload` checkpoint writes track `{mr_id, head_sha, active_commit_sha, active_file_path, scroll_ratio, seen_files: { [path]: blob_sha }}` as the reviewer reads, switches MRs, or reloads the page.
+- **Per-File "Seen" Checkmarks & Automatic Saving:**
+  - Every change to a file's `Seen` state saves **immediately and automatically** (no manual save button) with a subtle live `Saved` flash in the checkpoint indicator, persisting across MR switches and full page reloads.
+  - **Auto-mark on scroll-through:** As the reviewer scrolls cleanly past a file in the CR Viewer, that file is automatically marked `Seen` and persisted without collapsing it mid-scroll (preventing viewport jump). If the reviewer explicitly unchecks a file's `Seen` box, the viewer respects that manual uncheck and will not auto-recheck it during the session.
+  - Manual checking collapses the file to a compact strip (reopening the MR also shows seen files marked and collapsed).
 - **New-Commit Diff Invalidation:** When a newer `head_sha` arrives on an MR with an existing checkpoint, the backend computes `git diff --name-only <checkpoint.head_sha>..<new_head_sha>` from the local mirror and **automatically unchecks only files modified since the last seen SHA**, keeping all unchanged files checked as "Seen".
 - **Persistence & Explicit Fallback Rule:**
   - **Primary:** Always attempt to save to PostgreSQL (`review_checkpoints`, keyed by `(gitlab_user_id, mr_id)` resolved from the user's personal PAT).

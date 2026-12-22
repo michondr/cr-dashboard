@@ -84,6 +84,7 @@ function defaultPrefs() {
         showNeutralMetrics: false,
         minimapPosition: 'right', // 'left' | 'right' | 'hidden'
         defaultDiffMode: 'commits',
+        diffLayout: 'unified', // 'unified' | 'split'
         testPatterns: ['tests/', '*Test.*', '*.spec.*', '*.test.*'],
         gitlabUrl: 'https://gitlab.company.internal',
         gitlabGroup: 'platform',
@@ -1022,7 +1023,7 @@ function renderKanban(toolbar, container) {
     }
     colApproved.appendChild(appBody);
 
-    board.append(colNeeds, colRejected, colApproved);
+    board.append(colRejected, colNeeds, colApproved);
     container.appendChild(board);
 }
 
@@ -1089,6 +1090,11 @@ function buildKanbanCard(mr, variant) {
     authorWrap.append(av, el('span', 'muted-sm', author.name.split(' ')[0]));
 
     const statsWrap = el('div', 'k-card-stats');
+    const cpSeenCount = Object.keys(crViewer.getCheckpoint(mr.id)?.seenFiles || {}).length;
+    if (cpSeenCount > 0) {
+        const totalFiles = new Set(mr.diff.commits.flatMap((c) => c.files.map((f) => f.path))).size;
+        statsWrap.appendChild(el('span', 'pill-seen-progress mono-sm', `${cpSeenCount}/${totalFiles} seen`));
+    }
     const pausedSec = togglTimer.getElapsed(mr.id);
     if (pausedSec > 0) {
         statsWrap.appendChild(el('span', 'pill-timer mono-sm', `⏸ ${formatTimerClock(pausedSec)}`));
@@ -1106,7 +1112,18 @@ function buildKanbanCard(mr, variant) {
     return card;
 }
 
-// --- Table View (Resizable Columns, Column Visibility Picker + Reset, Request a Column, Returned Highlight) ---
+// --- Table View (100%-Width Snapping Resizable Columns, Visibility Picker + Reset, Request a Column, Returned Highlight) ---
+
+function computeNormalizedColumnPercents(visibleCols) {
+    const weights = visibleCols.map((c) => Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth));
+    const total = weights.reduce((a, b) => a + b, 0) || 1;
+    return weights.map((w) => (w / total) * 100);
+}
+
+function buildColumnTemplate(visibleCols) {
+    const pcts = computeNormalizedColumnPercents(visibleCols);
+    return pcts.map((p) => `minmax(0, ${p.toFixed(4)}%)`).join(' ');
+}
 
 function renderTable(toolbar, container) {
     container.textContent = '';
@@ -1120,7 +1137,7 @@ function renderTable(toolbar, container) {
     const returnedCount = openMrs.filter((m) => isReturnedAfterChanges(m, uid)).length;
     left.append(
         el('span', 'toolbar-heading', `Open Merge Requests (${openMrs.length})`),
-        returnedCount > 0 ? el('span', 'status-pill pill-returned', `${returnedCount} returned after changes`) : el('span', 'toolbar-hint', 'Drag column borders to resize · Click any row to open CR Viewer'),
+        returnedCount > 0 ? el('span', 'status-pill pill-returned', `${returnedCount} returned after changes`) : el('span', 'toolbar-hint', 'Drag column borders to resize (snaps to 100% width) · Click any row to open CR Viewer'),
     );
 
     const right = el('div', 'toolbar-right');
@@ -1154,20 +1171,23 @@ function renderTable(toolbar, container) {
     right.append(pickerWrap, reqColBtn);
     toolbar.append(left, right);
 
-    // Table Grid Container
+    // Table Grid Container (always snaps to 100% of available main-pane width)
     const scrollWrap = el('div', 'table-scroll-wrap');
-    const templateCols = visibleCols.map((c) => `${state.columns[c.key]?.width || c.defaultWidth}px`).join(' ');
+    const templateCols = buildColumnTemplate(visibleCols);
 
     const headerRow = el('div', 'mr-table-header');
     headerRow.style.gridTemplateColumns = templateCols;
 
-    visibleCols.forEach((col) => {
+    visibleCols.forEach((col, colIdx) => {
         const cell = el('div', 'mr-th');
         cell.appendChild(el('span', 'mr-th-label', col.label));
-        const handle = el('span', 'col-resize-handle');
-        handle.title = `Drag to resize ${col.label}`;
-        attachColumnResizer(handle, col, scrollWrap);
-        cell.appendChild(handle);
+        // Only columns before the last visible column get a drag divider so right edge stays snapped to 100%
+        if (colIdx < visibleCols.length - 1) {
+            const handle = el('span', 'col-resize-handle');
+            handle.title = `Drag to resize ${col.label} / ${visibleCols[colIdx + 1].label}`;
+            attachColumnResizer(handle, colIdx, visibleCols, scrollWrap, headerRow);
+            cell.appendChild(handle);
+        }
         headerRow.appendChild(cell);
     });
 
@@ -1209,26 +1229,45 @@ function renderTable(toolbar, container) {
     container.appendChild(scrollWrap);
 }
 
-function attachColumnResizer(handle, col, scrollWrap) {
+function attachColumnResizer(handle, colIdx, visibleCols, scrollWrap, headerRow) {
+    const leftCol = visibleCols[colIdx];
+    const rightCol = visibleCols[colIdx + 1];
+    if (!leftCol || !rightCol) return;
+
     let startX = 0;
-    let startW = 0;
+    let innerW = 1000;
+    let startPcts = [];
+    let startTotalWeight = 1000;
     let dragging = false;
 
     handle.addEventListener('pointerdown', (e) => {
         e.stopPropagation();
         dragging = true;
         startX = e.clientX;
-        startW = state.columns[col.key]?.width || col.defaultWidth;
+        const style = getComputedStyle(headerRow);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        innerW = Math.max(200, headerRow.clientWidth - padX);
+        startPcts = computeNormalizedColumnPercents(visibleCols);
+        startTotalWeight = visibleCols.reduce((sum, c) => sum + Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth), 0);
         handle.setPointerCapture(e.pointerId);
         handle.classList.add('is-dragging');
+        document.body.style.cursor = 'col-resize';
     });
 
     handle.addEventListener('pointermove', (e) => {
         if (!dragging) return;
-        const nextW = Math.max(col.minWidth, Math.min(680, Math.round(startW + (e.clientX - startX))));
-        state.columns[col.key].width = nextW;
-        const visibleCols = TABLE_COLUMNS.filter((c) => state.columns[c.key]?.visible !== false);
-        const template = visibleCols.map((c) => `${state.columns[c.key]?.width || c.defaultWidth}px`).join(' ');
+        const rawDeltaPct = ((e.clientX - startX) / innerW) * 100;
+        const pairSum = startPcts[colIdx] + startPcts[colIdx + 1];
+        const minLeftPct = Math.min(pairSum * 0.45, Math.max(3, (leftCol.minWidth / innerW) * 100));
+        const minRightPct = Math.min(pairSum * 0.45, Math.max(3, (rightCol.minWidth / innerW) * 100));
+
+        const nextLeftPct = Math.max(minLeftPct, Math.min(pairSum - minRightPct, startPcts[colIdx] + rawDeltaPct));
+        const nextRightPct = pairSum - nextLeftPct;
+
+        state.columns[leftCol.key].width = (nextLeftPct / 100) * startTotalWeight;
+        state.columns[rightCol.key].width = (nextRightPct / 100) * startTotalWeight;
+
+        const template = buildColumnTemplate(visibleCols);
         scrollWrap.querySelectorAll('.mr-table-header, .mr-table-row').forEach((row) => {
             row.style.gridTemplateColumns = template;
         });
@@ -1238,6 +1277,7 @@ function attachColumnResizer(handle, col, scrollWrap) {
         if (!dragging) return;
         dragging = false;
         handle.classList.remove('is-dragging');
+        document.body.style.cursor = '';
         try { handle.releasePointerCapture(e.pointerId); } catch {}
         saveJson(COLUMNS_KEY, state.columns);
     };
@@ -1260,18 +1300,29 @@ function renderColumnPicker(pop) {
     head.appendChild(resetBtn);
     pop.appendChild(head);
 
+    const visibleCols = TABLE_COLUMNS.filter((c) => state.columns[c.key]?.visible !== false);
+    const visiblePcts = computeNormalizedColumnPercents(visibleCols);
+    const pctByKey = new Map(visibleCols.map((c, i) => [c.key, visiblePcts[i]]));
+
     const list = el('div', 'col-picker-list');
     for (const col of TABLE_COLUMNS) {
         const label = el('label', 'col-picker-row');
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.checked = state.columns[col.key]?.visible !== false;
+        const isVis = state.columns[col.key]?.visible !== false;
+        cb.checked = isVis;
         cb.addEventListener('change', () => {
+            // Keep at least one column visible
+            if (!cb.checked && visibleCols.length <= 1) {
+                cb.checked = true;
+                return;
+            }
             state.columns[col.key].visible = cb.checked;
             saveJson(COLUMNS_KEY, state.columns);
             renderWorkspace();
         });
-        label.append(cb, el('span', '', col.label), el('span', 'muted-xs mono-sm', `${state.columns[col.key].width}px`));
+        const pctLabel = isVis ? `${Math.round(pctByKey.get(col.key) || 0)}%` : 'hidden';
+        label.append(cb, el('span', '', col.label), el('span', 'muted-xs mono-sm', pctLabel));
         list.appendChild(label);
     }
     pop.appendChild(list);
@@ -1739,6 +1790,13 @@ function renderSettingsViewer(container) {
             <button type="button" class="seg-option ${state.prefs.defaultDiffMode === 'squashed' ? 'active' : ''}" data-dm="squashed">Squashed MR diff</button>
         </div>
 
+        <h3 class="settings-h3" style="margin-top:18px;">Diff Layout (Unified vs. Side-by-side)</h3>
+        <p class="muted-sm">Choose single-column unified diffs or aligned two-column side-by-side diffs. Saved in <code>localStorage</code> and also switchable directly in the CR Viewer toolbar.</p>
+        <div class="seg-control" id="set-diff-layout">
+            <button type="button" class="seg-option ${(state.prefs.diffLayout || 'unified') === 'unified' ? 'active' : ''}" data-dl="unified">Unified</button>
+            <button type="button" class="seg-option ${state.prefs.diffLayout === 'split' ? 'active' : ''}" data-dl="split">Side-by-side</button>
+        </div>
+
         <h3 class="settings-h3" style="margin-top:18px;">Test File Patterns</h3>
         <p class="muted-sm">Files matching any pattern below are grouped after a distinct <strong>TESTS START</strong> separator within each commit and omit Cobertura coverage bars.</p>
         <label class="field">
@@ -1761,6 +1819,14 @@ function renderSettingsViewer(container) {
             state.prefs.defaultDiffMode = btn.dataset.dm;
             saveJson(PREFS_KEY, state.prefs);
             renderSettingsModal();
+        });
+    });
+    wrap.querySelectorAll('#set-diff-layout .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.prefs.diffLayout = btn.dataset.dl;
+            saveJson(PREFS_KEY, state.prefs);
+            renderSettingsModal();
+            showToast(`CR Viewer diff layout set to ${btn.dataset.dl === 'split' ? 'Side-by-side' : 'Unified'}`, 'info');
         });
     });
     wrap.querySelector('#set-test-patterns').addEventListener('change', (e) => {

@@ -45,11 +45,16 @@ export class CrViewerController {
         this.root = deps.root;
         this.mr = null;
         this.diffMode = 'commits'; // 'commits' | 'squashed'
+        this.diffLayout = 'unified'; // 'unified' | 'split'
         this.simulateMissingCoverage = false;
         this.missingCoverageReason = 'No Cobertura XML artifact was found in the latest pipeline (#98412).';
         this.simulateLocalFallback = false;
         this.showVimHelp = false;
         this.checkpoints = loadCheckpoints();
+        this.manuallyUnchecked = new Set();
+        this.lastScrollTop = 0;
+        this.isRestoringScroll = false;
+        this.lastSavedFlashTimer = null;
         this.activeFileIndex = 0;
         this.fileAnchors = [];
         this.loadedBlocks = 0;
@@ -61,12 +66,18 @@ export class CrViewerController {
 
         this.boundKeydown = (e) => this.handleKeydown(e);
         window.addEventListener('keydown', this.boundKeydown);
+        window.addEventListener('beforeunload', () => this.persistScrollCheckpointImmediate());
     }
 
     open(mr) {
         this.mr = mr;
+        // Always refresh checkpoints from localStorage on open so reloads/switches stay in sync
+        this.checkpoints = loadCheckpoints();
+        this.manuallyUnchecked = new Set();
+        this.lastScrollTop = 0;
         const settings = this.deps.getSettings();
         this.diffMode = settings.defaultDiffMode || 'commits';
+        this.diffLayout = settings.diffLayout || 'unified';
         this.openComposerKey = null;
         this.showVimHelp = false;
 
@@ -81,13 +92,16 @@ export class CrViewerController {
         this.render();
         this.startLazyLoadSimulation();
 
-        // Restore saved scroll checkpoint for this MR
+        // Restore saved scroll checkpoint for this MR without triggering auto-seen on programmatic jump
         const cp = this.getCheckpoint(mr.id);
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (scroller && cp && cp.scrollTop > 0) {
+            this.isRestoringScroll = true;
             requestAnimationFrame(() => {
                 scroller.scrollTop = cp.scrollTop;
+                this.lastScrollTop = scroller.scrollTop;
                 this.syncMinimapViewport();
+                setTimeout(() => { this.isRestoringScroll = false; }, 120);
                 this.deps.onToast(`Restored reading checkpoint for !${mr.iid} (${Object.keys(cp.seenFiles || {}).length} files seen)`, 'info');
             });
         }
@@ -131,7 +145,7 @@ export class CrViewerController {
         };
     }
 
-    saveCheckpoint(mrId, patch) {
+    saveCheckpoint(mrId, patch, { flashSaved = false } = {}) {
         const prev = this.getCheckpoint(mrId);
         this.checkpoints[String(mrId)] = {
             ...prev,
@@ -139,7 +153,7 @@ export class CrViewerController {
             updatedAt: new Date().toISOString(),
         };
         saveCheckpoints(this.checkpoints);
-        this.updateCheckpointStatusBadge();
+        this.updateCheckpointStatusBadge(flashSaved);
     }
 
     persistScrollCheckpointImmediate() {
@@ -154,18 +168,23 @@ export class CrViewerController {
         });
     }
 
-    updateCheckpointStatusBadge() {
+    updateCheckpointStatusBadge(flashSaved = false) {
         const badge = this.root.querySelector('#cr-cp-status');
         if (!badge || !this.mr) return;
         const cp = this.getCheckpoint(this.mr.id);
         const seenCount = Object.keys(cp.seenFiles || {}).length;
         const totalUnique = this.uniqueFilePaths().length;
+        const suffix = flashSaved ? ' · Saved' : '';
         if (this.simulateLocalFallback) {
-            badge.textContent = `Checkpoint: localStorage fallback · ${seenCount}/${totalUnique} seen`;
-            badge.className = 'cr-cp-pill is-warn';
+            badge.textContent = `Saved to localStorage · ${seenCount}/${totalUnique} seen${suffix}`;
+            badge.className = `cr-cp-pill is-warn ${flashSaved ? 'is-saved-flash' : ''}`;
         } else {
-            badge.textContent = `Checkpoint synced · ${seenCount}/${totalUnique} seen`;
-            badge.className = 'cr-cp-pill is-ok';
+            badge.textContent = `Checkpoint synced · ${seenCount}/${totalUnique} seen${suffix}`;
+            badge.className = `cr-cp-pill is-ok ${flashSaved ? 'is-saved-flash' : ''}`;
+        }
+        if (flashSaved) {
+            clearTimeout(this.lastSavedFlashTimer);
+            this.lastSavedFlashTimer = setTimeout(() => this.updateCheckpointStatusBadge(false), 1800);
         }
     }
 
@@ -263,10 +282,11 @@ export class CrViewerController {
         meta.append(topLine, subLine);
         left.append(backBtn, meta);
 
-        // Right header controls: Diff mode, Minimap quick pos, Approve / Request changes
+        // Right header controls: Diff mode, Unified/Side-by-side layout, Approve / Request changes
         const right = el('div', 'cr-header-right');
 
         const modeGroup = el('div', 'seg-control');
+        modeGroup.setAttribute('aria-label', 'Diff stream mode');
         const btnCommits = el('button', `seg-option ${this.diffMode === 'commits' ? 'active' : ''}`, 'Commit-by-commit');
         const btnSquash = el('button', `seg-option ${this.diffMode === 'squashed' ? 'active' : ''}`, 'Squashed');
         btnCommits.type = 'button';
@@ -274,6 +294,32 @@ export class CrViewerController {
         btnCommits.addEventListener('click', () => { this.diffMode = 'commits'; this.render(); this.startLazyLoadSimulation(); });
         btnSquash.addEventListener('click', () => { this.diffMode = 'squashed'; this.render(); this.startLazyLoadSimulation(); });
         modeGroup.append(btnCommits, btnSquash);
+
+        const layoutGroup = el('div', 'seg-control');
+        layoutGroup.id = 'cr-diff-layout-switch';
+        layoutGroup.setAttribute('aria-label', 'Diff layout');
+        const btnUnified = el('button', `seg-option ${this.diffLayout === 'unified' ? 'active' : ''}`, 'Unified');
+        const btnSplit = el('button', `seg-option ${this.diffLayout === 'split' ? 'active' : ''}`, 'Side-by-side');
+        btnUnified.type = 'button';
+        btnSplit.type = 'button';
+        btnUnified.dataset.layout = 'unified';
+        btnSplit.dataset.layout = 'split';
+        const setLayout = (nextLayout) => {
+            if (this.diffLayout === nextLayout) return;
+            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
+            this.diffLayout = nextLayout;
+            this.deps.onSettingsChange({ diffLayout: nextLayout });
+            this.render();
+            this.applyLazyBlockVisuals();
+            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+            if (scrollerAfter) {
+                scrollerAfter.scrollTop = prevScroll;
+                this.syncMinimapViewport();
+            }
+        };
+        btnUnified.addEventListener('click', () => setLayout('unified'));
+        btnSplit.addEventListener('click', () => setLayout('split'));
+        layoutGroup.append(btnUnified, btnSplit);
 
         const reqChangesBtn = el('button', 'btn btn-danger-outline');
         reqChangesBtn.type = 'button';
@@ -285,7 +331,7 @@ export class CrViewerController {
         approveBtn.textContent = 'Approve';
         approveBtn.addEventListener('click', () => this.deps.onReviewAction(this.mr, 'approve'));
 
-        right.append(modeGroup, reqChangesBtn, approveBtn);
+        right.append(modeGroup, layoutGroup, reqChangesBtn, approveBtn);
         header.append(left, right);
         this.root.appendChild(header);
 
@@ -451,8 +497,9 @@ export class CrViewerController {
         scroller.addEventListener('scroll', () => {
             this.syncMinimapViewport();
             this.updateActiveFileFromScroll();
+            this.checkAutoSeenOnScroll(scroller);
             clearTimeout(this.scrollSaveTimer);
-            this.scrollSaveTimer = setTimeout(() => this.persistScrollCheckpointImmediate(), 280);
+            this.scrollSaveTimer = setTimeout(() => this.persistScrollCheckpointImmediate(), 220);
         }, { passive: true });
 
         if (minimapPos !== 'hidden') {
@@ -598,70 +645,210 @@ export class CrViewerController {
         const seenCb = document.createElement('input');
         seenCb.type = 'checkbox';
         seenCb.checked = seen;
-        seenCb.addEventListener('change', () => this.toggleFileSeen(file.path, seenCb.checked));
-        seenLabel.append(seenCb, document.createTextNode('Seen'));
+        seenCb.addEventListener('change', () => this.toggleFileSeen(file.path, seenCb.checked, { manual: true, collapseOnSeen: true }));
+        const seenText = el('span', 'seen-label-text', seen ? 'Seen ✓' : 'Seen');
+        seenLabel.append(seenCb, seenText);
         headRight.appendChild(seenLabel);
 
         head.append(headLeft, headRight);
         card.appendChild(head);
 
-        const tableWrap = el('div', 'cr-hunks');
+        const tableWrap = el('div', `cr-hunks ${this.diffLayout === 'split' ? 'is-split-layout' : 'is-unified-layout'}`);
         if (seen) {
             tableWrap.hidden = true;
         }
 
         for (const hunk of file.hunks) {
             tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
-            for (const line of hunk.lines) {
-                const lineNo = line.newNo ?? line.oldNo;
-                const row = el('div', `diff-line diff-${line.type}`);
-
-                // Coverage gutter bar on production files
-                const covCell = el('span', 'diff-cov');
-                if (showCoverage && !isTest && line.cov) {
-                    covCell.classList.add(`cov-${line.cov}`);
-                    covCell.title = line.cov === 'covered'
-                        ? `Covered by tests (${line.hits} hits)`
-                        : 'Uncovered line (0 hits in Cobertura report)';
-                }
-
-                const addCommentBtn = el('button', 'diff-comment-trigger', '+');
-                addCommentBtn.type = 'button';
-                addCommentBtn.title = `Add inline comment on line ${lineNo}`;
-                const composerKey = `${commitSha}::${file.path}::${lineNo}`;
-                addCommentBtn.addEventListener('click', () => {
-                    this.openComposerKey = this.openComposerKey === composerKey ? null : composerKey;
-                    this.render();
-                    this.applyLazyBlockVisuals();
-                });
-
-                const oldCell = el('span', 'diff-ln mono-sm', line.oldNo ?? '');
-                const newCell = el('span', 'diff-ln mono-sm', line.newNo ?? '');
-                const signCell = el('span', 'diff-sign mono-sm', line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ');
-                const codeCell = el('span', 'diff-code mono-sm', line.text);
-
-                row.append(covCell, addCommentBtn, oldCell, newCell, signCell, codeCell);
-                tableWrap.appendChild(row);
-
-                // Existing inline discussions anchored on this line
-                const matchingDiscussions = this.mr.diff.discussions.filter((d) =>
-                    d.filePath === file.path
-                    && d.lineNo === lineNo
-                    && (commitSha === 'squashed' || d.commitSha === commitSha),
-                );
-                for (const disc of matchingDiscussions) {
-                    tableWrap.appendChild(this.buildInlineDiscussion(disc));
-                }
-
-                // Inline composer if open for this line
-                if (this.openComposerKey === composerKey) {
-                    tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file.path, lineNo));
-                }
+            if (this.diffLayout === 'split') {
+                this.renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage);
+            } else {
+                this.renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage);
             }
         }
 
         card.appendChild(tableWrap);
         return card;
+    }
+
+    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+        for (const line of hunk.lines) {
+            const lineNo = line.newNo ?? line.oldNo;
+            const row = el('div', `diff-line diff-${line.type}`);
+
+            // Coverage gutter bar on production files
+            const covCell = el('span', 'diff-cov');
+            if (showCoverage && !isTest && line.cov) {
+                covCell.classList.add(`cov-${line.cov}`);
+                covCell.title = line.cov === 'covered'
+                    ? `Covered by tests (${line.hits} hits)`
+                    : 'Uncovered line (0 hits in Cobertura report)';
+            }
+
+            const addCommentBtn = el('button', 'diff-comment-trigger', '+');
+            addCommentBtn.type = 'button';
+            addCommentBtn.title = `Add inline comment on line ${lineNo}`;
+            const composerKey = `${commitSha}::${file.path}::${lineNo}`;
+            addCommentBtn.addEventListener('click', () => {
+                this.openComposerKey = this.openComposerKey === composerKey ? null : composerKey;
+                this.render();
+                this.applyLazyBlockVisuals();
+            });
+
+            const oldCell = el('span', 'diff-ln mono-sm', line.oldNo ?? '');
+            const newCell = el('span', 'diff-ln mono-sm', line.newNo ?? '');
+            const signCell = el('span', 'diff-sign mono-sm', line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ');
+            const codeCell = el('span', 'diff-code mono-sm', line.text);
+
+            row.append(covCell, addCommentBtn, oldCell, newCell, signCell, codeCell);
+            tableWrap.appendChild(row);
+
+            // Existing inline discussions anchored on this line
+            const matchingDiscussions = this.mr.diff.discussions.filter((d) =>
+                d.filePath === file.path
+                && d.lineNo === lineNo
+                && (commitSha === 'squashed' || d.commitSha === commitSha),
+            );
+            for (const disc of matchingDiscussions) {
+                tableWrap.appendChild(this.buildInlineDiscussion(disc));
+            }
+
+            // Inline composer if open for this line
+            if (this.openComposerKey === composerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file.path, lineNo));
+            }
+        }
+    }
+
+    buildSplitHunkPairs(lines) {
+        const pairs = [];
+        let i = 0;
+        while (i < lines.length) {
+            if (lines[i].type === 'ctx') {
+                pairs.push({ left: lines[i], right: lines[i] });
+                i += 1;
+                continue;
+            }
+            const dels = [];
+            const adds = [];
+            while (i < lines.length && lines[i].type === 'del') {
+                dels.push(lines[i]);
+                i += 1;
+            }
+            while (i < lines.length && lines[i].type === 'add') {
+                adds.push(lines[i]);
+                i += 1;
+            }
+            const count = Math.max(dels.length, adds.length);
+            for (let k = 0; k < count; k++) {
+                pairs.push({ left: dels[k] || null, right: adds[k] || null });
+            }
+        }
+        return pairs;
+    }
+
+    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+        const pairs = this.buildSplitHunkPairs(hunk.lines);
+        const renderedDiscIds = new Set();
+
+        for (const pair of pairs) {
+            const row = el('div', 'diff-split-row');
+            if (pair.left && pair.left.type === 'del') row.classList.add('has-del');
+            if (pair.right && pair.right.type === 'add') row.classList.add('has-add');
+
+            // Left pane (old)
+            const leftCell = el('div', `diff-split-pane diff-split-left ${pair.left ? `diff-${pair.left.type}` : 'diff-empty'}`);
+            if (pair.left) {
+                const leftLineNo = pair.left.oldNo;
+                const leftAddBtn = el('button', 'diff-comment-trigger', '+');
+                leftAddBtn.type = 'button';
+                leftAddBtn.title = `Add inline comment on old line ${leftLineNo}`;
+                const leftKey = `${commitSha}::${file.path}::${leftLineNo}`;
+                leftAddBtn.addEventListener('click', () => {
+                    this.openComposerKey = this.openComposerKey === leftKey ? null : leftKey;
+                    this.render();
+                    this.applyLazyBlockVisuals();
+                });
+                leftCell.append(
+                    leftAddBtn,
+                    el('span', 'diff-ln mono-sm', pair.left.oldNo ?? ''),
+                    el('span', 'diff-sign mono-sm', pair.left.type === 'del' ? '-' : ' '),
+                    el('span', 'diff-code mono-sm', pair.left.text),
+                );
+            } else {
+                leftCell.append(
+                    el('span', 'diff-split-spacer'),
+                    el('span', 'diff-ln mono-sm', ''),
+                    el('span', 'diff-sign mono-sm', ''),
+                    el('span', 'diff-code mono-sm', ''),
+                );
+            }
+
+            // Right pane (new + Cobertura coverage gutter)
+            const rightCell = el('div', `diff-split-pane diff-split-right ${pair.right ? `diff-${pair.right.type}` : 'diff-empty'}`);
+            const covCell = el('span', 'diff-cov');
+            if (pair.right && showCoverage && !isTest && pair.right.cov) {
+                covCell.classList.add(`cov-${pair.right.cov}`);
+                covCell.title = pair.right.cov === 'covered'
+                    ? `Covered by tests (${pair.right.hits} hits)`
+                    : 'Uncovered line (0 hits in Cobertura report)';
+            }
+            if (pair.right) {
+                const rightLineNo = pair.right.newNo;
+                const rightAddBtn = el('button', 'diff-comment-trigger', '+');
+                rightAddBtn.type = 'button';
+                rightAddBtn.title = `Add inline comment on line ${rightLineNo}`;
+                const rightKey = `${commitSha}::${file.path}::${rightLineNo}`;
+                rightAddBtn.addEventListener('click', () => {
+                    this.openComposerKey = this.openComposerKey === rightKey ? null : rightKey;
+                    this.render();
+                    this.applyLazyBlockVisuals();
+                });
+                rightCell.append(
+                    covCell,
+                    rightAddBtn,
+                    el('span', 'diff-ln mono-sm', pair.right.newNo ?? ''),
+                    el('span', 'diff-sign mono-sm', pair.right.type === 'add' ? '+' : ' '),
+                    el('span', 'diff-code mono-sm', pair.right.text),
+                );
+            } else {
+                rightCell.append(
+                    covCell,
+                    el('span', 'diff-split-spacer'),
+                    el('span', 'diff-ln mono-sm', ''),
+                    el('span', 'diff-sign mono-sm', ''),
+                    el('span', 'diff-code mono-sm', ''),
+                );
+            }
+
+            row.append(leftCell, rightCell);
+            tableWrap.appendChild(row);
+
+            // Inline discussions anchored on either side of this paired row
+            const candidateLines = new Set();
+            if (pair.left?.oldNo != null) candidateLines.add(pair.left.oldNo);
+            if (pair.right?.newNo != null) candidateLines.add(pair.right.newNo);
+
+            const matchingDiscussions = this.mr.diff.discussions.filter((d) =>
+                !renderedDiscIds.has(d.id)
+                && d.filePath === file.path
+                && candidateLines.has(d.lineNo)
+                && (commitSha === 'squashed' || d.commitSha === commitSha),
+            );
+            for (const disc of matchingDiscussions) {
+                renderedDiscIds.add(disc.id);
+                tableWrap.appendChild(this.buildInlineDiscussion(disc));
+            }
+
+            // Inline composer if open for either line in this paired row
+            for (const ln of candidateLines) {
+                const key = `${commitSha}::${file.path}::${ln}`;
+                if (this.openComposerKey === key) {
+                    tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file.path, ln));
+                    break;
+                }
+            }
+        }
     }
 
     buildInlineDiscussion(disc) {
@@ -794,24 +981,58 @@ export class CrViewerController {
         this.mr.unresolved_discussions = this.mr.diff.discussions.filter((d) => !d.resolved).length;
     }
 
-    toggleFileSeen(filePath, checked) {
+    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = true } = {}) {
         if (!this.mr) return;
+        if (manual) {
+            if (checked) this.manuallyUnchecked.delete(filePath);
+            else this.manuallyUnchecked.add(filePath);
+        }
         const cp = this.getCheckpoint(this.mr.id);
         const seenFiles = { ...(cp.seenFiles || {}) };
         if (checked) seenFiles[filePath] = this.mr.headSha;
         else delete seenFiles[filePath];
-        this.saveCheckpoint(this.mr.id, { seenFiles });
+        this.saveCheckpoint(this.mr.id, { headSha: this.mr.headSha, seenFiles }, { flashSaved: true });
 
         // Update matching DOM cards immediately without losing scroll
         this.root.querySelectorAll(`.cr-file-card[data-file-path="${CSS.escape(filePath)}"]`).forEach((card) => {
             card.classList.toggle('is-seen', checked);
             const hunks = card.querySelector('.cr-hunks');
-            if (hunks) hunks.hidden = checked;
+            if (hunks && collapseOnSeen) {
+                hunks.hidden = checked;
+            }
             const cb = card.querySelector('.seen-checkbox-label input');
             if (cb) cb.checked = checked;
+            const txt = card.querySelector('.seen-label-text');
+            if (txt) txt.textContent = checked ? (manual ? 'Seen ✓' : 'Seen · Auto') : 'Seen';
         });
         this.drawMinimap();
         this.syncMinimapViewport();
+    }
+
+    /**
+     * Auto-marks files as Seen as the user scrolls cleanly past them (without collapsing mid-scroll
+     * to avoid layout jump, and always respecting files the user explicitly unchecked).
+     */
+    checkAutoSeenOnScroll(scroller) {
+        if (!this.mr || this.isRestoringScroll) return;
+        const curTop = scroller.scrollTop;
+        const scrolledDown = curTop > this.lastScrollTop;
+        this.lastScrollTop = curTop;
+        if (!scrolledDown) return;
+
+        const scrollerTop = scroller.getBoundingClientRect().top;
+        const cp = this.getCheckpoint(this.mr.id);
+        const seenFiles = cp.seenFiles || {};
+
+        for (const anchor of this.fileAnchors) {
+            if (seenFiles[anchor.path] || this.manuallyUnchecked.has(anchor.path)) continue;
+            if (anchor.el.classList.contains('is-lazy-pending')) continue;
+            const rect = anchor.el.getBoundingClientRect();
+            // File has completely passed above the top edge of the scroll viewport
+            if (rect.height > 20 && rect.bottom <= scrollerTop + 48) {
+                this.toggleFileSeen(anchor.path, true, { manual: false, collapseOnSeen: false });
+            }
+        }
     }
 
     simulateIncomingCommit() {
@@ -853,8 +1074,11 @@ export class CrViewerController {
         const cp = this.getCheckpoint(this.mr.id);
         const seenFiles = { ...(cp.seenFiles || {}) };
         const wasSeen = Boolean(firstProdFile && seenFiles[firstProdFile]);
-        if (firstProdFile) delete seenFiles[firstProdFile];
-        this.saveCheckpoint(this.mr.id, { headSha: newSha, seenFiles });
+        if (firstProdFile) {
+            delete seenFiles[firstProdFile];
+            this.manuallyUnchecked.delete(firstProdFile);
+        }
+        this.saveCheckpoint(this.mr.id, { headSha: newSha, seenFiles }, { flashSaved: true });
 
         this.deps.onToast(
             wasSeen
@@ -971,7 +1195,7 @@ export class CrViewerController {
                 return;
             }
 
-            const lines = card.querySelectorAll('.diff-line');
+            const lines = card.querySelectorAll('.diff-line, .diff-split-row');
             lines.forEach((lineEl) => {
                 const lr = lineEl.getBoundingClientRect();
                 const ly = (lr.top - scrollerTop + scroller.scrollTop) * scaleY;
@@ -979,9 +1203,9 @@ export class CrViewerController {
                 const textLen = (lineEl.querySelector('.diff-code')?.textContent || '').trim().length;
                 const barW = Math.min(w - 14, Math.max(10, textLen * 0.95));
 
-                if (lineEl.classList.contains('diff-add')) {
+                if (lineEl.classList.contains('diff-add') || lineEl.classList.contains('has-add')) {
                     ctx.fillStyle = 'rgba(98, 151, 85, 0.78)';
-                } else if (lineEl.classList.contains('diff-del')) {
+                } else if (lineEl.classList.contains('diff-del') || lineEl.classList.contains('has-del')) {
                     ctx.fillStyle = 'rgba(204, 102, 110, 0.78)';
                 } else {
                     ctx.fillStyle = 'rgba(169, 183, 198, 0.22)';
