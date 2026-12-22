@@ -113,12 +113,13 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
   - **Ergonomic effect:** Near pure black ($u \to 0$) and pure white ($u \to 1$), $\frac{dL}{du}$ is very small, giving ultra-fine precision for subtle dark surfaces (`#1e1f22` vs `#2b2b2b`) and soft near-white text. In the mid-tones ($u \approx 0.5$), steps are coarser so users traverse the middle range effortlessly.
 
 ### 4.5 Table Column Customization & "Request a Column"
-- **Local customization (`localStorage`) & 100%-width snapping:**
-  - The MR table **always snaps to 100% of the available main-pane width** — on initial load, when the right sidebar is collapsed/expanded/resized, when columns are toggled on/off, and during/after drag-resizing — eliminating dead empty space on the right and stray horizontal overflow.
+- **Local customization (`localStorage`), reordering & 100%-width snapping:**
+  - The MR table **always snaps to 100% of the available main-pane width** — on initial load, when the right sidebar is collapsed/expanded/resized, when columns are toggled on/off or reordered, and during/after drag-resizing — eliminating dead empty space on the right and stray horizontal overflow.
   - Column widths are stored as proportional weights normalized to 100% across visible columns. Dragging a column border (`PointerEvent` + `setPointerCapture`, working cleanly with mouse, trackpad, and laptop touchscreen) redistributes width between the adjacent pair while clamping to per-column minimum widths so the total remains strictly 100%.
-  - Column visibility popover (checkbox per column showing its live `%` share) + **Reset** button restoring default proportional widths and visibility.
+  - **Column reordering (persisted in `localStorage`):** Users can reorder columns either by dragging table headers directly (with an insertion indicator, separate from the right-edge resize handle) OR inside the **Columns picker** via drag-grip handles and compact move-up / move-down buttons (effortless on laptop touchscreens).
+  - **Persistent Columns picker popover:** Checking/unchecking columns, reordering items, or clicking **Reset** (which restores default column order, widths, and visibility) updates the table live while keeping the picker open until clicking outside, pressing `Escape`, or toggling the Columns button.
 - **"Request a column" (Shared PostgreSQL Feature):**
-  - Inside the column picker popover (and Table toolbar), a **"Request a column"** button opens a compact modal (`Column name`, `What data should it show?`, `Requested by` optional).
+  - Lives exclusively inside the **Columns picker** popover (keeping the Table toolbar uncluttered), opening a compact modal (`Column name`, `What data should it show?`, `Requested by` optional).
   - Submits `POST /api/column-requests` → stored in PostgreSQL `column_requests (id, title, description, requested_by, status, created_at, resolved_at)`.
   - Broadcasts via Mercure `system` topic and renders as a **shared persistent notification badge in the top header** (e.g., `1 column request`) visible to all users until marked **Resolved** or **Dismissed** (`PATCH /api/column-requests/{id}`).
 
@@ -183,7 +184,7 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 
 ### 5.3 Table View Enhancements
 - Preserves v1's 12 columns and dense scannability, adding:
-  - Resizable & show/hide columns that always snap proportionally to 100% of the available main-pane width (§4.5).
+  - Resizable, reorderable & show/hide columns that always snap proportionally to 100% of the available main-pane width (§4.5).
   - **Returned after changes** visual emphasis: subtle highlight tint + distinct `Returned` badge on rows where the selected reviewer previously requested changes or left an unresolved discussion and a newer commit SHA arrived afterward.
   - Clicking an MR title or row opens the **CR Viewer** (Phase 4); an external icon links directly to GitLab in a new tab.
 

@@ -64,11 +64,72 @@ function saveJson(key, value) {
 }
 
 function defaultColumnConfig() {
-    const cfg = {};
+    const cfg = { _order: TABLE_COLUMNS.map((c) => c.key) };
     for (const col of TABLE_COLUMNS) {
         cfg[col.key] = { width: col.defaultWidth, visible: col.visible };
     }
     return cfg;
+}
+
+function loadColumnConfig() {
+    const defaults = defaultColumnConfig();
+    const saved = loadJson(COLUMNS_KEY, null);
+    if (!saved || typeof saved !== 'object') return defaults;
+
+    const merged = { ...defaults, ...saved };
+    const validKeys = new Set(TABLE_COLUMNS.map((c) => c.key));
+    const rawOrder = Array.isArray(saved._order) ? saved._order.filter((k) => validKeys.has(k)) : [];
+    const seen = new Set(rawOrder);
+    for (const col of TABLE_COLUMNS) {
+        if (!seen.has(col.key)) rawOrder.push(col.key);
+    }
+    merged._order = rawOrder;
+    return merged;
+}
+
+function getOrderedColumns() {
+    const byKey = new Map(TABLE_COLUMNS.map((c) => [c.key, c]));
+    const order = Array.isArray(state.columns._order)
+        ? state.columns._order
+        : TABLE_COLUMNS.map((c) => c.key);
+    const out = [];
+    const seen = new Set();
+    for (const key of order) {
+        if (byKey.has(key) && !seen.has(key)) {
+            out.push(byKey.get(key));
+            seen.add(key);
+        }
+    }
+    for (const col of TABLE_COLUMNS) {
+        if (!seen.has(col.key)) out.push(col);
+    }
+    return out;
+}
+
+function moveColumnOrder(fromKey, toKey, placeAfter = false) {
+    if (!fromKey || !toKey || fromKey === toKey) return false;
+    const order = getOrderedColumns().map((c) => c.key);
+    const fromIdx = order.indexOf(fromKey);
+    if (fromIdx === -1) return false;
+    order.splice(fromIdx, 1);
+    let toIdx = order.indexOf(toKey);
+    if (toIdx === -1) return false;
+    if (placeAfter) toIdx += 1;
+    order.splice(toIdx, 0, fromKey);
+    state.columns._order = order;
+    saveJson(COLUMNS_KEY, state.columns);
+    return true;
+}
+
+function stepColumnOrder(key, delta) {
+    const order = getOrderedColumns().map((c) => c.key);
+    const idx = order.indexOf(key);
+    const nextIdx = idx + delta;
+    if (idx === -1 || nextIdx < 0 || nextIdx >= order.length) return false;
+    [order[idx], order[nextIdx]] = [order[nextIdx], order[idx]];
+    state.columns._order = order;
+    saveJson(COLUMNS_KEY, state.columns);
+    return true;
 }
 
 function defaultPrefs() {
@@ -106,7 +167,7 @@ function defaultPrefs() {
 const state = {
     prefs: { ...defaultPrefs(), ...loadJson(PREFS_KEY, {}) },
     theme: loadThemeState(),
-    columns: { ...defaultColumnConfig(), ...loadJson(COLUMNS_KEY, {}) },
+    columns: loadColumnConfig(),
     togglConfig: loadTogglConfig(),
     mrs: createInitialMrs(),
     clearedApprovedIds: new Set(),
@@ -552,9 +613,14 @@ function initTopbar() {
     // Pointer-draggable right sidebar resizer (mouse + laptop touchscreen)
     initSidebarResizer();
 
-    // Global click to close popovers
+    // Global click & Escape to close popovers
     document.addEventListener('click', (e) => {
         if (!e.target.closest('.split-dropdown, .col-req-wrap, .ux-sim-wrap, .col-picker-wrap')) {
+            closeAllPopovers();
+        }
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
             closeAllPopovers();
         }
     });
@@ -1112,7 +1178,7 @@ function buildKanbanCard(mr, variant) {
     return card;
 }
 
-// --- Table View (100%-Width Snapping Resizable Columns, Visibility Picker + Reset, Request a Column, Returned Highlight) ---
+// --- Table View (100%-Width Snapping, Reorderable & Resizable Columns, Persistent Picker, Returned Highlight) ---
 
 function computeNormalizedColumnPercents(visibleCols) {
     const weights = visibleCols.map((c) => Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth));
@@ -1126,10 +1192,9 @@ function buildColumnTemplate(visibleCols) {
 }
 
 function renderTable(toolbar, container) {
-    container.textContent = '';
     const uid = state.prefs.selectedUserId;
-
-    const visibleCols = TABLE_COLUMNS.filter((c) => state.columns[c.key]?.visible !== false);
+    const orderedCols = getOrderedColumns();
+    const visibleCols = orderedCols.filter((c) => state.columns[c.key]?.visible !== false);
 
     // Table Sub-Toolbar
     const left = el('div', 'toolbar-left');
@@ -1137,14 +1202,17 @@ function renderTable(toolbar, container) {
     const returnedCount = openMrs.filter((m) => isReturnedAfterChanges(m, uid)).length;
     left.append(
         el('span', 'toolbar-heading', `Open Merge Requests (${openMrs.length})`),
-        returnedCount > 0 ? el('span', 'status-pill pill-returned', `${returnedCount} returned after changes`) : el('span', 'toolbar-hint', 'Drag column borders to resize (snaps to 100% width) · Click any row to open CR Viewer'),
+        returnedCount > 0
+            ? el('span', 'status-pill pill-returned', `${returnedCount} returned after changes`)
+            : el('span', 'toolbar-hint', 'Drag headers to reorder · Drag borders to resize (snaps to 100%) · Click any row for CR Viewer'),
     );
 
     const right = el('div', 'toolbar-right');
 
-    // Column Picker Popover Trigger
+    // Column Picker Popover Trigger ("Request a column" lives inside the picker only)
     const pickerWrap = el('div', 'col-picker-wrap');
     const pickerBtn = el('button', 'btn btn-secondary btn-sm', `Columns (${visibleCols.length}/${TABLE_COLUMNS.length})`);
+    pickerBtn.id = 'btn-columns-picker';
     pickerBtn.type = 'button';
     const pickerPop = el('div', 'popover-panel col-picker-popover');
     pickerPop.id = 'col-picker-popover';
@@ -1155,21 +1223,24 @@ function renderTable(toolbar, container) {
         const open = pickerPop.hidden;
         closeAllPopovers();
         if (open) {
-            renderColumnPicker(pickerPop);
+            renderColumnPicker(pickerPop, container, pickerBtn);
             pickerPop.hidden = false;
         }
     });
     pickerWrap.append(pickerBtn, pickerPop);
 
-    const reqColBtn = el('button', 'btn btn-ghost btn-sm', '+ Request a column');
-    reqColBtn.type = 'button';
-    reqColBtn.addEventListener('click', () => {
-        document.getElementById('col-request-modal').hidden = false;
-        setTimeout(() => document.getElementById('col-req-name')?.focus(), 50);
-    });
-
-    right.append(pickerWrap, reqColBtn);
+    right.append(pickerWrap);
     toolbar.append(left, right);
+
+    renderTableGrid(container);
+}
+
+function renderTableGrid(container) {
+    container.textContent = '';
+    const uid = state.prefs.selectedUserId;
+    const orderedCols = getOrderedColumns();
+    const visibleCols = orderedCols.filter((c) => state.columns[c.key]?.visible !== false);
+    const openMrs = state.mrs.filter((m) => m.state === 'opened' && (state.prefs.showDrafts || !m.draft));
 
     // Table Grid Container (always snaps to 100% of available main-pane width)
     const scrollWrap = el('div', 'table-scroll-wrap');
@@ -1179,8 +1250,11 @@ function renderTable(toolbar, container) {
     headerRow.style.gridTemplateColumns = templateCols;
 
     visibleCols.forEach((col, colIdx) => {
-        const cell = el('div', 'mr-th');
+        const cell = el('div', 'mr-th is-reorderable');
+        cell.dataset.colKey = col.key;
+        cell.title = `Drag header to reorder ${col.label}`;
         cell.appendChild(el('span', 'mr-th-label', col.label));
+        attachHeaderReorder(cell, col, headerRow, container);
         // Only columns before the last visible column get a drag divider so right edge stays snapped to 100%
         if (colIdx < visibleCols.length - 1) {
             const handle = el('span', 'col-resize-handle');
@@ -1210,7 +1284,7 @@ function renderTable(toolbar, container) {
         staleBtn.textContent = `${state.staleExpanded ? '▾' : '▸'} ${stale.length} stale Merge ${stale.length === 1 ? 'Request' : 'Requests'} belonging to ${summary}`;
         staleBtn.addEventListener('click', () => {
             state.staleExpanded = !state.staleExpanded;
-            renderWorkspace();
+            renderTableGrid(container);
         });
         bodyWrap.appendChild(staleBtn);
 
@@ -1227,6 +1301,79 @@ function renderTable(toolbar, container) {
 
     scrollWrap.append(headerRow, bodyWrap);
     container.appendChild(scrollWrap);
+}
+
+function attachHeaderReorder(cell, col, headerRow, tableContainer) {
+    let startX = 0;
+    let pointerActive = false;
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearIndicators = () => {
+        headerRow.querySelectorAll('.mr-th').forEach((th) => {
+            th.classList.remove('is-header-dragging', 'drop-before', 'drop-after');
+        });
+    };
+
+    cell.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        if (e.target.closest('.col-resize-handle')) return;
+        pointerActive = true;
+        dragging = false;
+        targetKey = null;
+        startX = e.clientX;
+        cell.setPointerCapture(e.pointerId);
+    });
+
+    cell.addEventListener('pointermove', (e) => {
+        if (!pointerActive) return;
+        if (!dragging && Math.abs(e.clientX - startX) < 6) return;
+        if (!dragging) {
+            dragging = true;
+            cell.classList.add('is-header-dragging');
+            document.body.style.cursor = 'grabbing';
+        }
+
+        const headers = [...headerRow.querySelectorAll('.mr-th')];
+        headers.forEach((th) => th.classList.remove('drop-before', 'drop-after'));
+        targetKey = null;
+
+        for (const th of headers) {
+            if (th === cell) continue;
+            const rect = th.getBoundingClientRect();
+            if (e.clientX >= rect.left && e.clientX <= rect.right) {
+                targetKey = th.dataset.colKey;
+                placeAfter = e.clientX > rect.left + rect.width * 0.5;
+                th.classList.add(placeAfter ? 'drop-after' : 'drop-before');
+                break;
+            }
+        }
+    });
+
+    const finish = (e) => {
+        if (!pointerActive) return;
+        pointerActive = false;
+        try { cell.releasePointerCapture(e.pointerId); } catch {}
+        document.body.style.cursor = '';
+        const didDrag = dragging;
+        dragging = false;
+        clearIndicators();
+
+        if (didDrag && targetKey && targetKey !== col.key) {
+            if (moveColumnOrder(col.key, targetKey, placeAfter)) {
+                renderTableGrid(tableContainer);
+                const pop = document.getElementById('col-picker-popover');
+                const btn = document.getElementById('btn-columns-picker');
+                if (pop && !pop.hidden && btn) {
+                    renderColumnPicker(pop, tableContainer, btn);
+                }
+            }
+        }
+    };
+
+    cell.addEventListener('pointerup', finish);
+    cell.addEventListener('pointercancel', finish);
 }
 
 function attachColumnResizer(handle, colIdx, visibleCols, scrollWrap, headerRow) {
@@ -1280,33 +1427,59 @@ function attachColumnResizer(handle, colIdx, visibleCols, scrollWrap, headerRow)
         document.body.style.cursor = '';
         try { handle.releasePointerCapture(e.pointerId); } catch {}
         saveJson(COLUMNS_KEY, state.columns);
+        const pop = document.getElementById('col-picker-popover');
+        const btn = document.getElementById('btn-columns-picker');
+        const container = document.getElementById('table-surface');
+        if (pop && !pop.hidden && btn && container) {
+            renderColumnPicker(pop, container, btn);
+        }
     };
     handle.addEventListener('pointerup', end);
     handle.addEventListener('pointercancel', end);
 }
 
-function renderColumnPicker(pop) {
+function renderColumnPicker(pop, tableContainer, pickerBtn) {
     pop.textContent = '';
+    const orderedCols = getOrderedColumns();
+    const visibleCols = orderedCols.filter((c) => state.columns[c.key]?.visible !== false);
+    const visiblePcts = computeNormalizedColumnPercents(visibleCols);
+    const pctByKey = new Map(visibleCols.map((c, i) => [c.key, visiblePcts[i]]));
+
+    if (pickerBtn) {
+        pickerBtn.textContent = `Columns (${visibleCols.length}/${TABLE_COLUMNS.length})`;
+    }
+
+    const refreshTableKeepingPickerOpen = () => {
+        renderTableGrid(tableContainer);
+        renderColumnPicker(pop, tableContainer, pickerBtn);
+    };
+
     const head = el('div', 'pop-head');
     head.appendChild(el('strong', '', 'Table Columns'));
     const resetBtn = el('button', 'btn btn-ghost btn-xs', 'Reset');
     resetBtn.type = 'button';
-    resetBtn.addEventListener('click', () => {
+    resetBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
         state.columns = defaultColumnConfig();
         saveJson(COLUMNS_KEY, state.columns);
-        renderWorkspace();
-        showToast('Reset column widths and visibility to defaults', 'info');
+        refreshTableKeepingPickerOpen();
+        showToast('Reset column order, widths, and visibility to defaults', 'info');
     });
     head.appendChild(resetBtn);
     pop.appendChild(head);
 
-    const visibleCols = TABLE_COLUMNS.filter((c) => state.columns[c.key]?.visible !== false);
-    const visiblePcts = computeNormalizedColumnPercents(visibleCols);
-    const pctByKey = new Map(visibleCols.map((c, i) => [c.key, visiblePcts[i]]));
-
     const list = el('div', 'col-picker-list');
-    for (const col of TABLE_COLUMNS) {
-        const label = el('label', 'col-picker-row');
+    orderedCols.forEach((col, idx) => {
+        const row = el('div', 'col-picker-row');
+        row.dataset.colKey = col.key;
+
+        // Visible pointer drag grip (mouse + laptop touchscreen)
+        const grip = el('span', 'col-drag-grip');
+        grip.title = 'Drag to reorder column';
+        grip.innerHTML = `<svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3" r="1.2"/><circle cx="8.5" cy="3" r="1.2"/><circle cx="3.5" cy="7" r="1.2"/><circle cx="8.5" cy="7" r="1.2"/><circle cx="3.5" cy="11" r="1.2"/><circle cx="8.5" cy="11" r="1.2"/></svg>`;
+        attachPickerRowDrag(grip, row, col.key, list, refreshTableKeepingPickerOpen);
+
+        const toggleLabel = el('label', 'col-picker-toggle');
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         const isVis = state.columns[col.key]?.visible !== false;
@@ -1319,23 +1492,112 @@ function renderColumnPicker(pop) {
             }
             state.columns[col.key].visible = cb.checked;
             saveJson(COLUMNS_KEY, state.columns);
-            renderWorkspace();
+            refreshTableKeepingPickerOpen();
         });
-        const pctLabel = isVis ? `${Math.round(pctByKey.get(col.key) || 0)}%` : 'hidden';
-        label.append(cb, el('span', '', col.label), el('span', 'muted-xs mono-sm', pctLabel));
-        list.appendChild(label);
-    }
+        toggleLabel.append(cb, el('span', 'col-picker-name', col.label));
+
+        const pctLabel = el('span', 'muted-xs mono-sm col-picker-pct', isVis ? `${Math.round(pctByKey.get(col.key) || 0)}%` : 'hidden');
+
+        // Compact move-up / move-down buttons for effortless touchscreen & keyboard reordering
+        const moveWrap = el('div', 'col-move-controls');
+        const upBtn = el('button', 'col-move-btn');
+        upBtn.type = 'button';
+        upBtn.title = `Move ${col.label} up`;
+        upBtn.setAttribute('aria-label', `Move ${col.label} up`);
+        upBtn.disabled = idx === 0;
+        upBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>`;
+        upBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, -1)) {
+                refreshTableKeepingPickerOpen();
+            }
+        });
+
+        const downBtn = el('button', 'col-move-btn');
+        downBtn.type = 'button';
+        downBtn.title = `Move ${col.label} down`;
+        downBtn.setAttribute('aria-label', `Move ${col.label} down`);
+        downBtn.disabled = idx === orderedCols.length - 1;
+        downBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>`;
+        downBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, 1)) {
+                refreshTableKeepingPickerOpen();
+            }
+        });
+        moveWrap.append(upBtn, downBtn);
+
+        row.append(grip, toggleLabel, pctLabel, moveWrap);
+        list.appendChild(row);
+    });
     pop.appendChild(list);
 
     const foot = el('div', 'col-picker-foot');
-    const reqBtn = el('button', 'btn btn-secondary btn-xs', '+ Request a new column');
+    const reqBtn = el('button', 'btn btn-secondary btn-xs col-request-trigger', '+ Request a column');
+    reqBtn.id = 'btn-request-column-in-picker';
     reqBtn.type = 'button';
     reqBtn.addEventListener('click', () => {
         pop.hidden = true;
         document.getElementById('col-request-modal').hidden = false;
+        setTimeout(() => document.getElementById('col-req-name')?.focus(), 50);
     });
     foot.appendChild(reqBtn);
     pop.appendChild(foot);
+}
+
+function attachPickerRowDrag(grip, row, colKey, listEl, onReordered) {
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearMarkers = () => {
+        listEl.querySelectorAll('.col-picker-row').forEach((r) => {
+            r.classList.remove('is-row-dragging', 'drop-above', 'drop-below');
+        });
+    };
+
+    grip.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragging = true;
+        targetKey = null;
+        grip.setPointerCapture(e.pointerId);
+        row.classList.add('is-row-dragging');
+        document.body.style.cursor = 'grabbing';
+    });
+
+    grip.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const rows = [...listEl.querySelectorAll('.col-picker-row')];
+        rows.forEach((r) => r.classList.remove('drop-above', 'drop-below'));
+        targetKey = null;
+        for (const r of rows) {
+            if (r === row) continue;
+            const rect = r.getBoundingClientRect();
+            if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+                targetKey = r.dataset.colKey;
+                placeAfter = e.clientY > rect.top + rect.height * 0.5;
+                r.classList.add(placeAfter ? 'drop-below' : 'drop-above');
+                break;
+            }
+        }
+    });
+
+    const end = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.style.cursor = '';
+        try { grip.releasePointerCapture(e.pointerId); } catch {}
+        clearMarkers();
+        if (targetKey && targetKey !== colKey) {
+            if (moveColumnOrder(colKey, targetKey, placeAfter)) {
+                onReordered();
+            }
+        }
+    };
+
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
 }
 
 function buildTableRow(mr, visibleCols, templateCols, uid) {
