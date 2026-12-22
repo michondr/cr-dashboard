@@ -1,0 +1,434 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Tests\Integration;
+
+use App\Config\AppConfig;
+use App\Config\RuntimeConfig;
+use App\Config\SecretCipher;
+use App\Config\SettingsStore;
+use App\Controller\LeaderboardController;
+use App\Controller\ReviewActionController;
+use App\Metrics\LeaderboardCalculator;
+use App\Metrics\MetricCalculator;
+use App\ReadModel\ApiBuilder;
+use App\ReadModel\DbalDatasetRepository;
+use App\ReadModel\KanbanClassifier;
+use App\Review\Application\Sync\Synchronizer;
+use App\Review\Infrastructure\GitLab\GitLabHealthService;
+use App\Review\Infrastructure\GitLab\GitLabReviewActionClientInterface;
+use App\Review\Infrastructure\Persistence\DbalApprovalRepository;
+use App\Review\Infrastructure\Persistence\DbalCommitRepository;
+use App\Review\Infrastructure\Persistence\DbalDiscussionRepository;
+use App\Review\Infrastructure\Persistence\DbalMergeRequestRepository;
+use App\Review\Infrastructure\Persistence\DbalPipelineRepository;
+use App\Review\Infrastructure\Persistence\DbalProjectRepository;
+use App\Review\Infrastructure\Persistence\DbalUserRepository;
+use App\Review\Infrastructure\Persistence\StandupClearStore;
+use App\Review\Infrastructure\Persistence\UserReviewStateStore;
+use App\Shared\Infrastructure\Persistence\ConnectionFactory;
+use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\SyncStateStore;
+use App\Tests\Support\FakeGitLabClient;
+use App\Tests\Support\FakeHub;
+use App\Tests\Support\TestAppConfig;
+use App\Tests\Support\TestSchema;
+use Doctrine\DBAL\Connection;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\HttpFoundation\Request;
+
+use function gmdate;
+use function is_file;
+use function is_string;
+use function json_decode;
+use function json_encode;
+use function random_int;
+use function time;
+use function unlink;
+
+use const DATE_ATOM;
+
+final class Phase3ApiTest extends TestCase
+{
+    private const DAY = 86400;
+
+    private string $dbPath = '';
+    private AppConfig $config;
+    private Connection $connection;
+    private FakeHub $hub;
+    private UserReviewStateStore $reviewStates;
+    private StandupClearStore $standupClears;
+    private ApiBuilder $apiBuilder;
+
+    protected function setUp(): void
+    {
+        $this->dbPath = 'var/test-phase3-' . time() . '-' . random_int(1000, 9999) . '.sqlite';
+        $this->config = TestAppConfig::create($this->dbPath);
+        TestSchema::migrate($this->config);
+        $this->connection = (new ConnectionFactory($this->config))->create();
+        $this->hub = new FakeHub();
+        $this->reviewStates = new UserReviewStateStore($this->connection);
+        $this->standupClears = new StandupClearStore($this->connection);
+
+        $datasetRepo = new DbalDatasetRepository($this->connection);
+        $this->apiBuilder = new ApiBuilder(
+            $datasetRepo,
+            new MetricCalculator(),
+            $this->config,
+            new SyncStateStore($this->connection),
+            null,
+            $this->reviewStates,
+            $this->standupClears,
+            new KanbanClassifier(),
+        );
+    }
+
+    public function testSyncTracksHeadShaAndDetectsReturnedAfterChangesOnNextPush(): void
+    {
+        $now = time();
+        $fakeGitLab = new FakeGitLabClient();
+        $fakeGitLab->projects = [
+            ['id' => 1, 'path_with_namespace' => 'group/app', 'name' => 'App', 'avatar_url' => null],
+        ];
+        $mrPayload = [
+            'id' => 501,
+            'iid' => 51,
+            'project_id' => 1,
+            'title' => 'REC-501 - Refactor auth',
+            'description' => 'desc',
+            'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice', 'avatar_url' => null],
+            'state' => 'opened',
+            'draft' => false,
+            'created_at' => gmdate(DATE_ATOM, $now - (2 * self::DAY)),
+            'updated_at' => gmdate(DATE_ATOM, $now - 3600),
+            'web_url' => 'https://gitlab.example/group/app/-/merge_requests/51',
+            'diff_refs' => ['head_sha' => 'sha_initial'],
+            'reviewers' => [
+                ['id' => 2, 'name' => 'Bob', 'username' => 'bob', 'avatar_url' => null, 'state' => 'requested_changes'],
+            ],
+        ];
+        $fakeGitLab->mergeRequests['opened'] = [$mrPayload];
+        $fakeGitLab->mergeRequests['merged'] = [];
+        $fakeGitLab->commitsByIid[51] = [
+            ['id' => 'sha_initial', 'title' => 'Initial commit', 'committed_date' => gmdate(DATE_ATOM, $now - 7200)],
+        ];
+
+        $sync = $this->createSynchronizer($fakeGitLab);
+        $sync->full($now - 1800);
+
+        // Before author pushes a new commit: Bob sees MR 501 in Rejected
+        $kanbanBefore = $this->apiBuilder->buildKanban(2, $now - 1700);
+        self::assertCount(1, $kanbanBefore['rejected']);
+        self::assertSame(501, $kanbanBefore['rejected'][0]['id']);
+        self::assertCount(0, $kanbanBefore['needs_review']);
+
+        // Author pushes a new commit (head_sha changes to sha_after_fix)
+        $mrPayload['diff_refs'] = ['head_sha' => 'sha_after_fix'];
+        $mrPayload['updated_at'] = gmdate(DATE_ATOM, $now - 60);
+        $fakeGitLab->mergeRequests['opened'] = [$mrPayload];
+        $fakeGitLab->commitsByIid[51] = [
+            ['id' => 'sha_initial', 'title' => 'Initial commit', 'committed_date' => gmdate(DATE_ATOM, $now - 7200)],
+            ['id' => 'sha_after_fix', 'title' => 'Address feedback', 'committed_date' => gmdate(DATE_ATOM, $now - 60)],
+        ];
+
+        $sync->full($now);
+
+        // After push: MR 501 moves to Needs my review with returned_after_changes = true!
+        $kanbanAfter = $this->apiBuilder->buildKanban(2, $now);
+        self::assertCount(0, $kanbanAfter['rejected']);
+        self::assertCount(1, $kanbanAfter['needs_review']);
+        self::assertSame(501, $kanbanAfter['needs_review'][0]['id']);
+        self::assertTrue($kanbanAfter['needs_review'][0]['returned_after_changes']);
+        self::assertSame('sha_after_fix', $kanbanAfter['needs_review'][0]['head_sha']);
+    }
+
+    public function testStandupClearAndReviewActionEndpointsHandlePatVpnAndPrecedence(): void
+    {
+        $now = time();
+        $this->seedBasicUsersAndMrs($now);
+
+        // Fake review action client with configurable responses
+        $fakeActionClient = new class implements GitLabReviewActionClientInterface {
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $verifyResponse = [
+                'status' => 200,
+                'body' => '{"id":2,"name":"Bob","username":"bob"}',
+                'seconds' => 0.01,
+            ];
+
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $approveResponse = ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $requestChangesResponse = ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+
+            public function verifyPersonalUser(string $personalToken): array
+            {
+                return $this->verifyResponse;
+            }
+
+            public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return $this->approveResponse;
+            }
+
+            public function requestChangesMergeRequest(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                string $note = '',
+            ): array {
+                return $this->requestChangesResponse;
+            }
+        };
+
+        $controller = $this->createReviewActionController($fakeActionClient);
+
+        // 1. Missing X-GitLab-Token returns 401 guidance (not VPN down)
+        $noPatResp = $controller->approve(601, Request::create('/api/mrs/601/approve', 'POST'));
+        self::assertSame(401, $noPatResp->getStatusCode());
+        $noPatBody = $this->decodeResponse($noPatResp->getContent());
+        self::assertTrue($noPatBody['auth_error']);
+        self::assertFalse($noPatBody['vpn_down']);
+
+        // 2. Invalid PAT (GitLab 401) returns 401 auth_error, NEVER vpn_down
+        $fakeActionClient->verifyResponse = [
+            'status' => 401,
+            'body' => '{"message":"401 Unauthorized"}',
+            'seconds' => 0.01,
+        ];
+        $badPatReq = Request::create('/api/mrs/601/approve', 'POST');
+        $badPatReq->headers->set('X-GitLab-Token', 'glpat-bad');
+        $badPatResp = $controller->approve(601, $badPatReq);
+        self::assertSame(401, $badPatResp->getStatusCode());
+        $badPatBody = $this->decodeResponse($badPatResp->getContent());
+        self::assertTrue($badPatBody['auth_error']);
+        self::assertFalse($badPatBody['vpn_down']);
+
+        // 3. Network timeout (status 0) classifies as VPN-down (503) and publishes health event
+        $fakeActionClient->verifyResponse = ['status' => 0, 'body' => 'Connection timed out', 'seconds' => 5.0];
+        $vpnReq = Request::create('/api/mrs/601/approve', 'POST');
+        $vpnReq->headers->set('X-GitLab-Token', 'glpat-valid');
+        $vpnResp = $controller->approve(601, $vpnReq);
+        self::assertSame(503, $vpnResp->getStatusCode());
+        $vpnBody = $this->decodeResponse($vpnResp->getContent());
+        self::assertTrue($vpnBody['vpn_down']);
+        self::assertNotEmpty($this->hub->published);
+
+        // 4. Successful Approve on MR 601 (with open discussion from Bob) -> Approved (Standup)!
+        $fakeActionClient->verifyResponse = [
+            'status' => 200,
+            'body' => '{"id":2,"name":"Bob","username":"bob"}',
+            'seconds' => 0.01,
+        ];
+        $okReq = Request::create('/api/mrs/601/approve', 'POST');
+        $okReq->headers->set('X-GitLab-Token', 'glpat-secret-never-stored');
+        $okResp = $controller->approve(601, $okReq);
+        self::assertSame(200, $okResp->getStatusCode());
+        $okBody = $this->decodeResponse($okResp->getContent());
+        self::assertTrue($okBody['ok']);
+        self::assertIsArray($okBody['kanban']);
+        $approvedStandup = $okBody['kanban']['approved_standup'];
+        self::assertIsArray($approvedStandup);
+        $approvedIds = [];
+        foreach ($approvedStandup as $item) {
+            self::assertIsArray($item);
+            $approvedIds[] = $item['id'];
+        }
+        // Both MR 601 (open, approved with open discussion) and MR 602 (merged) are in Standup!
+        self::assertContains(601, $approvedIds);
+        self::assertContains(602, $approvedIds);
+
+        // Ensure personal PAT was NEVER stored in app_settings
+        $storedSettings = $this->connection->fetchAllAssociative('SELECT setting_value FROM app_settings');
+        foreach ($storedSettings as $row) {
+            $val = is_string($row['setting_value'] ?? null) ? $row['setting_value'] : '';
+            self::assertStringNotContainsString('glpat-secret-never-stored', $val);
+        }
+
+        // 5. Request changes on MR 603 -> moves to Rejected
+        $rcBodyJson = (string) json_encode(['note' => 'Please add tests']);
+        $rcReq = Request::create('/api/mrs/603/request-changes', 'POST', [], [], [], [], $rcBodyJson);
+        $rcReq->headers->set('X-GitLab-Token', 'glpat-secret-never-stored');
+        $rcResp = $controller->requestChanges(603, $rcReq);
+        self::assertSame(200, $rcResp->getStatusCode());
+        $rcBody = $this->decodeResponse($rcResp->getContent());
+        self::assertTrue($rcBody['ok']);
+        self::assertIsArray($rcBody['kanban']);
+        $rejectedList = $rcBody['kanban']['rejected'];
+        self::assertIsArray($rejectedList);
+        self::assertCount(1, $rejectedList);
+        self::assertIsArray($rejectedList[0]);
+        self::assertSame(603, $rejectedList[0]['id']);
+
+        // 6. POST /api/standup/clear empties Approved (Standup) (both open 601 and merged 602)
+        $clearJson = (string) json_encode(['user_id' => 2]);
+        $clearReq = Request::create('/api/standup/clear', 'POST', [], [], [], [], $clearJson);
+        $clearResp = $controller->clearStandup($clearReq);
+        self::assertSame(200, $clearResp->getStatusCode());
+        $clearBody = $this->decodeResponse($clearResp->getContent());
+        self::assertTrue($clearBody['ok']);
+        self::assertSame(2, $clearBody['cleared_count']);
+        self::assertIsArray($clearBody['kanban']);
+        $standupAfterClear = $clearBody['kanban']['approved_standup'];
+        self::assertIsArray($standupAfterClear);
+        self::assertCount(0, $standupAfterClear);
+
+        // 7. GET /api/leaderboard returns 7 directional + 3 neutral metrics in median mode
+        $lbController = new LeaderboardController(
+            new DbalDatasetRepository($this->connection),
+            new LeaderboardCalculator(),
+        );
+        $lbResp = $lbController->index(Request::create('/api/leaderboard?mode=median', 'GET'));
+        self::assertSame(200, $lbResp->getStatusCode());
+        $lbBody = $this->decodeResponse($lbResp->getContent());
+        self::assertSame('median', $lbBody['mode']);
+        $directional = $lbBody['directional'];
+        $neutral = $lbBody['neutral'];
+        self::assertIsArray($directional);
+        self::assertIsArray($neutral);
+        self::assertCount(7, $directional);
+        self::assertCount(3, $neutral);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->connection->close();
+        foreach ([$this->dbPath, $this->dbPath . '-wal', $this->dbPath . '-shm'] as $file) {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+    }
+
+    private function seedBasicUsersAndMrs(int $now): void
+    {
+        $this->connection->executeStatement(
+            'INSERT INTO users (id, name, username, avatar_url, mr_count) VALUES (1, ?, ?, NULL, 5)',
+            ['Alice', 'alice'],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO users (id, name, username, avatar_url, mr_count) VALUES (2, ?, ?, NULL, 8)',
+            ['Bob', 'bob'],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO projects (id, path_with_namespace, name, avatar_url) VALUES (1, ?, ?, NULL)',
+            ['group/app', 'App'],
+        );
+
+        // MR 601: open, authored by Alice, has unresolved discussion from Bob
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (601, 61, 1, ?, ?, 1, ?, 0, ?, NULL, NULL, ?, ?, ?)',
+            [
+                'REC-601 - Open with discussion',
+                'desc',
+                'opened',
+                SqliteDateTime::toStorage($now - (2 * self::DAY)),
+                SqliteDateTime::toStorage($now - 3600),
+                'https://gitlab.example/mr/61',
+                'sha_601',
+            ],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO discussions (merge_request_id, user_id, created_at, resolved) VALUES (601, 2, ?, 0)',
+            [SqliteDateTime::toStorage($now - 3600)],
+        );
+
+        // MR 602: already merged, approved earlier by Bob (Standup retention!)
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (602, 62, 1, ?, ?, 1, ?, 0, ?, ?, NULL, ?, ?, ?)',
+            [
+                'REC-602 - Already merged standup MR',
+                'desc',
+                'merged',
+                SqliteDateTime::toStorage($now - (3 * self::DAY)),
+                SqliteDateTime::toStorage($now - 1800),
+                SqliteDateTime::toStorage($now - 1800),
+                'https://gitlab.example/mr/62',
+                'sha_602',
+            ],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (602, 2, ?)',
+            [SqliteDateTime::toStorage($now - 3600)],
+        );
+
+        // MR 603: open, untouched by Bob
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (603, 63, 1, ?, ?, 1, ?, 0, ?, NULL, NULL, ?, ?, ?)',
+            [
+                'REC-603 - Needs review',
+                'desc',
+                'opened',
+                SqliteDateTime::toStorage($now - self::DAY),
+                SqliteDateTime::toStorage($now - 3600),
+                'https://gitlab.example/mr/63',
+                'sha_603',
+            ],
+        );
+    }
+
+    private function createSynchronizer(FakeGitLabClient $client): Synchronizer
+    {
+        return new Synchronizer(
+            $client,
+            new DbalMergeRequestRepository($this->connection),
+            new DbalUserRepository($this->connection),
+            new DbalProjectRepository($this->connection),
+            new DbalApprovalRepository($this->connection),
+            new DbalDiscussionRepository($this->connection),
+            new DbalCommitRepository($this->connection),
+            new DbalPipelineRepository($this->connection),
+            new SyncStateStore($this->connection),
+            $this->connection,
+            $this->config,
+            null,
+            $this->reviewStates,
+        );
+    }
+
+    private function createReviewActionController(
+        GitLabReviewActionClientInterface $actionClient,
+    ): ReviewActionController {
+        $settingsStore = new SettingsStore($this->connection);
+        $runtimeConfig = new RuntimeConfig($this->config, $settingsStore, new SecretCipher('test-secret'));
+        $healthService = new GitLabHealthService(new FakeGitLabClient(), $runtimeConfig, $settingsStore, $this->hub);
+
+        return new ReviewActionController(
+            $this->apiBuilder,
+            new DbalMergeRequestRepository($this->connection),
+            new DbalUserRepository($this->connection),
+            new DbalDatasetRepository($this->connection),
+            new KanbanClassifier(),
+            $this->reviewStates,
+            $this->standupClears,
+            $actionClient,
+            $healthService,
+            $this->connection,
+            $this->hub,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodeResponse(false|string $content): array
+    {
+        self::assertIsString($content);
+        $decoded = json_decode($content, true);
+        self::assertIsArray($decoded);
+        /** @var array<string, mixed> $decoded */
+
+        return $decoded;
+    }
+}

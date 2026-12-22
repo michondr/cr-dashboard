@@ -93,7 +93,9 @@ test('dashboard renders MRs, stale link and metric cells without console errors'
     const titles = await page.locator('.col-title a').allTextContents();
     expect(titles.every((t) => !/^[A-Z][A-Z0-9]+-\d+/.test(t))).toBe(true);
 
-    // All ten metric cells render, filling the 5×2 grid exactly.
+    // Switch right sidebar to Graphs tab and verify all ten metric cells render.
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
+    await page.waitForSelector('.cell canvas');
     expect(await page.locator('.cell').count()).toBe(10);
     expect(await page.locator('.cell', { hasText: 'Discussions started' }).count()).toBe(1);
 
@@ -114,7 +116,7 @@ test('dashboard renders MRs, stale link and metric cells without console errors'
     expect(userOptions[1]).toContain('John Roe');
 
     // Mean/median segmented toggle re-renders without errors.
-    await page.locator('.seg-control .seg-option', { hasText: 'median' }).first().click();
+    await page.locator('#agg-mode-switch [data-agg="median"]').click();
     expect(await page.locator('.cell').count()).toBe(10);
 
     expect(errors).toEqual([]);
@@ -471,6 +473,7 @@ test('chart x-axis labels show dates, not bogus year numbers', async ({ page }) 
     });
 
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -492,6 +495,7 @@ test('chart x-axis labels show dates, not bogus year numbers', async ({ page }) 
 
 test('chart cells mark each line with an avatar on its last point', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -512,6 +516,7 @@ test('chart cells mark each line with an avatar on its last point', async ({ pag
 
 test('hovering a chart shows a toolbar with each avatar and its value at that time', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -548,6 +553,7 @@ test('hovering a chart shows a toolbar with each avatar and its value at that ti
 
 test('cell headers show the latest team-level value and update with the mean/median toggle', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
     // Coverage % is a "values" kind metric; its header shows the team-level
@@ -574,6 +580,7 @@ test('cell headers show the latest team-level value and update with the mean/med
 
 test('the mean/median segmented control highlights the active mode and applies to every chart', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
     const review = page.locator('.cell', { hasText: 'Time to review' }).first();
@@ -607,6 +614,7 @@ test('the mean/median segmented control highlights the active mode and applies t
 
 test('a poll with unchanged data skips the rebuild', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -638,6 +646,7 @@ test('a poll with unchanged data skips the rebuild', async ({ page }) => {
 
 test('drag-zooming one chart applies the same x-range to every chart, and double-click resets all', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -680,6 +689,7 @@ test('drag-zooming one chart applies the same x-range to every chart, and double
 
 test('a user keeps the same color across every chart they appear in', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -691,6 +701,7 @@ test('a user keeps the same color across every chart they appear in', async ({ p
     // both.
     async function borderColorFor(cellTitle, personName) {
         const cell = page.locator('.cell', { hasText: cellTitle }).first();
+        await cell.scrollIntoViewIfNeeded();
         const box = await cell.locator('.chart-wrap').boundingBox();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.waitForTimeout(200);
@@ -748,24 +759,24 @@ test('on a phone the MR table scrolls as one unit and row borders span every col
 test('on a phone the metrics stack one per row and scroll vertically', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
-    const panel = page.locator('.stats-panel');
-    const dims = await panel.evaluate((el) => ({
+    const body = page.locator('#sidebar-body');
+    const panel = page.locator('#stats-panel');
+    const dims = await body.evaluate((el) => ({
         overflowY: getComputedStyle(el).overflowY,
         scrollable: el.scrollHeight > el.clientHeight,
-        cols: getComputedStyle(el).gridTemplateColumns,
     }));
     expect(dims.overflowY).toBe('auto');
     expect(dims.scrollable).toBe(true);
-    expect(dims.cols.split(' ').length).toBe(1);
 
     // Every metric cell spans the full panel width (one per line).
     const widths = await panel.locator('.cell').evaluateAll((cells) =>
         cells.map((cell) => Math.round(cell.getBoundingClientRect().width))
     );
     expect(widths.length).toBeGreaterThanOrEqual(9);
-    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(2);
     expect(widths[0]).toBeGreaterThan(300);
 
     // The charts still render.
@@ -774,6 +785,7 @@ test('on a phone the metrics stack one per row and scroll vertically', async ({ 
 
 test('tap support on touch: chart tooltip, tip-icon, and description toggles show and dismiss on tap-outside', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -845,32 +857,22 @@ test('tap support on touch: chart tooltip, tip-icon, and description toggles sho
     }
 });
 
-test('clicking a cell title expands it to focus mode; clicking again or Escape collapses it', async ({ page }) => {
+test('clicking a stacked graph cell title expands its height; clicking again or Escape collapses it', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
-    const panel = page.locator('#stats-panel');
-    const panelWidth = await panel.evaluate((el) => el.clientWidth);
-
     const coverage = page.locator('.cell', { hasText: 'Coverage %' }).first();
     const beforeBox = await coverage.boundingBox();
-    expect(beforeBox.width).toBeLessThan(panelWidth * 0.5);
 
     await coverage.locator('.cell-title').click();
     await page.waitForTimeout(200);
 
-    // Only one cell is focused, and it now spans (close to) the full panel
-    // width and is markedly taller than before.
     expect(await page.locator('.cell.focused').count()).toBe(1);
     await expect(coverage).toHaveClass(/focused/);
     const afterBox = await coverage.boundingBox();
-    expect(afterBox.width).toBeGreaterThan(panelWidth * 0.8);
-    expect(afterBox.height).toBeGreaterThan(beforeBox.height * 1.5);
-
-    // The chart resized along with the cell (canvas grew).
-    const canvasWidth = await coverage.locator('canvas').first().evaluate((c) => c.getBoundingClientRect().width);
-    expect(canvasWidth).toBeGreaterThan(beforeBox.width);
+    expect(afterBox.height).toBeGreaterThan(beforeBox.height * 1.4);
 
     // Focusing a different cell moves the focus (only one at a time).
     const firstResponse = page.locator('.cell', { hasText: 'First response time' }).first();
@@ -892,40 +894,182 @@ test('clicking a cell title expands it to focus mode; clicking again or Escape c
     await expect(coverage).not.toHaveClass(/focused/);
 });
 
-test('the "Hide graphs" button collapses the stats panel and persists across reloads', async ({ page }) => {
+test('Phase 3: Collapsible & pointer-resizable right sidebar persists and keeps MR table snapped to 100%', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/');
-    await page.waitForSelector('.cell canvas');
+    await page.waitForSelector('#mr-list > .mr-row');
 
-    const toggle = page.locator('#stats-toggle');
-    const panel = page.locator('#stats-panel');
-    const layout = page.locator('.layout');
+    const toggle = page.locator('#btn-sidebar-toggle');
+    const sidebar = page.locator('#right-sidebar');
+    const resizer = page.locator('#sidebar-resizer');
 
-    // The panel starts visible and the button offers to hide it.
-    await expect(panel).toBeVisible();
-    await expect(toggle).toHaveText('Hide graphs');
-    await expect(layout).not.toHaveClass(/stats-collapsed/);
+    const assertTableSnaps100 = async () => {
+        const snap = await page.evaluate(() => {
+            const panel = document.querySelector('#table-surface').getBoundingClientRect().width;
+            const header = document.querySelector('#mr-header').getBoundingClientRect().width;
+            const row = document.querySelector('#mr-list > .mr-row').getBoundingClientRect().width;
+            return { panel, header, row };
+        });
+        expect(Math.abs(snap.header - snap.panel)).toBeLessThanOrEqual(2);
+        expect(Math.abs(snap.row - snap.panel)).toBeLessThanOrEqual(2);
+    };
 
-    // Collapsing hides the panel, flips the button, and lets the MR list grow.
-    await toggle.click();
-    await expect(panel).toBeHidden();
-    await expect(toggle).toHaveText('Show graphs');
-    await expect(layout).toHaveClass(/stats-collapsed/);
-    const mrPanelHeight = await page.locator('.mr-panel').evaluate((el) => el.getBoundingClientRect().height);
-    expect(mrPanelHeight).toBeGreaterThan(600);
+    await expect(sidebar).toBeVisible();
+    await expect(toggle).toHaveText('Hide sidebar');
+    await assertTableSnaps100();
 
-    // The collapsed state is persisted, so a reload keeps the panel hidden.
+    // Pointer-drag resizer left to widen sidebar from ~390px to ~520px
+    const rBox = await resizer.boundingBox();
+    const initialW = (await sidebar.boundingBox()).width;
+    await page.mouse.move(rBox.x + rBox.width / 2, rBox.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(rBox.x - 130, rBox.y + 100, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+
+    const resizedW = (await sidebar.boundingBox()).width;
+    expect(resizedW).toBeGreaterThan(initialW + 80);
+    await assertTableSnaps100();
+
+    // Reload preserves resized sidebar width
     await page.reload();
     await page.waitForSelector('#mr-list > .mr-row');
-    await expect(panel).toBeHidden();
-    await expect(toggle).toHaveText('Show graphs');
+    const reloadedW = (await sidebar.boundingBox()).width;
+    expect(Math.abs(reloadedW - resizedW)).toBeLessThanOrEqual(4);
+    await assertTableSnaps100();
 
-    // Expanding restores the panel and the charts re-render.
+    // Collapsing hides sidebar & snaps MR table to full 100% viewport width
     await toggle.click();
-    await expect(panel).toBeVisible();
-    await expect(toggle).toHaveText('Hide graphs');
-    await expect(layout).not.toHaveClass(/stats-collapsed/);
+    await expect(sidebar).toBeHidden();
+    await expect(toggle).toHaveText('Show sidebar');
+    const fullTableW = await page.locator('#table-surface').evaluate((el) => el.getBoundingClientRect().width);
+    expect(fullTableW).toBeGreaterThan(1400);
+    await assertTableSnaps100();
+
+    // Reload preserves collapsed state
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(sidebar).toBeHidden();
+    await expect(toggle).toHaveText('Show sidebar');
+
+    // Re-expanding restores sidebar and keeps table snapped to 100%
+    await toggle.click();
+    await expect(sidebar).toBeVisible();
+    await expect(toggle).toHaveText('Hide sidebar');
+    await assertTableSnaps100();
+});
+
+test('Phase 3: Leaderboard renders 7 directional + separated 3 neutral metrics and shares Mean|Median with stacked Graphs', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.lb-card');
+
+    // 7 directional metrics + 3 separated neutral metrics
+    const directionalCards = page.locator('.lb-section-directional .lb-card');
+    const neutralCards = page.locator('.lb-section-neutral .lb-card');
+    await expect(directionalCards).toHaveCount(7);
+    await expect(neutralCards).toHaveCount(3);
+
+    const dirKeys = await directionalCards.evaluateAll((els) => els.map((e) => e.dataset.metricKey));
+    expect(dirKeys).toEqual([
+        'coverage',
+        'time_to_review',
+        'stale_count',
+        'time_to_first_approve',
+        'time_to_merge',
+        'first_response_time',
+        'merged_count',
+    ]);
+    const neuKeys = await neutralCards.evaluateAll((els) => els.map((e) => e.dataset.metricKey));
+    expect(neuKeys).toEqual(['approvals_given', 'discussions_started', 'mr_size']);
+
+    // Check Mean vs Median updates Leaderboard values (#1 in time_to_review flips from John Roe to Jane Doe!)
+    const ttrCard = page.locator('.lb-card[data-metric-key="time_to_review"]');
+    await expect(ttrCard.locator('.lb-row').first()).toContainText('John Roe');
+
+    await page.locator('#agg-mode-switch [data-agg="median"]').click();
+    await expect(ttrCard.locator('.lb-row').first()).toContainText('Jane Doe');
+
+    // Switch to Graphs tab -> all 10 stacked uPlot charts render and reflect median mode
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
-    expect(await page.locator('.cell').count()).toBe(10);
+    await expect(page.locator('#stats-panel .cell')).toHaveCount(10);
+    await expect(page.locator('#agg-mode-switch [data-agg="median"]')).toHaveClass(/active/);
+});
+
+test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Drafts toggle, Approval precedence, Merged Standup + Clear approved, and inline actions', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-section');
+
+    // 1. Table view highlights Returned-after-changes MR 207 with badge and row emphasis
+    const returnedTableRow = page.locator('.mr-row[data-mr-id="207"]');
+    await expect(returnedTableRow).toHaveClass(/is-returned-row/);
+    await expect(returnedTableRow.locator('.status-returned')).toContainText('returned (+2)');
+
+    // 2. Switch to Kanban view and verify persistence across reload
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+    await expect(page.locator('#table-surface')).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+
+    // 3. Owner-locked left-to-right column order: Rejected -> Needs my review -> Approved (Standup)
+    const cols = page.locator('#kanban-grid .kanban-col');
+    await expect(cols).toHaveCount(3);
+    const colOrder = await cols.evaluateAll((els) => els.map((e) => e.dataset.col));
+    expect(colOrder).toEqual(['rejected', 'needs_review', 'approved']);
+
+    const colBoxes = await cols.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().x));
+    expect(colBoxes[0]).toBeLessThan(colBoxes[1]);
+    expect(colBoxes[1]).toBeLessThan(colBoxes[2]);
+
+    // 4. Rejected (left) contains MR 211
+    const colRejected = page.locator('.kanban-col[data-col="rejected"]');
+    await expect(colRejected.locator('.k-card[data-mr-id="211"]')).toHaveCount(1);
+
+    // 5. Needs my review (middle): Returned MR 207 is pinned strictly FIRST above untouched MRs
+    const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
+    const needsCards = colNeeds.locator('.k-card');
+    const firstNeedsId = await needsCards.first().getAttribute('data-mr-id');
+    expect(firstNeedsId).toBe('207');
+    await expect(needsCards.first().locator('.pill-returned')).toContainText('Returned after changes');
+
+    // 6. Drafts toggle in Needs my review column header hides & restores Draft MR 212
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
+    await page.locator('#btn-kanban-drafts-toggle').click();
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(0);
+    await page.locator('#btn-kanban-drafts-toggle').click();
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
+
+    // 7. Approved (Standup) (right):
+    //    - MR 204 (approved by user 2 WITH 1 unresolved discussion -> approval takes precedence!)
+    //    - MR 213 (already MERGED -> retained for standup with Merged badge!)
+    const colApproved = page.locator('.kanban-col[data-col="approved"]');
+    await expect(colApproved.locator('.k-card[data-mr-id="204"]')).toHaveCount(1);
+    await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-purple')).toContainText('Approved');
+    await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(1);
+    await expect(colApproved.locator('.k-card[data-mr-id="213"] .pill-merged')).toContainText('Merged');
+
+    // 8. Clear approved empties Approved (Standup) (including merged MR 213) and persists across reload
+    await page.locator('#btn-clear-approved').click();
+    await expect(colApproved.locator('.k-card')).toHaveCount(0);
+    await page.reload();
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card')).toHaveCount(0);
+
+    // 9. Inline Approve on MR 207 with Personal PAT moves it into Approved (Standup) live
+    await page.evaluate(() => {
+        window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
+    });
+    const card207 = page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]');
+    await card207.locator('.k-action-approve').click();
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1);
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
+
+    // Reset fixture state so subsequent tests start clean
+    await request.post('/__test/state', { data: { resetPhase3: true } });
 });
 
 test('Phase 2: Darcula default theme loads and Gaussian sliders re-theme live and persist', async ({ page }) => {

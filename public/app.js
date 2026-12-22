@@ -1,6 +1,21 @@
 import { getMode, setMode, MODE_MEAN, MODE_MEDIAN } from './toggle.js';
 import { renderMarkdown } from './markdown.js';
-import { Phase2UiController, showToast } from './settings-ui.js';
+import { Phase2UiController, showToast, loadPersonalPat } from './settings-ui.js';
+import {
+    VIEW_TABLE,
+    VIEW_KANBAN,
+    loadWorkspaceView,
+    saveWorkspaceView,
+    renderKanbanBoard,
+} from './kanban.js';
+import {
+    SIDEBAR_TAB_LEADERBOARD,
+    SIDEBAR_TAB_GRAPHS,
+    clampSidebarWidth,
+    loadSidebarState,
+    saveSidebarState,
+    renderLeaderboard,
+} from './sidebar.js';
 
 const REFRESH_MS = 60_000;
 
@@ -29,7 +44,6 @@ const TABLE_COLUMNS = [
 // and draft setting back even after closing the tab.
 const USER_COOKIE = 'cr-user';
 const HIDE_DRAFTS_COOKIE = 'cr-hide-drafts';
-const STATS_COLLAPSED_COOKIE = 'cr-stats-collapsed';
 const COOKIE_MAX_AGE = 'max-age=31536000; path=/; samesite=lax';
 
 function cookieValue(name) {
@@ -180,7 +194,9 @@ let state = {
     bucket: 'day',
     userId: readUserId(),
     hideDrafts: readHideDrafts(),
-    statsCollapsed: readStatsCollapsed(),
+    view: loadWorkspaceView(),
+    sidebar: loadSidebarState(),
+    showAuthoredStrip: false,
     focusedMetricKey: null,
     refreshIntervalSeconds: readRefreshInterval(),
     refreshDeadline: null,
@@ -191,6 +207,8 @@ let state = {
     columns: loadColumnConfig(),
 };
 let usersById = new Map();
+let leaderboardData = null;
+let busyMrIds = new Set();
 let sseErrorStreak = 0;
 let phase2Ui = null;
 
@@ -582,25 +600,326 @@ function saveHideDrafts(hidden) {
     setCookie(HIDE_DRAFTS_COOKIE, hidden ? '1' : '0');
 }
 
-function readStatsCollapsed() {
-    return cookieValue(STATS_COLLAPSED_COOKIE) === '1';
+function syncAggModeSwitch() {
+    const mode = getMode();
+    document.querySelectorAll('#agg-mode-switch .seg-option').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.agg === mode);
+    });
 }
 
-function saveStatsCollapsed(collapsed) {
-    setCookie(STATS_COLLAPSED_COOKIE, collapsed ? '1' : '0');
-}
+function applyWorkspaceView() {
+    document.querySelectorAll('#view-switch .seg-option').forEach((btn) => {
+        const active = btn.dataset.view === state.view;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+    });
 
-// Collapses (or restores) the statistics graphs panel. Toggling a class on the
-// layout lets CSS hide the panel and grow the MR list to fill the freed space;
-// the button label flips to tell the user what the next click does.
-function applyStatsCollapsed() {
-    const layout = document.querySelector('.layout');
-    if (layout) {
-        layout.classList.toggle('stats-collapsed', state.statsCollapsed);
+    const tableEl = document.getElementById('table-surface');
+    const kanbanEl = document.getElementById('kanban-surface');
+    if (tableEl) {
+        tableEl.hidden = state.view !== VIEW_TABLE;
     }
-    const toggle = document.getElementById('stats-toggle');
+    if (kanbanEl) {
+        kanbanEl.hidden = state.view !== VIEW_KANBAN;
+    }
+
+    if (state.view === VIEW_KANBAN && chartData) {
+        renderKanban();
+    } else if (state.view === VIEW_TABLE) {
+        applyCurrentColumnTemplate();
+    }
+}
+
+function applySidebarLayout() {
+    const ws = document.getElementById('workspace');
+    const sidebar = document.getElementById('right-sidebar');
+    const resizer = document.getElementById('sidebar-resizer');
+    const toggle = document.getElementById('btn-sidebar-toggle');
+    const collapsed = state.sidebar.collapsed;
+    const width = clampSidebarWidth(state.sidebar.width, window.innerWidth);
+    state.sidebar.width = width;
+
+    if (ws) {
+        ws.classList.toggle('sidebar-collapsed', collapsed);
+    }
+    if (sidebar) {
+        sidebar.hidden = collapsed;
+        sidebar.style.width = `${width}px`;
+    }
+    if (resizer) {
+        resizer.hidden = collapsed;
+    }
     if (toggle) {
-        toggle.textContent = state.statsCollapsed ? 'Show graphs' : 'Hide graphs';
+        toggle.textContent = collapsed ? 'Show sidebar' : 'Hide sidebar';
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+    }
+
+    applyCurrentColumnTemplate();
+}
+
+function initSidebarResizer() {
+    const resizer = document.getElementById('sidebar-resizer');
+    if (!resizer) {
+        return;
+    }
+    let dragging = false;
+
+    resizer.addEventListener('pointerdown', (e) => {
+        if (state.sidebar.collapsed) {
+            return;
+        }
+        dragging = true;
+        resizer.classList.add('is-dragging');
+        document.body.style.cursor = 'col-resize';
+        try {
+            resizer.setPointerCapture(e.pointerId);
+        } catch {
+            // Synthetic pointer events in tests may not have an active pointer id
+        }
+    });
+
+    resizer.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        state.sidebar.width = clampSidebarWidth(window.innerWidth - e.clientX, window.innerWidth);
+        applySidebarLayout();
+    });
+
+    const stop = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        resizer.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        try {
+            resizer.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        saveSidebarState(state.sidebar);
+        applyCurrentColumnTemplate();
+    };
+
+    resizer.addEventListener('pointerup', stop);
+    resizer.addEventListener('pointercancel', stop);
+}
+
+function renderSidebarTabs() {
+    document.querySelectorAll('#sidebar-tab-switch .seg-option').forEach((btn) => {
+        const active = btn.dataset.tab === state.sidebar.tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+    });
+    syncAggModeSwitch();
+
+    const lbPane = document.getElementById('sidebar-leaderboard');
+    const graphsPane = document.getElementById('stats-panel');
+    const isGraphs = state.sidebar.tab === SIDEBAR_TAB_GRAPHS;
+    if (lbPane) {
+        lbPane.hidden = isGraphs;
+    }
+    if (graphsPane) {
+        graphsPane.hidden = !isGraphs;
+    }
+
+    if (isGraphs) {
+        if (chartData) {
+            if (charts.length === 0) {
+                renderStats(chartData);
+            } else {
+                // Ensure visible uPlot instances adapt to the sidebar width
+                for (const chart of charts) {
+                    if (chart && chart.root && chart.root.parentElement) {
+                        const w = chart.root.parentElement.clientWidth;
+                        const h = chart.root.parentElement.clientHeight;
+                        if (w > 0 && h > 0) {
+                            chart.setSize({ width: w, height: h });
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        renderSidebarLeaderboard();
+    }
+}
+
+function renderSidebarLeaderboard() {
+    const lbPane = document.getElementById('sidebar-leaderboard');
+    if (!lbPane) {
+        return;
+    }
+    renderLeaderboard(lbPane, {
+        leaderboard: leaderboardData,
+        mode: getMode(),
+        selectedUserId: state.userId,
+        showNeutral: state.sidebar.showNeutral,
+        onToggleNeutral: () => {
+            state.sidebar.showNeutral = !state.sidebar.showNeutral;
+            saveSidebarState(state.sidebar);
+            renderSidebarLeaderboard();
+        },
+        colorForUser,
+        avatarImage,
+    });
+}
+
+async function loadLeaderboard() {
+    try {
+        const mode = getMode();
+        const response = await fetch(`/api/leaderboard?mode=${encodeURIComponent(mode)}`);
+        if (!response.ok) {
+            return;
+        }
+        leaderboardData = await response.json();
+        if (state.sidebar.tab === SIDEBAR_TAB_LEADERBOARD) {
+            renderSidebarLeaderboard();
+        }
+    } catch {
+        // Keep last-known leaderboard until next refresh
+    }
+}
+
+function renderKanban() {
+    const container = document.getElementById('kanban-surface');
+    if (!container || !chartData) {
+        return;
+    }
+    renderKanbanBoard(container, {
+        data: chartData,
+        userId: state.userId,
+        hideDrafts: state.hideDrafts,
+        showAuthoredStrip: state.showAuthoredStrip,
+        jiraUrl: state.jiraUrl || '',
+        busyMrIds,
+        onSelectUser: (uid) => {
+            state.userId = uid || null;
+            const select = document.getElementById('user-filter-select');
+            if (select) {
+                select.value = state.userId || '';
+            }
+            setUrlUser(state.userId);
+            saveUserId(state.userId);
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+        },
+        onToggleHideDrafts: () => {
+            state.hideDrafts = !state.hideDrafts;
+            saveHideDrafts(state.hideDrafts);
+            const hideCb = document.getElementById('hide-drafts');
+            if (hideCb) {
+                hideCb.checked = state.hideDrafts;
+            }
+            if (chartData) {
+                renderMrList(chartData);
+                renderKanban();
+            }
+        },
+        onToggleAuthoredStrip: () => {
+            state.showAuthoredStrip = !state.showAuthoredStrip;
+            renderKanban();
+        },
+        onClearApproved: () => clearStandupApproved(),
+        onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
+        onRequestChangesMr: (mr) => submitReviewAction(mr, 'request_changes'),
+        renderPipeline,
+        avatarImage,
+    });
+}
+
+async function clearStandupApproved() {
+    if (!state.userId) {
+        return;
+    }
+    try {
+        const response = await fetch('/api/standup/clear', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user_id: Number(state.userId) }),
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const body = await response.json();
+        if (chartData && body.kanban) {
+            chartData.kanban = body.kanban;
+        }
+        renderKanban();
+        showToast(
+            `Cleared ${body.cleared_count ?? 0} approved MR${body.cleared_count === 1 ? '' : 's'} from Standup.`,
+            'info',
+        );
+    } catch (error) {
+        showToast(`Failed to clear approved list: ${error.message}`, 'fail');
+    }
+}
+
+async function submitReviewAction(mr, action) {
+    const pat = loadPersonalPat().trim();
+    if (!pat) {
+        showToast('Personal GitLab PAT required — add it in Settings → GitLab & Auth.', 'warn');
+        if (phase2Ui) {
+            phase2Ui.openSettingsModal('gitlab', false);
+        }
+        return;
+    }
+
+    busyMrIds.add(mr.id);
+    renderKanban();
+
+    const endpoint = action === 'approve'
+        ? `/api/mrs/${encodeURIComponent(String(mr.id))}/approve`
+        : `/api/mrs/${encodeURIComponent(String(mr.id))}/request-changes`;
+
+    try {
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-GitLab-Token': pat,
+            },
+            body: JSON.stringify({}),
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (body.vpn_down && phase2Ui) {
+            phase2Ui.handleHealthEvent({
+                reachable: false,
+                vpn_down: true,
+                auth_error: false,
+                status_code: body.status_code || response.status,
+                error: body.error || 'GitLab unreachable — VPN may be down.',
+                checked_at: new Date().toISOString(),
+            });
+            return;
+        }
+
+        if (!response.ok || !body.ok) {
+            showToast(body.error || `Action failed (HTTP ${response.status})`, 'fail');
+            if (body.auth_error && phase2Ui) {
+                phase2Ui.openSettingsModal('gitlab', false);
+            }
+            return;
+        }
+
+        if (chartData && body.kanban) {
+            chartData.kanban = body.kanban;
+        }
+        showToast(
+            action === 'approve'
+                ? `Approved !${mr.iid} — moved to Approved (Standup).`
+                : `Requested changes on !${mr.iid} — moved to Rejected.`,
+            action === 'approve' ? 'ok' : 'warn',
+        );
+        lastRenderedFingerprint = null;
+        await loadData(state.bucket);
+    } catch (error) {
+        showToast(`Review action failed: ${error.message}`, 'fail');
+    } finally {
+        busyMrIds.delete(mr.id);
+        renderKanban();
     }
 }
 
@@ -721,7 +1040,13 @@ async function refreshChartsAndMeta() {
         chartData = data;
         renderHeader(data);
         renderUserFilter(data);
-        renderStats(data);
+        if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+            renderStats(data);
+        }
+        if (state.view === VIEW_KANBAN) {
+            renderKanban();
+        }
+        loadLeaderboard();
     } catch {
         // Offline; the next cycle or poll retries.
     }
@@ -1129,7 +1454,11 @@ function renderMrCell(colKey, mr) {
         }
         case 'state': {
             const stateCell = el('span', 'col-state');
+            const returnedLabel = mr.new_commits_since_review > 0
+                ? `returned (+${mr.new_commits_since_review})`
+                : 'returned';
             const badges = [
+                mr.returned_after_changes && [returnedLabel, 'status-returned'],
                 mr.draft && ['draft', 'status-draft'],
                 mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
                 mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
@@ -1221,6 +1550,9 @@ function renderMrRow(mr, dimmed) {
     row.dataset.mrId = String(mr.id);
     row.dataset.createdAt = mr.created_at || '';
     row.dataset.authorName = mr.author.name || '';
+    if (mr.returned_after_changes === true) {
+        row.classList.add('is-returned-row');
+    }
     if (dimmed) {
         row.classList.add('dim');
     }
@@ -1654,6 +1986,13 @@ function renderMrList(data) {
     container.textContent = '';
     const mrs = data.mrs.filter((mr) => !isDraftHidden(mr));
 
+    const returnedSummary = document.getElementById('table-returned-summary');
+    const returnedCount = mrs.filter((mr) => mr.returned_after_changes === true).length;
+    if (returnedSummary) {
+        returnedSummary.hidden = returnedCount === 0;
+        returnedSummary.textContent = `${returnedCount} returned after changes`;
+    }
+
     if (state.userId) {
         const mine = [];
         const toReview = [];
@@ -1667,7 +2006,13 @@ function renderMrList(data) {
             }
         }
         mine.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
-        toReview.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+        toReview.sort((a, b) => {
+            const retDiff = Number(b.returned_after_changes === true) - Number(a.returned_after_changes === true);
+            if (retDiff !== 0) {
+                return retDiff;
+            }
+            return a.created_at < b.created_at ? -1 : 1;
+        });
         container.appendChild(renderMrSection('Authored by me', mine));
         container.appendChild(renderMrSection('Awaiting my review', toReview));
         return;
@@ -1936,7 +2281,9 @@ function buildModeSegControl() {
         option.addEventListener('click', () => {
             if (getMode() !== value) {
                 setMode(value);
+                syncAggModeSwitch();
                 rerenderCharts();
+                loadLeaderboard();
             }
         });
         control.appendChild(option);
@@ -2238,11 +2585,27 @@ function renderAll(data) {
     renderUserFilter(data);
     renderMrHeader();
     renderMrList(data);
-    renderStats(data);
+    if (state.view === VIEW_KANBAN) {
+        renderKanban();
+    }
+    if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+        renderStats(data);
+    } else {
+        // Clear stale chart instances so switching to Graphs renders fresh data
+        for (const chart of charts) {
+            if (chart) {
+                chart.destroy();
+            }
+        }
+        charts = [];
+        renderSidebarLeaderboard();
+    }
 }
 
 function rerenderCharts() {
-    renderStats(chartData);
+    if (chartData && state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+        renderStats(chartData);
+    }
 }
 
 function showError(message) {
@@ -2330,9 +2693,70 @@ document.addEventListener('DOMContentLoaded', () => {
     phase2Ui.init();
 
     renderMrHeader();
+    applyWorkspaceView();
+    applySidebarLayout();
+    initSidebarResizer();
+    renderSidebarTabs();
+
     window.addEventListener('resize', () => {
+        applySidebarLayout();
         applyCurrentColumnTemplate();
     });
+
+    const mrPanelEl = document.getElementById('table-surface');
+    if (mrPanelEl && typeof window.ResizeObserver === 'function') {
+        const panelObserver = new ResizeObserver(() => {
+            applyCurrentColumnTemplate();
+        });
+        panelObserver.observe(mrPanelEl);
+    }
+
+    // Main View switcher (Table | Kanban)
+    document.querySelectorAll('#view-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.view = saveWorkspaceView(btn.dataset.view);
+            applyWorkspaceView();
+        });
+    });
+
+    // Right Sidebar tabs (Leaderboard | Graphs)
+    document.querySelectorAll('#sidebar-tab-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.sidebar.tab = btn.dataset.tab === SIDEBAR_TAB_GRAPHS
+                ? SIDEBAR_TAB_GRAPHS
+                : SIDEBAR_TAB_LEADERBOARD;
+            saveSidebarState(state.sidebar);
+            renderSidebarTabs();
+            if (state.sidebar.tab === SIDEBAR_TAB_LEADERBOARD && !leaderboardData) {
+                loadLeaderboard();
+            }
+        });
+    });
+
+    // Shared Mean | Median toggle in Right Sidebar header
+    document.querySelectorAll('#agg-mode-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const nextMode = btn.dataset.agg === MODE_MEDIAN ? MODE_MEDIAN : MODE_MEAN;
+            if (getMode() !== nextMode) {
+                setMode(nextMode);
+                syncAggModeSwitch();
+                loadLeaderboard();
+                rerenderCharts();
+            }
+        });
+    });
+
+    const sidebarToggle = document.getElementById('btn-sidebar-toggle');
+    if (sidebarToggle) {
+        sidebarToggle.addEventListener('click', () => {
+            state.sidebar.collapsed = !state.sidebar.collapsed;
+            saveSidebarState(state.sidebar);
+            applySidebarLayout();
+            if (!state.sidebar.collapsed && state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+                renderSidebarTabs();
+            }
+        });
+    }
 
     const pickerBtn = document.getElementById('btn-columns-picker');
     const pickerPop = document.getElementById('col-picker-popover');
@@ -2383,26 +2807,12 @@ document.addEventListener('DOMContentLoaded', () => {
         hideDrafts.addEventListener('change', () => {
             state.hideDrafts = hideDrafts.checked;
             saveHideDrafts(state.hideDrafts);
-            // Re-render just the MR list from the data already on screen;
-            // the charts don't depend on the draft filter, so they keep
-            // their zoom and tooltips.
             if (chartData) {
                 renderMrList(chartData);
+                if (state.view === VIEW_KANBAN) {
+                    renderKanban();
+                }
             }
-        });
-    }
-
-    applyStatsCollapsed();
-    const statsToggle = document.getElementById('stats-toggle');
-    if (statsToggle) {
-        statsToggle.addEventListener('click', () => {
-            state.statsCollapsed = !state.statsCollapsed;
-            saveStatsCollapsed(state.statsCollapsed);
-            applyStatsCollapsed();
-            // Charts were laid out while the panel was hidden (zero-width
-            // cells, so uPlot fell back to 320px). On expand each cell's
-            // ResizeObserver (set up in createChart) fires with the real
-            // width and resizes the chart, so no manual nudge is needed.
         });
     }
 
@@ -2479,6 +2889,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 1000);
 
     loadData('day');
+    loadLeaderboard();
     connectRefreshStream();
     pollPresence();
     setInterval(pollPresence, PRESENCE_POLL_MS);

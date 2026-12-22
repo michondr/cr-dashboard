@@ -19,6 +19,7 @@ use function http_build_query;
 use function is_array;
 use function is_string;
 use function json_decode;
+use function json_encode;
 use function max;
 use function microtime;
 use function rawurlencode;
@@ -36,7 +37,7 @@ use function usleep;
  * last page via the `Link: rel="next"` header, and requests are throttled to
  * `GITLAB_RPS` (default 8/s).
  */
-final class Client implements GitLabClientInterface
+final class Client implements GitLabClientInterface, GitLabReviewActionClientInterface
 {
     /**
      * Seconds to wait for any single API request (connection + transfer).
@@ -228,6 +229,148 @@ final class Client implements GitLabClientInterface
             'body' => $response['body'],
             'seconds' => microtime(true) - $start,
         ];
+    }
+
+    /**
+     * Resolves the owner of a personal GitLab PAT via `GET /api/v4/user`
+     * without persisting the token.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function verifyPersonalUser(string $personalToken): array
+    {
+        return $this->probeWithCredentials($this->gitlabUrl(), $personalToken, 'user', [], 10);
+    }
+
+    /**
+     * Approves a merge request using the caller's personal GitLab PAT.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+    {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/approve',
+            $personalToken,
+        );
+    }
+
+    /**
+     * Requests changes on a merge request using the caller's personal GitLab PAT:
+     * unapproves if previously approved (ignoring 404), then submits GitLab's
+     * `/request_changes` note quick-action.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function requestChangesMergeRequest(
+        int $projectId,
+        int $iid,
+        string $personalToken,
+        string $note = '',
+    ): array {
+        $unapprove = $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/unapprove',
+            $personalToken,
+        );
+        if (
+            $unapprove['status'] === 0
+            || $unapprove['status'] >= 500
+            || $unapprove['status'] === 401
+            || $unapprove['status'] === 403
+        ) {
+            return $unapprove;
+        }
+
+        $trimmed = trim($note);
+        $bodyText = $trimmed !== '' ? $trimmed . "\n/request_changes" : '/request_changes';
+
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/notes',
+            $personalToken,
+            ['body' => $bodyText],
+        );
+    }
+
+    /**
+     * @param non-empty-string $method
+     * @param null|array<string, mixed> $jsonBody
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    private function executePersonalWrite(
+        string $method,
+        string $path,
+        string $personalToken,
+        null|array $jsonBody = null,
+        int $timeoutSeconds = 15,
+    ): array {
+        $url = rtrim($this->gitlabUrl(), '/') . '/api/v4/' . $path;
+        $start = microtime(true);
+
+        try {
+            $response = $this->executeWithMethod($method, $url, $personalToken, $timeoutSeconds, $jsonBody);
+        } catch (RuntimeException $e) {
+            return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
+        }
+
+        return [
+            'status' => $response['status'],
+            'body' => $response['body'],
+            'seconds' => microtime(true) - $start,
+        ];
+    }
+
+    /**
+     * @param non-empty-string $method
+     * @param null|array<string, mixed> $jsonBody
+     *
+     * @return array{status: int, body: string, headers: list<string>}
+     */
+    private function executeWithMethod(
+        string $method,
+        string $url,
+        string $token,
+        int $timeoutSeconds,
+        null|array $jsonBody = null,
+    ): array {
+        $handle = curl_init($url);
+        if ($handle === false) {
+            throw GitLabException::transportError('Unable to initialize curl for GitLab request.');
+        }
+
+        $headers = [];
+        $requestHeaders = [
+            'PRIVATE-TOKEN: ' . $token,
+            'Accept: application/json',
+        ];
+        curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($handle, CURLOPT_CONNECTTIMEOUT, $timeoutSeconds);
+        curl_setopt($handle, CURLOPT_TIMEOUT, $timeoutSeconds);
+        curl_setopt($handle, CURLOPT_CUSTOMREQUEST, $method);
+
+        if ($jsonBody !== null) {
+            $encoded = json_encode($jsonBody);
+            $requestHeaders[] = 'Content-Type: application/json';
+            curl_setopt($handle, CURLOPT_POSTFIELDS, $encoded === false ? '{}' : $encoded);
+        }
+
+        curl_setopt($handle, CURLOPT_HTTPHEADER, $requestHeaders);
+        curl_setopt($handle, CURLOPT_HEADERFUNCTION, static function ($handle, string $header) use (&$headers): int {
+            $headers[] = $header;
+
+            return strlen($header);
+        });
+
+        $body = curl_exec($handle);
+        if (!is_string($body)) {
+            throw GitLabException::transportError('GitLab request failed: ' . curl_error($handle));
+        }
+        $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+
+        return ['status' => $status, 'body' => $body, 'headers' => $headers];
     }
 
     /**

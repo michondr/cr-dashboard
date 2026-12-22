@@ -63,6 +63,9 @@ class MergeRequest
     #[ORM\Column(type: Types::JSON, options: ['default' => '[]'])]
     private array $labels = [];
 
+    #[ORM\Column(type: Types::STRING, length: 64, nullable: true)]
+    private null|string $headSha = null;
+
     /**
      * @param list<string> $labels
      */
@@ -83,6 +86,7 @@ class MergeRequest
         string $mergeStatus = '',
         bool $hasConflicts = false,
         array $labels = [],
+        null|string $headSha = null,
     ) {
         $this->id = $id;
         $this->iid = $iid;
@@ -100,6 +104,7 @@ class MergeRequest
         $this->mergeStatus = $mergeStatus;
         $this->hasConflicts = $hasConflicts;
         $this->labels = $labels;
+        $this->headSha = $headSha;
     }
 
     public function id(): int
@@ -181,5 +186,10 @@ class MergeRequest
     public function labels(): array
     {
         return $this->labels;
+    }
+
+    public function headSha(): null|string
+    {
+        return $this->headSha;
     }
 }

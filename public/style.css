@@ -258,14 +258,28 @@ body {
     border-color: var(--accent);
 }
 
-.layout {
+.layout,
+.workspace {
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
     height: calc(100vh - 45px);
+    min-height: 0;
+    overflow: hidden;
 }
 
-body:has(.system-banner-slot:not([hidden])) .layout {
+body:has(.system-banner-slot:not([hidden])) .layout,
+body:has(.system-banner-slot:not([hidden])) .workspace {
     height: calc(100vh - 85px);
+}
+
+.main-surface {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg);
 }
 
 /* ---------- MR list ---------- */
@@ -273,9 +287,9 @@ body:has(.system-banner-slot:not([hidden])) .layout {
 .mr-panel {
     display: flex;
     flex-direction: column;
-    height: 55%;
+    flex: 1;
     min-height: 0;
-    border-bottom: 1px solid var(--border);
+    min-width: 0;
 }
 
 .mr-toolbar {
@@ -283,10 +297,17 @@ body:has(.system-banner-slot:not([hidden])) .layout {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 4px 16px;
+    padding: 5px 14px;
     background: var(--panel);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
+}
+
+.mr-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
 }
 
 .mr-toolbar-hint {
@@ -405,6 +426,15 @@ body:has(.system-banner-slot:not([hidden])) .layout {
 
 .mr-row:hover {
     background: var(--panel-2);
+}
+
+.mr-row.is-returned-row {
+    background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+    box-shadow: inset 3px 0 0 0 var(--warn);
+}
+
+.mr-row.is-returned-row:hover {
+    background: color-mix(in srgb, var(--warn) 16%, var(--bg));
 }
 
 .mr-row.dim {
@@ -706,6 +736,13 @@ body:has(.system-banner-slot:not([hidden])) .layout {
     font-weight: 600;
 }
 
+.status-returned {
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border-color: var(--warn);
+    font-weight: 600;
+}
+
 /* MR labels render as tag-style badges in the same cell (Company cyan). */
 .label-badge {
     color: #36c7d6;
@@ -819,57 +856,574 @@ body:has(.system-banner-slot:not([hidden])) .layout {
     color: var(--text-dim);
 }
 
-/* ---------- user stats ---------- */
+/* ---------- Phase 3: Resizable Right Sidebar, Leaderboard, Stacked Graphs & 3-Column Kanban ---------- */
 
-.stats-panel {
+.sidebar-resizer {
+    position: relative;
+    width: 10px;
+    margin: 0 -4px;
+    cursor: col-resize;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    touch-action: none;
+}
+
+.sidebar-resizer::before {
+    content: "";
+    width: 1px;
+    height: 100%;
+    background: var(--border);
+    transition: width 120ms, background 120ms;
+}
+
+.sidebar-resizer:hover::before,
+.sidebar-resizer.is-dragging::before {
+    width: 3px;
+    background: var(--accent);
+}
+
+.right-sidebar {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    width: 390px;
+    min-width: 280px;
+    min-height: 0;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    overflow: hidden;
+}
+
+.sidebar-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    background: var(--panel);
+}
+
+.sidebar-body {
     flex: 1;
     min-height: 0;
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    grid-auto-rows: 1fr;
+    overflow-y: auto;
+    padding: 10px;
+    touch-action: pan-y;
+}
+
+.sidebar-leaderboard {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.lb-section {
+    display: flex;
+    flex-direction: column;
     gap: 8px;
-    padding: 8px;
 }
 
-/* Collapse the statistics graphs: hide the panel and let the MR list grow to
-   fill the viewport. The MR list's fixed 55% height is overridden so it takes
-   all the freed space, and its bottom border is dropped now that nothing sits
-   below it. */
-.layout.stats-collapsed .stats-panel {
-    display: none;
+.lb-section-neutral {
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
 }
 
-.layout.stats-collapsed .mr-panel {
-    height: auto;
-    flex: 1;
-    border-bottom: none;
+.lb-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+}
+
+.lb-neutral-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.lb-section-title {
+    font-size: 11.5px;
+    font-weight: 650;
+    color: var(--text-dim);
+}
+
+.lb-section-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+}
+
+.lb-card {
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 8px 10px;
+}
+
+.lb-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+
+.lb-card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.lb-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.lb-dir {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.lb-dir.is-higher {
+    color: var(--ok);
+}
+
+.lb-dir.is-lower {
+    color: var(--accent);
+}
+
+.lb-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.lb-row {
+    display: grid;
+    grid-template-columns: 24px 20px minmax(64px, 92px) 1fr 56px;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    font-size: 12px;
+}
+
+.lb-row.is-selected-user {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.lb-rank {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.lb-rank.rank-1 {
+    color: var(--warn);
+    font-weight: 700;
+}
+
+.lb-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.lb-bar-track {
+    height: 6px;
+    border-radius: 99px;
+    background: var(--panel);
+    overflow: hidden;
+}
+
+.lb-bar-fill {
+    height: 100%;
+    border-radius: 99px;
+    opacity: 0.88;
+}
+
+.lb-val {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    text-align: right;
+    color: var(--text);
+}
+
+/* Stacked uPlot Graphs inside Right Sidebar */
+
+.stats-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0;
 }
 
 .cell {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 8px;
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 7px 9px;
     min-width: 0;
-    min-height: 0;
+    height: 215px;
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
 }
 
-/* Click-to-expand focus mode: the cell spans the full stats-panel width and
-   roughly doubles its row height; the rest of the grid reflows below it.
-   With grid-auto-rows: 1fr the row tracks split the panel evenly regardless
-   of span, so switch to content-sized rows (with a floor) while any cell is
-   focused, and let the panel scroll if that grows taller than the viewport. */
-.stats-panel:has(.cell.focused) {
-    grid-auto-rows: minmax(170px, auto);
-    overflow-y: auto;
+.cell.focused {
+    height: 360px;
+    border-color: var(--accent);
 }
 
-.cell.focused {
-    grid-column: 1 / -1;
-    grid-row: span 2;
-    z-index: 1;
+/* 3-Column Reviewer Kanban */
+
+.kanban-surface {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.kanban-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+}
+
+.kanban-toolbar-left,
+.kanban-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.toolbar-heading {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.authored-strip {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--panel) 45%, var(--bg));
+    flex-shrink: 0;
+}
+
+.authored-strip-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-dim);
+    margin-bottom: 6px;
+}
+
+.authored-strip-cards {
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+}
+
+.authored-strip-cards .k-card {
+    min-width: 260px;
+    max-width: 310px;
+    flex-shrink: 0;
+}
+
+.kanban-grid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(220px, 1fr));
+    gap: 10px;
+    padding: 10px 14px 14px;
+    overflow-x: auto;
+}
+
+.kanban-col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    background: color-mix(in srgb, var(--panel) 55%, var(--bg));
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.kanban-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+}
+
+.kanban-col-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.kanban-col-title {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 650;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.col-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.dot-accent {
+    background: var(--accent);
+}
+
+.dot-fail {
+    background: var(--fail);
+}
+
+.dot-ok {
+    background: var(--ok);
+}
+
+.col-count {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--bg);
+    color: var(--text-dim);
+    border: 1px solid var(--border-subtle);
+}
+
+.kanban-col-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    touch-action: pan-y;
+}
+
+.kanban-subhead {
+    font-size: 10.5px;
+    font-weight: 650;
+    color: var(--text-muted);
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    padding: 2px 2px 0;
+}
+
+.kanban-subhead.is-returned {
+    color: var(--warn);
+}
+
+.kanban-col-empty {
+    padding: 20px 10px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12px;
+    border: 1px dashed var(--border-subtle);
+    border-radius: var(--radius-sm);
+}
+
+.kanban-empty-user {
+    margin: auto;
+    max-width: 520px;
+    padding: 26px;
+    text-align: center;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+}
+
+.kanban-empty-title {
+    margin: 0 0 8px;
+    font-size: 15px;
+}
+
+.user-quick-picks {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.k-card {
+    background: var(--panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 140ms, background 140ms;
+}
+
+.k-card:hover {
+    background: var(--panel-2);
+    border-color: var(--accent);
+}
+
+.k-card.k-variant-returned {
+    background: color-mix(in srgb, var(--warn) 10%, var(--panel));
+    border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
+}
+
+.k-card.is-merged {
+    opacity: 0.86;
+}
+
+.k-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.k-card-ids {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.k-jira-link {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.k-card-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+}
+
+.k-card-title-link {
+    color: var(--text);
+    text-decoration: none;
+}
+
+.k-card-title-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+.k-card-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 99px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+
+.pill-returned {
+    background: color-mix(in srgb, var(--warn) 18%, transparent);
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+    color: var(--warn);
+}
+
+.pill-merged {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    border-color: color-mix(in srgb, var(--ok) 48%, transparent);
+    color: var(--ok);
+}
+
+.pill-ok {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    border-color: color-mix(in srgb, var(--ok) 50%, transparent);
+    color: var(--ok);
+}
+
+.pill-fail {
+    background: color-mix(in srgb, var(--fail) 16%, transparent);
+    border-color: color-mix(in srgb, var(--fail) 50%, transparent);
+    color: var(--fail);
+}
+
+.pill-warn {
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    color: var(--warn);
+}
+
+.pill-purple {
+    background: color-mix(in srgb, #bc8cff 16%, transparent);
+    border-color: color-mix(in srgb, #bc8cff 48%, transparent);
+    color: #bc8cff;
+}
+
+.pill-dim {
+    background: var(--bg);
+    border-color: var(--border);
+    color: var(--text-dim);
+}
+
+.k-card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.k-card-author,
+.k-card-stats {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.k-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+}
+
+.k-card-actions .btn {
+    flex: 1;
 }
 
 .cell-header {
@@ -1992,10 +2546,29 @@ body:has(.system-banner-slot:not([hidden])) .layout {
         flex-direction: column;
     }
 
-    .layout {
+    .layout,
+    .workspace {
         flex: 1;
         min-height: 0;
         height: auto;
+        flex-direction: column;
+    }
+
+    .sidebar-resizer {
+        display: none;
+    }
+
+    .right-sidebar {
+        width: 100% !important;
+        min-width: 0;
+        height: 45%;
+        border-left: none;
+        border-top: 1px solid var(--border);
+    }
+
+    .kanban-grid {
+        grid-template-columns: 1fr;
+        overflow-y: auto;
     }
 
     /* Topbar: the sync info drops onto its own full-width line below the
@@ -2021,9 +2594,8 @@ body:has(.system-banner-slot:not([hidden])) .layout {
 
     /* Metrics: one per row with a usable chart height, scrolled vertically. */
     .stats-panel {
-        grid-template-columns: 1fr;
-        grid-auto-rows: minmax(200px, auto);
-        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
     }
 
     .mr-panel {

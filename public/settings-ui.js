@@ -28,7 +28,7 @@ function el(tag, className, text) {
     return node;
 }
 
-function loadPersonalPat() {
+export function loadPersonalPat() {
     try {
         return window.localStorage.getItem(PERSONAL_PAT_KEY) || '';
     } catch {

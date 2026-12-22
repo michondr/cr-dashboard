@@ -28,8 +28,8 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url,
-                merge_status, has_conflicts, labels
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                merge_status, has_conflicts, labels, head_sha
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 iid = excluded.iid, project_id = excluded.project_id,
                 title = excluded.title, description = excluded.description,
@@ -38,7 +38,8 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 merged_at = excluded.merged_at, closed_at = excluded.closed_at,
                 updated_at = excluded.updated_at, web_url = excluded.web_url,
                 merge_status = excluded.merge_status,
-                has_conflicts = excluded.has_conflicts, labels = excluded.labels',
+                has_conflicts = excluded.has_conflicts, labels = excluded.labels,
+                head_sha = COALESCE(excluded.head_sha, merge_requests.head_sha)',
             [
                 (int) ($mr['id'] ?? 0),
                 (int) ($mr['iid'] ?? 0),
@@ -56,6 +57,7 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 (string) ($mr['merge_status'] ?? ''),
                 (int) ($mr['has_conflicts'] ?? 0),
                 (string) ($mr['labels'] ?? '[]'),
+                $mr['head_sha'] ?? null,
             ],
         );
     }

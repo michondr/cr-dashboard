@@ -11,6 +11,10 @@
 <body>
     <header class="topbar">
         <h1>Code Review Dashboard</h1>
+        <div class="seg-control view-switch" id="view-switch" role="tablist" aria-label="Workspace view">
+            <button type="button" class="seg-option active" data-view="table" role="tab" aria-selected="true">Table</button>
+            <button type="button" class="seg-option" data-view="kanban" role="tab" aria-selected="false">Kanban</button>
+        </div>
         <div class="sync-status" id="sync-status">Loading…</div>
         <div class="refresh-control">
             <div class="seg-control" id="refresh-interval" role="group" aria-label="Auto-refresh interval">
@@ -83,10 +87,11 @@
         </div>
         <button
             type="button"
-            id="stats-toggle"
+            id="btn-sidebar-toggle"
             class="stats-toggle"
-            title="Show or hide the statistics graphs"
-        >Hide graphs</button>
+            title="Collapse or expand the right sidebar (Leaderboard &amp; Graphs)"
+            aria-expanded="true"
+        >Hide sidebar</button>
         <button
             type="button"
             id="btn-settings"
@@ -98,26 +103,57 @@
 
     <div class="system-banner-slot" id="system-banner-slot" hidden></div>
 
-    <main class="layout">
-        <section class="mr-panel">
-            <div class="mr-toolbar" id="mr-toolbar">
-                <span class="mr-toolbar-hint">Drag column headers to reorder · drag borders to resize</span>
-                <div class="col-picker-wrap">
-                    <button
-                        type="button"
-                        class="btn btn-secondary btn-xs"
-                        id="btn-columns-picker"
-                        aria-haspopup="true"
-                        aria-expanded="false"
-                    >Columns (12/12)</button>
-                    <div class="popover-panel col-picker-popover" id="col-picker-popover" hidden></div>
+    <main class="layout workspace" id="workspace">
+        <div class="main-surface" id="main-surface">
+            <section class="mr-panel" id="table-surface" aria-label="Merge requests table">
+                <div class="mr-toolbar" id="mr-toolbar">
+                    <div class="mr-toolbar-left">
+                        <span class="mr-toolbar-hint">Drag column headers to reorder · drag borders to resize</span>
+                        <span class="status-pill pill-returned" id="table-returned-summary" hidden></span>
+                    </div>
+                    <div class="col-picker-wrap">
+                        <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            id="btn-columns-picker"
+                            aria-haspopup="true"
+                            aria-expanded="false"
+                        >Columns (12/12)</button>
+                        <div class="popover-panel col-picker-popover" id="col-picker-popover" hidden></div>
+                    </div>
+                </div>
+                <div class="mr-header" id="mr-header"></div>
+                <div class="mr-list" id="mr-list"></div>
+            </section>
+
+            <section class="kanban-surface" id="kanban-surface" hidden aria-label="Reviewer Kanban board"></section>
+        </div>
+
+        <div
+            class="sidebar-resizer"
+            id="sidebar-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize right sidebar"
+            tabindex="0"
+        ></div>
+
+        <aside class="right-sidebar" id="right-sidebar" aria-label="Team metrics sidebar">
+            <div class="sidebar-header">
+                <div class="seg-control" id="sidebar-tab-switch" role="tablist" aria-label="Sidebar panel">
+                    <button type="button" class="seg-option active" data-tab="leaderboard" role="tab" aria-selected="true">Leaderboard</button>
+                    <button type="button" class="seg-option" data-tab="graphs" role="tab" aria-selected="false">Graphs</button>
+                </div>
+                <div class="seg-control" id="agg-mode-switch" role="group" aria-label="Mean or Median">
+                    <button type="button" class="seg-option active" data-agg="mean">Mean</button>
+                    <button type="button" class="seg-option" data-agg="median">Median</button>
                 </div>
             </div>
-            <div class="mr-header" id="mr-header"></div>
-            <div class="mr-list" id="mr-list"></div>
-        </section>
-
-        <section class="stats-panel" id="stats-panel"></section>
+            <div class="sidebar-body" id="sidebar-body">
+                <div class="sidebar-leaderboard" id="sidebar-leaderboard"></div>
+                <section class="stats-panel" id="stats-panel" hidden></section>
+            </div>
+        </aside>
     </main>
 
     <!-- Modal: Setup Wizard / Settings -->

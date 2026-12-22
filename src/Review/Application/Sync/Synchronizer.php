@@ -15,6 +15,7 @@ use App\Review\Domain\Project\ProjectRepository;
 use App\Review\Domain\User\UserRepository;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use App\Review\Infrastructure\GitLab\GitLabException;
+use App\Review\Infrastructure\Persistence\UserReviewStateStore;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -36,6 +37,7 @@ use function mb_strlen;
 use function mb_substr;
 use function sprintf;
 use function strtotime;
+use function time;
 use function usort;
 
 /**
@@ -61,6 +63,7 @@ final class Synchronizer
         private readonly Connection $connection,
         private readonly AppConfig $config,
         private readonly null|RuntimeConfig $runtimeConfig = null,
+        private readonly null|UserReviewStateStore $reviewStates = null,
     ) {
     }
 
@@ -434,10 +437,16 @@ final class Synchronizer
         $done = 0;
         $expected = 4;
 
-        $this->storeApprovals($id, $this->client->approvals($projectId, $iid));
+        $cachedMr = $this->mergeRequests->findById($id);
+        $isOpen = $cachedMr === null || (string) ($cachedMr['state'] ?? 'opened') === 'opened';
+        $headSha = $cachedMr !== null && is_string($cachedMr['head_sha'] ?? null) && $cachedMr['head_sha'] !== ''
+            ? $cachedMr['head_sha']
+            : null;
+
+        $this->storeApprovals($id, $this->client->approvals($projectId, $iid), $isOpen);
         $onProgress(++$done, $expected);
 
-        $this->storeDiscussions($id, $authorId, $this->client->discussions($projectId, $iid));
+        $this->storeDiscussions($id, $authorId, $this->client->discussions($projectId, $iid), $headSha);
         $onProgress(++$done, $expected);
 
         $pipelines = $this->client->pipelines($projectId, $iid);
@@ -487,9 +496,11 @@ final class Synchronizer
         $updated = $this->parseTime($mr['updated_at'] ?? null) ?? $created;
         $state = $this->stringValue($mr, 'state');
         $state = $state === 'locked' ? 'closed' : $state;
+        $headSha = $this->extractHeadSha($mr);
+        $mrId = $this->intValue($mr, 'id');
 
         $this->mergeRequests->upsert([
-            'id' => $this->intValue($mr, 'id'),
+            'id' => $mrId,
             'iid' => $this->intValue($mr, 'iid'),
             'project_id' => $this->intValue($mr, 'project_id'),
             'title' => $this->stringValue($mr, 'title'),
@@ -505,7 +516,30 @@ final class Synchronizer
             'merge_status' => $this->stringValue($mr, 'merge_status'),
             'has_conflicts' => $this->boolValue($mr, 'has_conflicts') ? 1 : 0,
             'labels' => $this->labelsJson($mr),
+            'head_sha' => $headSha,
         ]);
+
+        if (is_array($mr['reviewers'] ?? null)) {
+            $requestedIds = [];
+            foreach ($mr['reviewers'] as $reviewer) {
+                if (!is_array($reviewer)) {
+                    continue;
+                }
+                $reviewerId = $this->intValue($reviewer, 'id');
+                if ($reviewerId === 0) {
+                    continue;
+                }
+                $reviewerState = $this->stringValue($reviewer, 'state');
+                $altState = $this->stringValue($reviewer, 'review_state');
+                if ($reviewerState === 'requested_changes' || $altState === 'requested_changes') {
+                    $requestedIds[] = $reviewerId;
+                    if ($this->stringValue($reviewer, 'name') !== '') {
+                        $this->users->upsert($this->normalizeUser($reviewer));
+                    }
+                }
+            }
+            $this->reviewStates?->syncRequestedChanges($mrId, $requestedIds, $headSha, time());
+        }
     }
 
     /**
@@ -650,16 +684,18 @@ final class Synchronizer
     /**
      * @param array<array-key, mixed> $payload
      */
-    private function storeApprovals(int $mrId, array $payload): void
+    private function storeApprovals(int $mrId, array $payload, bool $isOpen = true): void
     {
         $approvedBy = $payload['approved_by'] ?? [];
         if (!is_array($approvedBy)) {
             $this->approvals->replaceForMergeRequest($mrId, []);
+            $this->reviewStates?->syncApprovals($mrId, [], $isOpen, time());
 
             return;
         }
 
         $approvals = [];
+        $approvalsByUserId = [];
         foreach ($approvedBy as $entry) {
             if (!is_array($entry)) {
                 continue;
@@ -676,9 +712,13 @@ final class Synchronizer
 
             $this->users->upsert($this->normalizeUser($user));
             $approvals[] = ['user_id' => $userId, 'created_at' => $approvedAt];
+            if (!array_key_exists($userId, $approvalsByUserId) || $approvedAt > $approvalsByUserId[$userId]) {
+                $approvalsByUserId[$userId] = $approvedAt;
+            }
         }
 
         $this->approvals->replaceForMergeRequest($mrId, $approvals);
+        $this->reviewStates?->syncApprovals($mrId, $approvalsByUserId, $isOpen, time());
     }
 
     /**
@@ -689,9 +729,15 @@ final class Synchronizer
      *
      * @param list<array<string, mixed>> $discussions
      */
-    private function storeDiscussions(int $mrId, int $authorId, array $discussions): void
-    {
+    private function storeDiscussions(
+        int $mrId,
+        int $authorId,
+        array $discussions,
+        null|string $headSha = null,
+    ): void {
         $rows = [];
+        $latestUnresolvedByUser = [];
+        $anchorShaByUser = [];
         foreach ($discussions as $discussion) {
             if (!is_array($discussion)) {
                 continue;
@@ -734,11 +780,21 @@ final class Synchronizer
 
                 $this->users->upsert($this->normalizeUser($author));
                 $rows[] = ['user_id' => $userId, 'created_at' => $createdAt, 'resolved' => $resolved];
+                if (!$resolved) {
+                    if (
+                        !array_key_exists($userId, $latestUnresolvedByUser)
+                        || $createdAt > $latestUnresolvedByUser[$userId]
+                    ) {
+                        $latestUnresolvedByUser[$userId] = $createdAt;
+                        $anchorShaByUser[$userId] = $this->extractDiscussionHeadSha($note) ?? $headSha;
+                    }
+                }
                 break;
             }
         }
 
         $this->discussions->replaceForMergeRequest($mrId, $rows);
+        $this->reviewStates?->syncUnresolvedDiscussions($mrId, $latestUnresolvedByUser, $anchorShaByUser, time());
     }
 
     /**
@@ -955,7 +1011,41 @@ final class Synchronizer
         $this->commits->deleteByMergeRequest($id);
         $this->pipelines->deleteByMergeRequest($id);
         $this->pipelines->deleteJobsByMr($id);
+        $this->reviewStates?->deleteByMergeRequest($id);
         $this->mergeRequests->remove($id);
+    }
+
+    /**
+     * Extracts the MR's current head commit SHA from `diff_refs.head_sha` or `sha`.
+     *
+     * @param array<array-key, mixed> $mr
+     */
+    private function extractHeadSha(array $mr): null|string
+    {
+        $diffRefs = $mr['diff_refs'] ?? null;
+        if (is_array($diffRefs)) {
+            $head = $this->nullableStringValue($diffRefs, 'head_sha');
+            if ($head !== null) {
+                return $head;
+            }
+        }
+
+        return $this->nullableStringValue($mr, 'sha');
+    }
+
+    /**
+     * Extracts `position.head_sha` from an inline diff discussion note when present.
+     *
+     * @param array<array-key, mixed> $note
+     */
+    private function extractDiscussionHeadSha(array $note): null|string
+    {
+        $position = $note['position'] ?? null;
+        if (!is_array($position)) {
+            return null;
+        }
+
+        return $this->nullableStringValue($position, 'head_sha');
     }
 
     private function acquireLock(int $now): bool
