@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en" data-theme-mode="dark">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CR Dashboard v2 — Interactive UX Prototype</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <!-- Top Application Bar -->
+    <header class="topbar">
+        <div class="topbar-brand">
+            <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <rect x="1.5" y="1.5" width="17" height="17" rx="4" stroke="currentColor" stroke-width="1.6"/>
+                <circle cx="6.5" cy="6.5" r="1.8" fill="currentColor"/>
+                <circle cx="6.5" cy="13.5" r="1.8" fill="currentColor"/>
+                <circle cx="13.5" cy="10" r="1.8" fill="var(--ok)"/>
+                <path d="M6.5 8.3v3.4M8.3 6.5h2.2a3 3 0 0 1 3 3v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <h1 class="brand-title">CR Dashboard <span class="brand-v2">v2</span></h1>
+        </div>
+
+        <!-- Primary View Switch: Table | 3-Column Kanban -->
+        <div class="seg-control view-switch" id="view-switch" role="tablist" aria-label="Workspace view">
+            <button type="button" class="seg-option" data-view="kanban" role="tab">Kanban</button>
+            <button type="button" class="seg-option" data-view="table" role="tab">Table</button>
+        </div>
+
+        <!-- Sync Status + Manual Refresh Split Dropdown (Incremental / Full) -->
+        <div class="refresh-cluster">
+            <div class="sync-meta" id="sync-status" title="Last background sync timestamp">Synced 2m ago</div>
+            <div class="split-dropdown" id="refresh-dropdown-wrap">
+                <button type="button" class="btn btn-secondary btn-sm split-main" id="btn-refresh-incremental" title="Queue incremental refresh via app:refresh-worker">
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+                    <span id="refresh-btn-label">Refresh</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm split-caret" id="btn-refresh-menu" aria-haspopup="menu" aria-expanded="false" title="Choose refresh mode">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6l4 4 4-4"/></svg>
+                </button>
+                <div class="dropdown-menu" id="refresh-menu" hidden role="menu">
+                    <button type="button" class="dropdown-item" data-refresh-mode="incremental" role="menuitem">
+                        <span class="di-title">Incremental refresh</span>
+                        <span class="di-desc">Changed MRs since last sync + open sub-resources</span>
+                    </button>
+                    <button type="button" class="dropdown-item" data-refresh-mode="full" role="menuitem">
+                        <span class="di-title">Full refresh</span>
+                        <span class="di-desc">Full group backfill &amp; reconciliation via refresh worker</span>
+                    </button>
+                </div>
+            </div>
+            <div class="refresh-progress-bar" id="refresh-progress-bar" hidden>
+                <div class="refresh-progress-fill" id="refresh-progress-fill"></div>
+                <span class="refresh-progress-text mono-sm" id="refresh-progress-text">0/0</span>
+            </div>
+        </div>
+
+        <!-- Online Users Counter (Mercure presence) -->
+        <div class="presence-pill" id="presence-pill" title="All connected dashboards share the GitLab API rate limit (GITLAB_RPS); refreshes take longer when more people are online.">
+            <span class="presence-dot"></span>
+            <span id="presence-count">4</span> online
+        </div>
+
+        <!-- Persistent Shared Column Request Notification Badge -->
+        <div class="col-req-wrap" id="col-req-badge-wrap">
+            <button type="button" class="col-req-badge" id="btn-col-req-badge" title="Shared column requests submitted by team members">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11M10 2.5v11"/></svg>
+                <span id="col-req-count">1</span> col request
+            </button>
+            <div class="popover-panel col-req-popover" id="col-req-popover" hidden></div>
+        </div>
+
+        <div class="topbar-spacer"></div>
+
+        <!-- Active Reviewer Filter ("My view") + Drafts Toggle -->
+        <div class="user-controls">
+            <label for="user-select" class="sr-only">Active reviewer</label>
+            <select id="user-select" class="compact-select user-select" title="Select active reviewer for Kanban &amp; returned-after-changes"></select>
+            <label class="drafts-toggle" title="Show or hide Draft MRs">
+                <input type="checkbox" id="toggle-show-drafts" checked>
+                <span>Show drafts</span>
+            </label>
+        </div>
+
+        <!-- UX Options / Simulate Sandbox Popover -->
+        <div class="ux-sim-wrap">
+            <button type="button" class="btn btn-accent-subtle btn-sm" id="btn-ux-sim" aria-expanded="false">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.5" fill="var(--panel)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--panel)"/><circle cx="7" cy="12" r="1.5" fill="var(--panel)"/></svg>
+                <span>UX Options</span>
+            </button>
+            <div class="popover-panel ux-sim-popover" id="ux-sim-popover" hidden>
+                <div class="pop-head">
+                    <strong>UX Options &amp; Simulations</strong>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-ux-sim-close">Close</button>
+                </div>
+                <div class="ux-sim-list">
+                    <button type="button" class="sim-action" id="sim-vpn-down">
+                        <span class="sim-title">Simulate VPN Down popup</span>
+                        <span class="sim-desc">Preview GitLab unreachable modal with Retry &amp; auto-close</span>
+                    </button>
+                    <button type="button" class="sim-action" id="sim-cron-fail">
+                        <span class="sim-title">Simulate cron VPN failure alert</span>
+                        <span class="sim-desc">Show online user banner when nightly sync fails due to VPN</span>
+                    </button>
+                    <button type="button" class="sim-action" id="sim-setup-wizard">
+                        <span class="sim-title">Preview First-Run Setup Wizard</span>
+                        <span class="sim-desc">Auto-open state when GitLab URL/group/token are unconfigured</span>
+                    </button>
+                    <button type="button" class="sim-action" id="sim-theme-sliders">
+                        <span class="sim-title">Jump to Gaussian Color Sliders</span>
+                        <span class="sim-desc">Tune Darcula tokens with live Gaussian rate-of-change curves</span>
+                    </button>
+                    <button type="button" class="sim-action" id="sim-open-returned-mr">
+                        <span class="sim-title">Open CR Viewer (Returned MR !401)</span>
+                        <span class="sim-desc">Inspect commit-by-commit diffs, coverage, minimap &amp; Toggl</span>
+                    </button>
+                    <button type="button" class="sim-action" id="sim-reset-demo">
+                        <span class="sim-title">Reset demo fixture state</span>
+                        <span class="sim-desc">Restore MRs, approvals, column requests &amp; checkpoints</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Settings Button -->
+        <button type="button" class="icon-btn" id="btn-settings" title="Settings &amp; Setup">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="8" cy="8" r="2.4"/>
+                <path d="M13.2 8a5.2 5.2 0 0 0-.1-.9l1.4-1.1-1.3-2.2-1.7.7a5 5 0 0 0-1.5-.9L9.7 1.8H7.1l-.3 1.8a5 5 0 0 0-1.5.9l-1.7-.7-1.3 2.2 1.4 1.1a5.2 5.2 0 0 0 0 1.8l-1.4 1.1 1.3 2.2 1.7-.7a5 5 0 0 0 1.5.9l.3 1.8h2.6l.3-1.8a5 5 0 0 0 1.5-.9l1.7.7 1.3-2.2-1.4-1.1c.1-.3.1-.6.1-.9z"/>
+            </svg>
+        </button>
+
+        <!-- Right Sidebar Collapse Toggle -->
+        <button type="button" class="icon-btn" id="btn-sidebar-toggle" title="Toggle right sidebar (Leaderboard &amp; Graphs)">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+                <path d="M10.5 2.5v11"/>
+            </svg>
+        </button>
+    </header>
+
+    <!-- System Notification Banner Slot (e.g., Cron failed due to VPN down) -->
+    <div class="system-banner-slot" id="system-banner-slot" hidden></div>
+
+    <!-- Main Full-Height Workspace: Left Main Surface + Resizable Right Sidebar -->
+    <div class="workspace" id="workspace">
+        <main class="main-surface" id="main-surface">
+            <!-- Contextual Sub-Toolbar for Table or Kanban -->
+            <div class="surface-toolbar" id="surface-toolbar"></div>
+
+            <!-- Kanban Container -->
+            <section class="kanban-surface" id="kanban-surface" hidden aria-label="Reviewer Kanban board"></section>
+
+            <!-- Table Container -->
+            <section class="table-surface" id="table-surface" hidden aria-label="Merge requests table"></section>
+        </main>
+
+        <!-- Pointer-Draggable Resize Splitter (Mouse + Laptop Touchscreen) -->
+        <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0">
+            <span class="resizer-grip"></span>
+        </div>
+
+        <!-- Collapsible, Resizable Right Sidebar: Leaderboard & Stacked Graphs -->
+        <aside class="right-sidebar" id="right-sidebar" aria-label="Team metrics sidebar">
+            <div class="sidebar-header">
+                <div class="seg-control" id="sidebar-tab-switch" role="tablist">
+                    <button type="button" class="seg-option active" data-tab="leaderboard" role="tab">Leaderboard</button>
+                    <button type="button" class="seg-option" data-tab="graphs" role="tab">Graphs</button>
+                </div>
+                <div class="seg-control" id="agg-mode-switch" role="group" aria-label="Mean or Median">
+                    <button type="button" class="seg-option active" data-agg="mean">Mean</button>
+                    <button type="button" class="seg-option" data-agg="median">Median</button>
+                </div>
+            </div>
+            <div class="sidebar-body" id="sidebar-body"></div>
+        </aside>
+    </div>
+
+    <!-- Full-Workspace Smooth CR Viewer Overlay -->
+    <div class="cr-viewer-overlay" id="cr-viewer-overlay" hidden></div>
+
+    <!-- Shared Markdown Description Hover Tooltip -->
+    <div class="desc-tooltip" id="desc-tooltip" hidden></div>
+
+    <!-- Modal: Setup Wizard / Settings -->
+    <div class="modal-backdrop" id="settings-modal" hidden>
+        <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+            <div class="modal-header">
+                <div>
+                    <h2 class="modal-title" id="settings-modal-title">Settings</h2>
+                    <p class="modal-subtitle" id="settings-modal-subtitle">Configure GitLab tokens, live cron schedules, Darcula theme sliders, CR viewer &amp; Toggl.</p>
+                </div>
+                <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                </button>
+            </div>
+            <div class="settings-shell">
+                <nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
+                    <button type="button" class="settings-tab active" data-stab="gitlab">GitLab &amp; Auth</button>
+                    <button type="button" class="settings-tab" data-stab="cron">Schedules (Cron)</button>
+                    <button type="button" class="settings-tab" data-stab="theme">Theme &amp; Colors</button>
+                    <button type="button" class="settings-tab" data-stab="viewer">CR Viewer &amp; Minimap</button>
+                    <button type="button" class="settings-tab" data-stab="toggl">Toggl &amp; Templates</button>
+                </nav>
+                <div class="settings-content" id="settings-content"></div>
+            </div>
+            <div class="modal-footer" id="settings-footer">
+                <span class="muted-sm" id="settings-footer-note">Changes apply live without restarting containers.</span>
+                <div class="modal-footer-actions">
+                    <button type="button" class="btn btn-primary" id="btn-settings-done">Done</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Request a Column -->
+    <div class="modal-backdrop" id="col-request-modal" hidden>
+        <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="col-req-modal-title">
+            <div class="modal-header">
+                <h2 class="modal-title" id="col-req-modal-title">Request a table column</h2>
+                <button type="button" class="icon-btn" data-close-modal="col-request-modal" aria-label="Close">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                </button>
+            </div>
+            <form id="col-request-form" class="modal-body form-stack">
+                <p class="muted-sm">Submitted requests are saved in PostgreSQL and appear as a shared header notification for all connected users until resolved or dismissed.</p>
+                <label class="field">
+                    <span>Column name</span>
+                    <input type="text" id="col-req-name" class="text-input" placeholder="e.g. Target Branch, Coverage %, Milestone" required>
+                </label>
+                <label class="field">
+                    <span>What should it display?</span>
+                    <textarea id="col-req-desc" class="text-area" rows="3" placeholder="e.g. Show line coverage % from latest Cobertura artifact next to Pipeline status." required></textarea>
+                </label>
+                <div class="modal-footer-inline">
+                    <button type="button" class="btn btn-ghost" data-close-modal="col-request-modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Submit request</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: VPN Down / GitLab Unreachable -->
+    <div class="modal-backdrop" id="vpn-modal" hidden>
+        <div class="modal-dialog modal-sm vpn-dialog" role="alertdialog" aria-modal="true" aria-labelledby="vpn-modal-title">
+            <div class="modal-header">
+                <div class="vpn-title-wrap">
+                    <span class="vpn-icon-ring">
+                        <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 2L1.5 13.5h13L8 2z"/><path d="M8 6v3.5M8 11.7h.01"/></svg>
+                    </span>
+                    <h2 class="modal-title" id="vpn-modal-title">GitLab unreachable — VPN may be down</h2>
+                </div>
+            </div>
+            <div class="modal-body">
+                <p>Background sync and CR write actions cannot reach <code class="mono-inline">https://gitlab.company.internal</code>.</p>
+                <div class="vpn-detail-box mono-sm" id="vpn-error-detail">
+                    Error: ETIMEDOUT connecting to gitlab.company.internal:443 (triggered by worker / 30s healthcheck; 401/403 auth errors never trigger this popup).
+                </div>
+                <p class="muted-sm" id="vpn-probe-status">Auto-probing every 30s while users are online. This dialog closes automatically when connectivity recovers.</p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" id="btn-vpn-dismiss">Dismiss preview</button>
+                <button type="button" class="btn btn-primary" id="btn-vpn-retry">Retry now</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Editable Pre-Filled Toggl Log Dialog -->
+    <div class="modal-backdrop" id="toggl-modal" hidden>
+        <div class="modal-dialog modal-md" role="dialog" aria-modal="true" aria-labelledby="toggl-modal-title">
+            <div class="modal-header">
+                <div>
+                    <h2 class="modal-title" id="toggl-modal-title">Log review time to Toggl</h2>
+                    <p class="modal-subtitle" id="toggl-modal-subtitle"></p>
+                </div>
+                <button type="button" class="icon-btn" id="btn-toggl-close" aria-label="Close">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+                </button>
+            </div>
+            <form id="toggl-log-form" class="modal-body form-stack">
+                <div class="toggl-rounding-callout" id="toggl-rounding-callout"></div>
+                <label class="field">
+                    <span>Entry template</span>
+                    <select id="toggl-tpl-select" class="text-input"></select>
+                </label>
+                <div class="form-row-2">
+                    <label class="field">
+                        <span>Toggl project</span>
+                        <input type="text" id="toggl-project-input" class="text-input" required>
+                    </label>
+                    <label class="field">
+                        <span>Duration (minutes)</span>
+                        <input type="number" id="toggl-minutes-input" class="text-input mono-sm" min="1" max="480" required>
+                    </label>
+                </div>
+                <label class="field">
+                    <span>Description</span>
+                    <input type="text" id="toggl-desc-input" class="text-input" required>
+                </label>
+                <label class="field">
+                    <span>Tags (comma-separated)</span>
+                    <input type="text" id="toggl-tags-input" class="text-input">
+                </label>
+                <div class="modal-footer-inline">
+                    <button type="button" class="btn btn-ghost" id="btn-toggl-skip">Skip logging</button>
+                    <button type="submit" class="btn btn-primary" id="btn-toggl-submit">Log to Toggl</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Toast Notification Stack -->
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="app.js"></script>
+</body>
+</html>
