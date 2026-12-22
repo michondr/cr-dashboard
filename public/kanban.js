@@ -469,7 +469,7 @@ function buildKanbanCard(mr, variant, {
 
     const main = el('div', 'k-card-main');
 
-    // Top row: project avatar + Jira + !iid on left; diff +/- + age on right
+    // Top row: project avatar + Jira + !iid
     const top = el('div', 'k-card-top');
     const ids = el('div', 'k-card-ids');
     if (mr.project) {
@@ -489,16 +489,7 @@ function buildKanbanCard(mr, variant, {
         }
     }
     ids.appendChild(el('span', 'muted-xs mono-sm', `!${mr.iid}`));
-
-    const topRight = el('div', 'k-card-right');
-    if (mr.additions != null || mr.deletions != null) {
-        topRight.append(
-            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
-            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
-        );
-    }
-    topRight.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
-    top.append(ids, topRight);
+    top.appendChild(ids);
 
     // Title opens Smooth CR Viewer on normal click (Ctrl/Cmd/middle-click opens GitLab)
     const titleWrap = el('h3', 'k-card-title');
@@ -570,15 +561,25 @@ function buildKanbanCard(mr, variant, {
     }
     card.appendChild(main);
 
-    // Author avatar aligned cleanly on the right side of the card with full-name tooltip
+    // Right column: diff +/- & age at top-right, author avatar anchored at bottom-right
+    const aside = el('div', 'k-card-aside');
+    const topRight = el('div', 'k-card-right');
+    if (mr.additions != null || mr.deletions != null) {
+        topRight.append(
+            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
+        );
+    }
+    topRight.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
+    aside.appendChild(topRight);
+
     if (mr.author) {
-        const aside = el('div', 'k-card-aside');
         const av = avatarImage(mr.author, 'k-card-author-avatar');
         av.title = mr.author.name || '';
         av.setAttribute('aria-label', `Author: ${mr.author.name || ''}`);
         aside.appendChild(av);
-        card.appendChild(aside);
     }
+    card.appendChild(aside);
 
     return card;
 }

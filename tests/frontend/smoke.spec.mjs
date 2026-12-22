@@ -1095,17 +1095,29 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(1);
     await expect(colApproved.locator('.k-card[data-mr-id="213"] .pill-merged')).toContainText('Merged');
 
-    // Kanban cards show CI pills (CI: pass on MR 211), right-aligned author avatar, and NO card-level Approve/Reject buttons
+    // Kanban cards show CI pills (CI: pass on MR 211), right column with +/- & age above bottom-right author avatar, and NO card-level Approve/Reject buttons
     const card211 = colRejected.locator('.k-card[data-mr-id="211"]');
     await expect(card211.locator('.pill-ci-pass')).toHaveText('CI: pass');
     await expect(page.locator('#kanban-grid .k-action-approve')).toHaveCount(0);
     await expect(page.locator('#kanban-grid .k-action-request-changes')).toHaveCount(0);
-    const avatarOnRight = await card211.evaluate((card) => {
+    const asideLayout = await card211.evaluate((card) => {
         const main = card.querySelector('.k-card-main').getBoundingClientRect();
         const aside = card.querySelector('.k-card-aside').getBoundingClientRect();
-        return aside.left >= main.right - 1;
+        const meta = card.querySelector('.k-card-aside .k-card-right').getBoundingClientRect();
+        const avatar = card.querySelector('.k-card-aside .k-card-author-avatar').getBoundingClientRect();
+        return {
+            asideOnRight: aside.left >= main.right - 1,
+            metaAboveAvatar: meta.bottom <= avatar.top + 1,
+            avatarNearBottom: Math.abs(aside.bottom - avatar.bottom) <= 2,
+            avatarNearRight: Math.abs(aside.right - avatar.right) <= 2,
+        };
     });
-    expect(avatarOnRight).toBe(true);
+    expect(asideLayout).toEqual({
+        asideOnRight: true,
+        metaAboveAvatar: true,
+        avatarNearBottom: true,
+        avatarNearRight: true,
+    });
 
     // 8. Clear approved empties Approved (Standup) (including merged MR 213) and persists across reload
     await page.locator('#btn-clear-approved').click();

@@ -1071,7 +1071,7 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     padding: 6px 8px;
     display: flex;
     flex-direction: row;
-    align-items: center;
+    align-items: stretch;
     gap: 8px;
     cursor: pointer;
     transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
@@ -1130,9 +1130,11 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .k-card-aside {
     flex-shrink: 0;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    align-self: center;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: space-between;
+    align-self: stretch;
+    gap: 6px;
 }
 .k-card-author-avatar,
 .k-card-author-avatar-fallback {
@@ -1167,9 +1169,12 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .k-card-right {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 5px;
     flex-shrink: 0;
     font-size: 11px;
+    line-height: 16px;
+    white-space: nowrap;
 }
 .k-card .project-avatar,
 .k-card .project-avatar-fallback {
