@@ -125,6 +125,74 @@ class DiffBlockCache {
     }
 }
 
+const NOTE_EXTERNAL_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7 9"/><path d="M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"/></svg>';
+const NOTE_COPY_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v1"/></svg>';
+const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+
+/**
+ * Resolves a GitLab note permalink (`<mr.web_url>#note_<id>`) from the note's
+ * backend `web_url` field with safe fallback to the MR's `web_url` + numeric ID.
+ */
+export function resolveNoteWebUrl(note, mrWebUrl = '') {
+    if (note && typeof note.web_url === 'string' && note.web_url.trim() !== '') {
+        return note.web_url.trim();
+    }
+    const base = String(mrWebUrl || '').trim().replace(/\/+$/, '');
+    const id = note && note.id != null ? String(note.id).trim() : '';
+    if (base && /^\d+$/.test(id)) {
+        return `${base}#note_${id}`;
+    }
+    return null;
+}
+
+/**
+ * Copies text to the clipboard using `navigator.clipboard.writeText` when
+ * available in secure contexts, automatically falling back to a temporary
+ * `<textarea>` + `document.execCommand('copy')` on plain HTTP origins.
+ */
+export async function copyTextToClipboard(text, env = {}) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    const nav = env.navigator !== undefined ? env.navigator : (typeof navigator !== 'undefined' ? navigator : null);
+    const doc = env.document !== undefined ? env.document : (typeof document !== 'undefined' ? document : null);
+
+    if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        try {
+            await nav.clipboard.writeText(value);
+            return true;
+        } catch {
+            // Fall through to execCommand('copy') fallback (common on non-HTTPS origins)
+        }
+    }
+
+    if (!doc || typeof doc.createElement !== 'function' || !doc.body) {
+        return false;
+    }
+
+    const ta = doc.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    doc.body.appendChild(ta);
+    try {
+        ta.focus();
+        ta.select();
+        if (typeof ta.setSelectionRange === 'function') {
+            ta.setSelectionRange(0, value.length);
+        }
+        return typeof doc.execCommand === 'function' ? Boolean(doc.execCommand('copy')) : false;
+    } catch {
+        return false;
+    } finally {
+        if (ta.parentNode) {
+            ta.parentNode.removeChild(ta);
+        }
+    }
+}
+
 export class CrViewerController {
     constructor(deps) {
         this.deps = deps;
@@ -1837,6 +1905,7 @@ export class CrViewerController {
 
         if (!collapsed) {
             const notesWrap = el('div', 'inline-disc-notes');
+            const mrWebUrl = (this.mr && this.mr.web_url) || '';
             for (const note of disc.notes || []) {
                 const authorName = (note.author && note.author.name) || 'Reviewer';
                 const initials = authorName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase() || '?';
@@ -1846,6 +1915,45 @@ export class CrViewerController {
                 av.style.background = 'var(--accent)';
                 const ts = (note.created_at || '').slice(0, 16).replace('T', ' ');
                 meta.append(av, el('strong', '', authorName), el('span', 'muted-sm', ts));
+
+                const noteUrl = resolveNoteWebUrl(note, mrWebUrl);
+                if (noteUrl) {
+                    const noteActions = el('div', 'inline-note-actions');
+
+                    const openLink = el('a', 'note-action-btn note-open-gitlab');
+                    openLink.href = noteUrl;
+                    openLink.target = '_blank';
+                    openLink.rel = 'noopener noreferrer';
+                    openLink.title = 'Open note in GitLab';
+                    openLink.setAttribute('aria-label', 'Open note in GitLab');
+                    openLink.innerHTML = NOTE_EXTERNAL_SVG;
+
+                    const copyBtn = el('button', 'note-action-btn note-copy-link');
+                    copyBtn.type = 'button';
+                    copyBtn.title = 'Copy GitLab link';
+                    copyBtn.setAttribute('aria-label', 'Copy GitLab link');
+                    copyBtn.dataset.noteUrl = noteUrl;
+                    copyBtn.innerHTML = NOTE_COPY_SVG;
+                    let resetTimer = null;
+                    copyBtn.addEventListener('click', async () => {
+                        const ok = await copyTextToClipboard(noteUrl);
+                        if (ok) {
+                            copyBtn.classList.add('is-copied');
+                            copyBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
+                            clearTimeout(resetTimer);
+                            resetTimer = setTimeout(() => {
+                                copyBtn.classList.remove('is-copied');
+                                copyBtn.innerHTML = NOTE_COPY_SVG;
+                            }, 1500);
+                        } else {
+                            this.deps.onToast('Could not copy link to clipboard.', 'warn');
+                        }
+                    });
+
+                    noteActions.append(openLink, copyBtn);
+                    meta.appendChild(noteActions);
+                }
+
                 const body = el('div', 'inline-note-body', note.body || '');
                 item.append(meta, body);
                 notesWrap.appendChild(item);

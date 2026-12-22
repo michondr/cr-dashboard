@@ -607,12 +607,18 @@ final class Phase4ApiTest extends TestCase
         $discs = $listBody['discussions'];
         self::assertCount(1, $discs);
         self::assertSame('d-1', $discs[0]['id']);
+        /** @var list<array<string, mixed>> $listNotes */
+        $listNotes = $discs[0]['notes'];
+        self::assertSame(
+            'https://gitlab.example.test/group/app/-/merge_requests/820#note_101',
+            $listNotes[0]['web_url'],
+        );
 
         // POST without PAT -> 401
         $noPat = $controller->create(820, Request::create('/api/mrs/820/discussions', 'POST'));
         self::assertSame(401, $noPat->getStatusCode());
 
-        // POST inline discussion with PAT -> 201
+        // POST inline discussion with PAT -> 201 with GitLab note permalink web_url
         $createReq = Request::create(
             '/api/mrs/820/discussions',
             'POST',
@@ -626,9 +632,17 @@ final class Phase4ApiTest extends TestCase
                 'new_line' => 24,
             ]),
         );
-        self::assertSame(201, $controller->create(820, $createReq)->getStatusCode());
+        $createResp = $controller->create(820, $createReq);
+        self::assertSame(201, $createResp->getStatusCode());
+        $createBody = $this->decodeJson($createResp->getContent());
+        /** @var array{notes: list<array<string, mixed>>} $createdDisc */
+        $createdDisc = $createBody['discussion'];
+        self::assertSame(
+            'https://gitlab.example.test/group/app/-/merge_requests/820#note_102',
+            $createdDisc['notes'][0]['web_url'],
+        );
 
-        // POST reply -> 201
+        // POST reply -> 201 with GitLab note permalink web_url
         $replyReq = Request::create(
             '/api/mrs/820/discussions/d-1/notes',
             'POST',
@@ -638,7 +652,15 @@ final class Phase4ApiTest extends TestCase
             ['HTTP_X_GITLAB_TOKEN' => 'glpat-ok'],
             (string) json_encode(['body' => 'Done!']),
         );
-        self::assertSame(201, $controller->reply(820, 'd-1', $replyReq)->getStatusCode());
+        $replyResp = $controller->reply(820, 'd-1', $replyReq);
+        self::assertSame(201, $replyResp->getStatusCode());
+        $replyBody = $this->decodeJson($replyResp->getContent());
+        /** @var array<string, mixed> $replyNote */
+        $replyNote = $replyBody['note'];
+        self::assertSame(
+            'https://gitlab.example.test/group/app/-/merge_requests/820#note_103',
+            $replyNote['web_url'],
+        );
 
         // PATCH resolve -> 200
         $resolveReq = Request::create(

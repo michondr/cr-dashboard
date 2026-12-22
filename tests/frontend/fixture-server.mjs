@@ -367,8 +367,11 @@ function resetPhase4State() {
     coverageOverrides = new Map();
     loggedTogglEntries = [];
 
-    // Pre-seed one realistic inline discussion on MR 201 and MR 207
+    // Pre-seed one realistic inline discussion on MR 201, 204, and 207
     for (const mrId of [201, 204, 207]) {
+        const mrObj = (fixture.mrs || []).find((m) => Number(m.id) === mrId);
+        const mrBase = String((mrObj && mrObj.web_url) || `https://gitlab.example.test/group/app/-/merge_requests/${mrId}`).replace(/\/+$/, '');
+        const noteId = mrId * 100 + 1;
         mrDiscussions.set(mrId, [
             {
                 id: `disc_${mrId}_1`,
@@ -384,7 +387,8 @@ function resetPhase4State() {
                 resolved: false,
                 notes: [
                     {
-                        id: `note_${mrId}_1`,
+                        id: String(noteId),
+                        web_url: `${mrBase}#note_${noteId}`,
                         body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
                         created_at: '2026-11-24T13:10:00+00:00',
                         author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
@@ -1157,8 +1161,11 @@ const server = http.createServer((req, res) => {
         }
         readBody(req, (raw) => {
             const input = JSON.parse(raw || '{}');
+            const mrObj = (fixture.mrs || []).find((m) => Number(m.id) === mrId) || allMrs.find((m) => Number(m.id) === mrId);
+            const mrBase = String((mrObj && mrObj.web_url) || `https://gitlab.example.test/group/app/-/merge_requests/${mrId}`).replace(/\/+$/, '');
+            const noteId = String(Date.now());
             const created = {
-                id: `disc_${mrId}_${Date.now()}`,
+                id: `disc_${mrId}_${noteId}`,
                 file_path: input.file_path || null,
                 old_path: input.old_path || input.file_path || null,
                 old_line: input.old_line ?? null,
@@ -1171,7 +1178,8 @@ const server = http.createServer((req, res) => {
                 resolved: false,
                 notes: [
                     {
-                        id: `note_${Date.now()}`,
+                        id: noteId,
+                        web_url: `${mrBase}#note_${noteId}`,
                         body: input.body || '',
                         created_at: new Date().toISOString(),
                         author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
@@ -1206,8 +1214,12 @@ const server = http.createServer((req, res) => {
                 res.end(JSON.stringify({ ok: false, error: 'Discussion not found' }));
                 return;
             }
+            const mrObj = (fixture.mrs || []).find((m) => Number(m.id) === mrId) || allMrs.find((m) => Number(m.id) === mrId);
+            const mrBase = String((mrObj && mrObj.web_url) || `https://gitlab.example.test/group/app/-/merge_requests/${mrId}`).replace(/\/+$/, '');
+            const noteId = String(Date.now());
             const note = {
-                id: `note_${Date.now()}`,
+                id: noteId,
+                web_url: `${mrBase}#note_${noteId}`,
                 body: input.body || '',
                 created_at: new Date().toISOString(),
                 author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },

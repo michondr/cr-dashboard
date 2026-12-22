@@ -1468,13 +1468,29 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await page.locator('.cr-file-card').first().locator('.seen-checkbox-input').uncheck();
     await expect(page.locator('.inline-disc')).toHaveCount(1);
 
-    // Reply to inline discussion via Ctrl+Enter (no stray newline inserted) & resolve it
+    // Existing note has top-right "Open in GitLab" (#note_<id>) link + "Copy link" button (including plain-HTTP execCommand fallback!)
+    const existingOpenLink = page.locator('.inline-note .note-open-gitlab').first();
+    await expect(existingOpenLink).toHaveAttribute('target', '_blank');
+    await expect(existingOpenLink).toHaveAttribute('href', /#note_\d+$/);
+    const existingCopyBtn = page.locator('.inline-note .note-copy-link').first();
+    await expect(existingCopyBtn).toBeVisible();
+    // Simulate non-secure HTTP origin (no navigator.clipboard) -> fallback copy still succeeds and shows "Copied"
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    });
+    await existingCopyBtn.click();
+    await expect(existingCopyBtn).toHaveClass(/is-copied/);
+    await expect(existingCopyBtn).toContainText('Copied');
+
+    // Reply to inline discussion via Ctrl+Enter (no stray newline inserted) & verify reply note also gets Open + Copy buttons
     const replyBox = page.locator('.inline-reply-form textarea');
     await replyBox.fill('Great catch — extracted to RuntimeConfig.');
     await replyBox.press('Control+Enter');
     await expect(page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' })).toBeVisible();
     const replyText = await page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' }).textContent();
     expect(replyText).toBe('Great catch — extracted to RuntimeConfig.');
+    await expect(page.locator('.inline-note .note-open-gitlab')).toHaveCount(2);
+    await expect(page.locator('.inline-note .note-copy-link')).toHaveCount(2);
 
     await page.locator('.disc-resolve-btn').click();
     await expect(page.locator('.inline-disc')).toHaveClass(/is-resolved/);
@@ -1493,6 +1509,8 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     expect(discReq.headers()['x-gitlab-token']).toBe('glpat-john-test-token');
     expect(discReq.postDataJSON().body).toBe('New inline note from side-by-side view');
     await expect(page.locator('.inline-note-body', { hasText: 'New inline note from side-by-side view' })).toBeVisible();
+    await expect(page.locator('.inline-note .note-open-gitlab').last()).toHaveAttribute('href', /#note_\d+$/);
+    await expect(page.locator('.inline-note .note-copy-link').last()).toBeVisible();
 
     // Click Approve -> opens editable pre-filled Toggl log modal with 15 min minimum rounding
     // and auto-loads real Toggl workspaces & projects from /api/toggl/metadata

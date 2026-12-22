@@ -13,12 +13,14 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
+use function ctype_digit;
 use function is_array;
 use function is_bool;
 use function is_int;
 use function is_numeric;
 use function is_string;
 use function json_decode;
+use function rtrim;
 use function sprintf;
 use function time;
 use function trim;
@@ -71,13 +73,14 @@ final class DiscussionController
             return new JsonResponse(['discussions' => []]);
         }
 
+        $mrWebUrl = is_string($mr['web_url'] ?? null) ? trim($mr['web_url']) : '';
         $discussions = [];
         foreach ($decoded as $raw) {
             if (!is_array($raw)) {
                 continue;
             }
             /** @var array<string, mixed> $raw */
-            $normalized = $this->normalizeDiscussion($raw);
+            $normalized = $this->normalizeDiscussion($raw, $mrWebUrl);
             if ($normalized !== null) {
                 $discussions[] = $normalized;
             }
@@ -170,8 +173,9 @@ final class DiscussionController
         }
         $this->healthService->reportSuccess($now);
 
+        $mrWebUrl = is_string($mr['web_url'] ?? null) ? trim($mr['web_url']) : '';
         $decoded = json_decode($probe['body'], true);
-        $discussion = is_array($decoded) ? $this->normalizeDiscussion($decoded) : null;
+        $discussion = is_array($decoded) ? $this->normalizeDiscussion($decoded, $mrWebUrl) : null;
 
         return new JsonResponse([
             'ok' => true,
@@ -221,8 +225,9 @@ final class DiscussionController
         }
         $this->healthService->reportSuccess($now);
 
+        $mrWebUrl = is_string($mr['web_url'] ?? null) ? trim($mr['web_url']) : '';
         $decoded = json_decode($probe['body'], true);
-        $note = is_array($decoded) ? $this->normalizeNote($decoded) : null;
+        $note = is_array($decoded) ? $this->normalizeNote($decoded, $mrWebUrl) : null;
 
         return new JsonResponse([
             'ok' => true,
@@ -281,7 +286,7 @@ final class DiscussionController
      *
      * @return null|array<string, mixed>
      */
-    private function normalizeDiscussion(array $raw): null|array
+    private function normalizeDiscussion(array $raw, string $mrWebUrl = ''): null|array
     {
         $notesRaw = $raw['notes'] ?? null;
         if (!is_array($notesRaw)) {
@@ -327,7 +332,7 @@ final class DiscussionController
                 $startSha = is_string($position['start_sha'] ?? null) ? $position['start_sha'] : null;
             }
 
-            $notes[] = $this->normalizeNote($noteRaw);
+            $notes[] = $this->normalizeNote($noteRaw, $mrWebUrl);
         }
 
         if ($notes === []) {
@@ -355,12 +360,17 @@ final class DiscussionController
      *
      * @return array<string, mixed>
      */
-    private function normalizeNote(array $note): array
+    private function normalizeNote(array $note, string $mrWebUrl = ''): array
     {
         $author = is_array($note['author'] ?? null) ? $note['author'] : [];
+        $noteId = is_int($note['id'] ?? null) || is_string($note['id'] ?? null) ? trim((string) $note['id']) : '';
+        $webUrl = $mrWebUrl !== '' && $noteId !== '' && ctype_digit($noteId)
+            ? rtrim($mrWebUrl, '/') . '#note_' . $noteId
+            : null;
 
         return [
-            'id' => is_int($note['id'] ?? null) || is_string($note['id'] ?? null) ? (string) $note['id'] : '',
+            'id' => $noteId,
+            'web_url' => $webUrl,
             'body' => is_string($note['body'] ?? null) ? $note['body'] : '',
             'created_at' => is_string($note['created_at'] ?? null) ? $note['created_at'] : '',
             'author' => [

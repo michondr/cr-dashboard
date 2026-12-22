@@ -39,6 +39,10 @@ import {
     highlightLine,
     highlightHunkLines,
 } from '../../public/syntax.js';
+import {
+    resolveNoteWebUrl,
+    copyTextToClipboard,
+} from '../../public/cr-viewer.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -394,4 +398,75 @@ test('PhpStorm Darcula syntax highlighter detects languages, tokenizes PHP/JS/JS
     // Unknown file extension falls back to safe escaped plain text
     const plain = highlightHunkLines([{ type: 'context', text: '<raw>&"text"' }], 'data.unknown');
     assert.equal(plain[0], '&lt;raw&gt;&amp;&quot;text&quot;');
+});
+
+test('resolveNoteWebUrl builds #note_<id> links and copyTextToClipboard supports Clipboard API + HTTP execCommand fallback', async () => {
+    assert.equal(
+        resolveNoteWebUrl({ id: '123', web_url: 'https://gitlab.example/mr/1#note_123' }, 'https://other/mr/1'),
+        'https://gitlab.example/mr/1#note_123',
+    );
+    assert.equal(
+        resolveNoteWebUrl({ id: 456 }, 'https://gitlab.example/group/app/-/merge_requests/9/'),
+        'https://gitlab.example/group/app/-/merge_requests/9#note_456',
+    );
+    assert.equal(resolveNoteWebUrl({ id: 'non-numeric' }, 'https://gitlab.example/mr/1'), null);
+
+    // Path 1: modern navigator.clipboard.writeText
+    let written = null;
+    const okModern = await copyTextToClipboard('https://gitlab.example/mr/9#note_456', {
+        navigator: {
+            clipboard: {
+                writeText: async (txt) => {
+                    written = txt;
+                },
+            },
+        },
+        document: null,
+    });
+    assert.equal(okModern, true);
+    assert.equal(written, 'https://gitlab.example/mr/9#note_456');
+
+    // Path 2: non-secure plain HTTP fallback via temporary textarea + document.execCommand('copy')
+    let copiedViaExec = null;
+    let appended = false;
+    let removed = false;
+    const fakeTa = {
+        value: '',
+        style: {},
+        parentNode: null,
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+    };
+    const fakeDoc = {
+        body: {
+            appendChild(node) {
+                appended = true;
+                node.parentNode = fakeDoc.body;
+            },
+            removeChild(node) {
+                removed = true;
+                node.parentNode = null;
+            },
+        },
+        createElement() {
+            return fakeTa;
+        },
+        execCommand(cmd) {
+            if (cmd === 'copy') {
+                copiedViaExec = fakeTa.value;
+                return true;
+            }
+            return false;
+        },
+    };
+    const okFallback = await copyTextToClipboard('https://gitlab.example/mr/9#note_789', {
+        navigator: {},
+        document: fakeDoc,
+    });
+    assert.equal(okFallback, true);
+    assert.equal(appended, true);
+    assert.equal(removed, true);
+    assert.equal(copiedViaExec, 'https://gitlab.example/mr/9#note_789');
 });
