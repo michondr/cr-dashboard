@@ -143,7 +143,7 @@ final class ReviewActionController
 
         $now = time();
         $userProbe = $this->reviewClient->verifyPersonalUser($pat);
-        $userError = $this->errorResponseForGitLabProbe($userProbe, $now, 'Personal PAT verification failed.');
+        $userError = $this->errorResponseForGitLabProbe($userProbe, $now, 'Personal PAT verification failed.', $pat);
         if ($userError !== null) {
             return $userError;
         }
@@ -179,6 +179,7 @@ final class ReviewActionController
             $actionProbe,
             $now,
             $action === 'approve' ? 'Failed to approve merge request.' : 'Failed to request changes on merge request.',
+            $pat,
         );
         if ($actionError !== null) {
             return $actionError;
@@ -228,13 +229,14 @@ final class ReviewActionController
         array $probe,
         int $now,
         string $fallbackMessage,
+        null|string $redactToken = null,
     ): null|JsonResponse {
         $status = $probe['status'];
         if ($status >= 200 && $status < 300) {
             return null;
         }
 
-        $classified = GitLabConnectivityClassifier::classifyResponse($status, $probe['body']);
+        $classified = GitLabConnectivityClassifier::classifyResponse($status, $probe['body'], $redactToken);
         if ($classified['vpn_down']) {
             $exception = $status === 0
                 ? GitLabException::transportError($classified['error'] ?? $fallbackMessage)
@@ -251,15 +253,22 @@ final class ReviewActionController
         }
 
         if ($classified['auth_error']) {
+            $detail = $classified['upstream_detail'];
+            $message = $detail !== null
+                ? sprintf('GitLab rejected personal PAT (HTTP %d): %s', $status, $detail)
+                : sprintf(
+                    'Personal GitLab PAT was rejected (HTTP %d). Check your personal PAT scopes in Settings.',
+                    $status,
+                );
+
             return new JsonResponse([
                 'ok' => false,
                 'vpn_down' => false,
                 'auth_error' => true,
                 'status_code' => $status,
-                'error' => sprintf(
-                    'Personal GitLab PAT was rejected (HTTP %d). Check your personal PAT in Settings → GitLab & Auth.',
-                    $status,
-                ),
+                'error_code' => $classified['error_code'],
+                'required_scope' => $classified['required_scope'],
+                'error' => $message,
             ], $status);
         }
 
@@ -268,6 +277,7 @@ final class ReviewActionController
             'vpn_down' => false,
             'auth_error' => false,
             'status_code' => $status,
+            'error_code' => $classified['error_code'],
             'error' => $classified['error'] ?? $fallbackMessage,
         ], $status >= 400 && $status <= 499 ? $status : 502);
     }

@@ -656,6 +656,114 @@ final class Phase4ApiTest extends TestCase
         self::assertTrue($resolveBody['resolved']);
     }
 
+    public function testDiscussionCreateUsesCallerPersonalPatAndSurfaces403ScopeWithRedaction(): void
+    {
+        $this->seedMr(821, 10, 821, 'sha_821');
+        $capturedToken = '';
+        $secretPat = 'glpat-personal-readonly-9999';
+
+        $client = new class ($capturedToken) implements GitLabReviewActionClientInterface {
+            public function __construct(public string &$capturedToken)
+            {
+            }
+
+            public function verifyPersonalUser(string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function requestChangesMergeRequest(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                string $note = '',
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequestDiscussions(
+                int $projectId,
+                int $iid,
+                null|string $personalToken = null,
+            ): array {
+                return ['status' => 200, 'body' => '[]', 'seconds' => 0.01];
+            }
+
+            public function createInlineDiscussion(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                array $payload,
+            ): array {
+                $this->capturedToken = $personalToken;
+
+                return [
+                    'status' => 403,
+                    'body' => (string) json_encode([
+                        'error' => 'insufficient_scope',
+                        'error_description' => 'The request requires higher privileges for ' . $personalToken,
+                        'scope' => 'api',
+                    ]),
+                    'seconds' => 0.01,
+                ];
+            }
+
+            public function replyToDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 403, 'body' => '{"message":"403 Forbidden"}', 'seconds' => 0.01];
+            }
+
+            public function resolveDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                bool $resolved,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+        };
+
+        $controller = new DiscussionController(
+            new DbalMergeRequestRepository($this->connection),
+            $client,
+            $this->createHealthService(),
+        );
+        $req = Request::create(
+            '/api/mrs/821/discussions',
+            'POST',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => $secretPat],
+            (string) json_encode(['body' => 'Please extract helper', 'file_path' => 'src/App.php', 'new_line' => 12]),
+        );
+
+        $resp = $controller->create(821, $req);
+        self::assertSame($secretPat, $capturedToken);
+        self::assertSame(403, $resp->getStatusCode());
+        $body = $this->decodeJson($resp->getContent());
+        self::assertFalse($body['ok']);
+        self::assertTrue($body['auth_error']);
+        self::assertSame('insufficient_scope', $body['error_code']);
+        self::assertSame('api', $body['required_scope']);
+        self::assertIsString($body['error']);
+        self::assertStringContainsString('insufficient_scope', $body['error']);
+        self::assertStringContainsString('requires "api" scope', $body['error']);
+        self::assertStringNotContainsString($secretPat, $body['error']);
+        self::assertStringContainsString('[REDACTED]', $body['error']);
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();

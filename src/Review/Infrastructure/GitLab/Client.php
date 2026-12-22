@@ -38,7 +38,10 @@ use function usleep;
  * last page via the `Link: rel="next"` header, and requests are throttled to
  * `GITLAB_RPS` (default 8/s).
  */
-final class Client implements GitLabClientInterface, GitLabReviewActionClientInterface
+final class Client implements
+    GitLabClientInterface,
+    GitLabReviewActionClientInterface,
+    GitLabCredentialProbeInterface
 {
     /**
      * Seconds to wait for any single API request (connection + transfer).

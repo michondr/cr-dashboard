@@ -181,6 +181,7 @@ body {
 .changes-none { color: var(--text-muted); }
 .accent-link { color: var(--accent); }
 .status-text-ok { font-size: 12px; color: var(--ok); font-weight: 500; }
+.status-text-warn { font-size: 12px; color: var(--warn); font-weight: 500; }
 .status-text-fail { font-size: 12px; color: var(--fail); font-weight: 500; }
 
 /* ---------- Buttons & Inputs ---------- */
@@ -2684,7 +2685,23 @@ a.pill-ci:hover {
 .inline-disc-notes { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
 .inline-note-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 3px; font-size: 12px; }
 .inline-note-body { padding-left: 27px; font-size: 12.5px; line-height: 1.48; }
-.inline-reply-form { display: flex; gap: 8px; margin-top: 4px; padding-left: 27px; }
+.inline-reply-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    padding-left: 27px;
+}
+.inline-reply-textarea {
+    min-height: 44px;
+    resize: vertical;
+}
+.inline-reply-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
 
 .inline-composer {
     margin: 6px 14px 10px 66px;
@@ -2697,7 +2714,8 @@ a.pill-ci:hover {
     gap: 8px;
 }
 .inline-composer-title { font-size: 12px; font-weight: 600; color: var(--accent); }
-.inline-composer-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.inline-composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.inline-composer-hint { margin-right: auto; }
 
 /* Sublime-Style Minimap */
 .cr-minimap {

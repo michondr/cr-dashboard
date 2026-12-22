@@ -5,14 +5,16 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Config\RuntimeConfig;
-use App\Review\Infrastructure\GitLab\Client;
 use App\Review\Infrastructure\GitLab\GitLabConnectivityClassifier;
+use App\Review\Infrastructure\GitLab\GitLabCredentialProbeInterface;
 use App\Review\Infrastructure\Persistence\RefreshQueueStore;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
+use function implode;
+use function in_array;
 use function is_array;
 use function is_string;
 use function json_decode;
@@ -30,7 +32,7 @@ final class SettingsController
 {
     public function __construct(
         private readonly RuntimeConfig $runtimeConfig,
-        private readonly Client $gitlabClient,
+        private readonly GitLabCredentialProbeInterface $gitlabClient,
         private readonly null|RefreshQueueStore $refreshQueue = null,
         private readonly null|SyncStateStore $syncState = null,
     ) {
@@ -186,6 +188,43 @@ final class SettingsController
         $name = is_string($decoded['name'] ?? null) ? $decoded['name'] : '';
         $username = is_string($decoded['username'] ?? null) ? $decoded['username'] : '';
 
+        // Also inspect PAT scopes via `/personal_access_tokens/self` when supported
+        // so read-only PATs (`read_api` / `read_user`) immediately warn that `api`
+        // scope is required for posting discussions, approving, and requesting changes.
+        $scopes = null;
+        $hasWriteScope = null;
+        $scopeWarning = false;
+        $tokenProbe = $this->gitlabClient->probeWithCredentials($url, $pat, 'personal_access_tokens/self');
+        if ($tokenProbe['status'] >= 200 && $tokenProbe['status'] < 300) {
+            $tokenDecoded = json_decode($tokenProbe['body'], true);
+            if (is_array($tokenDecoded) && is_array($tokenDecoded['scopes'] ?? null)) {
+                $parsedScopes = [];
+                foreach ($tokenDecoded['scopes'] as $scope) {
+                    if (is_string($scope) && trim($scope) !== '') {
+                        $parsedScopes[] = trim($scope);
+                    }
+                }
+                $scopes = $parsedScopes;
+                $hasWriteScope = in_array('api', $parsedScopes, true);
+                $scopeWarning = !$hasWriteScope;
+            }
+        }
+
+        if ($scopes !== null) {
+            $scopeList = $scopes !== [] ? implode(', ', $scopes) : 'none';
+            $message = $hasWriteScope === true
+                ? sprintf('Verified as %s (@%s) — scopes: %s (write access OK).', $name, $username, $scopeList)
+                : sprintf(
+                    'Verified as %s (@%s) — scopes: %s '
+                    . '(warning: "api" scope required to post discussions, approve, or request changes).',
+                    $name,
+                    $username,
+                    $scopeList,
+                );
+        } else {
+            $message = sprintf('Verified as %s (@%s).', $name, $username);
+        }
+
         return new JsonResponse([
             'ok' => true,
             'user' => [
@@ -193,7 +232,10 @@ final class SettingsController
                 'name' => $name,
                 'username' => $username,
             ],
-            'message' => sprintf('Verified as %s (@%s).', $name, $username),
+            'scopes' => $scopes,
+            'has_write_scope' => $hasWriteScope,
+            'scope_warning' => $scopeWarning,
+            'message' => $message,
         ]);
     }
 

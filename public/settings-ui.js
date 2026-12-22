@@ -616,7 +616,13 @@ export class Phase2UiController {
                 });
                 const body = await resp.json();
                 patOut.textContent = body.message || (body.ok ? 'Verified.' : 'Verification failed.');
-                patOut.className = body.ok ? 'status-text-ok' : 'status-text-fail';
+                if (!body.ok) {
+                    patOut.className = 'status-text-fail';
+                } else if (body.scope_warning) {
+                    patOut.className = 'status-text-warn';
+                } else {
+                    patOut.className = 'status-text-ok';
+                }
             } catch (err) {
                 patOut.textContent = `Verification failed: ${err.message}`;
                 patOut.className = 'status-text-fail';

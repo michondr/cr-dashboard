@@ -1456,20 +1456,30 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await page.locator('.cr-file-card').first().locator('.seen-checkbox-input').uncheck();
     await expect(page.locator('.inline-disc')).toHaveCount(1);
 
-    // Reply to inline discussion & resolve it
-    await page.locator('.inline-reply-form input').fill('Great catch — extracted to RuntimeConfig.');
-    await page.locator('.inline-reply-form button[type="submit"]').click();
-    await expect(page.locator('.inline-note-body', { hasText: 'extracted to RuntimeConfig' })).toBeVisible();
+    // Reply to inline discussion via Ctrl+Enter (no stray newline inserted) & resolve it
+    const replyBox = page.locator('.inline-reply-form textarea');
+    await replyBox.fill('Great catch — extracted to RuntimeConfig.');
+    await replyBox.press('Control+Enter');
+    await expect(page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' })).toBeVisible();
+    const replyText = await page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' }).textContent();
+    expect(replyText).toBe('Great catch — extracted to RuntimeConfig.');
 
     await page.locator('.disc-resolve-btn').click();
     await expect(page.locator('.inline-disc')).toHaveClass(/is-resolved/);
 
-    // Start a brand-new inline discussion thread on a diff line in Side-by-side layout
+    // Start a brand-new inline discussion thread on a diff line in Side-by-side layout via Ctrl+Enter (sending personal X-GitLab-Token!)
     const firstCommentBtn = page.locator('.diff-split-right .diff-comment-trigger').first();
     await firstCommentBtn.click({ force: true });
     await expect(page.locator('.inline-composer')).toBeVisible();
-    await page.locator('.inline-composer textarea').fill('New inline note from side-by-side view');
-    await page.locator('.inline-composer button[type="submit"]').click();
+    await expect(page.locator('.inline-composer-hint').first()).toContainText('Ctrl+Enter');
+    const newDiscBox = page.locator('.inline-composer textarea');
+    await newDiscBox.fill('New inline note from side-by-side view');
+    const [discReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/mrs/201/discussions') && req.method() === 'POST'),
+        newDiscBox.press('Control+Enter'),
+    ]);
+    expect(discReq.headers()['x-gitlab-token']).toBe('glpat-john-test-token');
+    expect(discReq.postDataJSON().body).toBe('New inline note from side-by-side view');
     await expect(page.locator('.inline-note-body', { hasText: 'New inline note from side-by-side view' })).toBeVisible();
 
     // Click Approve -> opens editable pre-filled Toggl log modal with 15 min minimum rounding

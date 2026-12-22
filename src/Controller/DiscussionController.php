@@ -60,7 +60,7 @@ final class DiscussionController
             $pat !== '' ? $pat : null,
         );
 
-        $error = $this->errorResponseForProbe($probe, $now, 'Failed to fetch discussions.');
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to fetch discussions.', $pat);
         if ($error !== null) {
             return $error;
         }
@@ -164,7 +164,7 @@ final class DiscussionController
             $pat,
             $payload,
         );
-        $error = $this->errorResponseForProbe($probe, $now, 'Failed to create inline discussion.');
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to create inline discussion.', $pat);
         if ($error !== null) {
             return $error;
         }
@@ -215,7 +215,7 @@ final class DiscussionController
             $pat,
             $body,
         );
-        $error = $this->errorResponseForProbe($probe, $now, 'Failed to post reply.');
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to post reply.', $pat);
         if ($error !== null) {
             return $error;
         }
@@ -263,7 +263,7 @@ final class DiscussionController
             $pat,
             $resolved,
         );
-        $error = $this->errorResponseForProbe($probe, $now, 'Failed to update discussion resolution.');
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to update discussion resolution.', $pat);
         if ($error !== null) {
             return $error;
         }
@@ -375,14 +375,18 @@ final class DiscussionController
     /**
      * @param array{status: int, body: string, seconds: float} $probe
      */
-    private function errorResponseForProbe(array $probe, int $now, string $fallback): null|JsonResponse
-    {
+    private function errorResponseForProbe(
+        array $probe,
+        int $now,
+        string $fallback,
+        null|string $redactToken = null,
+    ): null|JsonResponse {
         $status = $probe['status'];
         if ($status >= 200 && $status < 300) {
             return null;
         }
 
-        $classified = GitLabConnectivityClassifier::classifyResponse($status, $probe['body']);
+        $classified = GitLabConnectivityClassifier::classifyResponse($status, $probe['body'], $redactToken);
         if ($classified['vpn_down']) {
             $exc = $status === 0
                 ? GitLabException::transportError($classified['error'] ?? $fallback)
@@ -399,12 +403,19 @@ final class DiscussionController
         }
 
         if ($classified['auth_error']) {
+            $detail = $classified['upstream_detail'];
+            $message = $detail !== null
+                ? sprintf('GitLab rejected request (HTTP %d): %s', $status, $detail)
+                : sprintf('GitLab token rejected (HTTP %d). Check your personal PAT scopes in Settings.', $status);
+
             return new JsonResponse([
                 'ok' => false,
                 'vpn_down' => false,
                 'auth_error' => true,
                 'status_code' => $status,
-                'error' => sprintf('GitLab token rejected (HTTP %d). Check your token in Settings.', $status),
+                'error_code' => $classified['error_code'],
+                'required_scope' => $classified['required_scope'],
+                'error' => $message,
             ], $status);
         }
 
@@ -413,6 +424,7 @@ final class DiscussionController
             'vpn_down' => false,
             'auth_error' => false,
             'status_code' => $status,
+            'error_code' => $classified['error_code'],
             'error' => $classified['error'] ?? $fallback,
         ], $status >= 400 && $status <= 499 ? $status : 502);
     }

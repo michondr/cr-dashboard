@@ -1460,6 +1460,23 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (url.pathname === '/api/settings/verify-pat' && req.method === 'POST') {
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        const isReadOnly = pat.includes('readonly');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            ok: true,
+            user: { id: 2, name: 'John Roe', username: 'jroe' },
+            scopes: isReadOnly ? ['read_api'] : ['api'],
+            has_write_scope: !isReadOnly,
+            scope_warning: isReadOnly,
+            message: isReadOnly
+                ? 'Verified as John Roe (@jroe) — scopes: read_api (warning: "api" scope required to post discussions, approve, or request changes).'
+                : 'Verified as John Roe (@jroe) — scopes: api (write access OK).',
+        }));
+        return;
+    }
+
     if (url.pathname === '/api/schedules' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ schedules: schedulesState }));

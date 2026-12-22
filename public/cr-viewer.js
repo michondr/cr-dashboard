@@ -1852,13 +1852,25 @@ export class CrViewerController {
             }
 
             const replyForm = el('form', 'inline-reply-form');
-            const input = document.createElement('input');
-            input.type = 'text';
-            input.className = 'text-input';
-            input.placeholder = 'Reply to thread (uses personal GitLab PAT)…';
+            const input = document.createElement('textarea');
+            input.className = 'text-area inline-reply-textarea';
+            input.rows = 2;
+            input.placeholder = 'Reply to thread (Ctrl+Enter to submit)…';
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    if (!sendBtn.disabled) {
+                        replyForm.requestSubmit();
+                    }
+                }
+            });
+            const replyActions = el('div', 'inline-reply-actions');
+            replyActions.appendChild(el('span', 'inline-composer-hint muted-xs', 'Ctrl+Enter to reply'));
             const sendBtn = el('button', 'btn btn-primary btn-xs', 'Reply');
             sendBtn.type = 'submit';
-            replyForm.append(input, sendBtn);
+            sendBtn.title = 'Post reply (Ctrl+Enter)';
+            replyActions.appendChild(sendBtn);
+            replyForm.append(input, replyActions);
             replyForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const text = input.value.trim();
@@ -1918,13 +1930,22 @@ export class CrViewerController {
         const textarea = document.createElement('textarea');
         textarea.className = 'text-area';
         textarea.rows = 3;
-        textarea.placeholder = 'Write a review comment (submitted with your personal GitLab PAT)…';
+        textarea.placeholder = 'Write a review comment (Ctrl+Enter to submit)…';
         textarea.value = this.composerDrafts.get(composerKey) || '';
         textarea.addEventListener('input', () => {
             this.composerDrafts.set(composerKey, textarea.value);
         });
+        textarea.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                if (!submitBtn.disabled) {
+                    form.requestSubmit();
+                }
+            }
+        });
 
         const actions = el('div', 'inline-composer-actions');
+        actions.appendChild(el('span', 'inline-composer-hint muted-xs', 'Ctrl+Enter to submit'));
         const cancelBtn = el('button', 'btn btn-ghost btn-sm', 'Cancel');
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => {
@@ -1934,6 +1955,7 @@ export class CrViewerController {
         });
         const submitBtn = el('button', 'btn btn-primary btn-sm', 'Start thread');
         submitBtn.type = 'submit';
+        submitBtn.title = 'Start thread (Ctrl+Enter)';
         actions.append(cancelBtn, submitBtn);
         form.append(textarea, actions);
 
