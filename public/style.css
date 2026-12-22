@@ -970,20 +970,20 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .kanban-col-body {
     flex: 1;
     overflow-y: auto;
-    padding: 10px;
+    padding: 7px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     touch-action: pan-y;
 }
 
 .kanban-subhead {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 650;
     color: var(--text-muted);
     letter-spacing: 0.03em;
     text-transform: uppercase;
-    padding: 4px 2px 2px;
+    padding: 2px 2px 1px;
 }
 .kanban-subhead.is-returned {
     color: var(--warn);
@@ -1020,15 +1020,15 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     margin-top: 14px;
 }
 
-/* Kanban MR Card */
+/* Kanban MR Card (compact high-density layout) */
 .k-card {
     background: var(--panel);
     border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: 10px 11px;
+    border-radius: var(--radius-sm);
+    padding: 7px 9px;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 4px;
     cursor: pointer;
     transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
 }
@@ -1052,25 +1052,52 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+    min-height: 18px;
 }
 .k-card-ids {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    min-width: 0;
+}
+.k-card-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    font-size: 11px;
+}
+.k-card .project-avatar,
+.k-card .project-avatar-fallback {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    font-size: 8.5px;
+}
+.k-card .avatar,
+.k-card .avatar-fallback {
+    width: 17px;
+    height: 17px;
+    font-size: 8.5px;
 }
 .k-jira-link {
     color: var(--accent);
     text-decoration: none;
     font-weight: 600;
+    font-size: 11px;
 }
 .k-jira-link:hover { text-decoration: underline; }
 .k-card-title {
     margin: 0;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
-    line-height: 1.38;
+    line-height: 1.26;
     color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
 }
 .k-card-title-link {
     color: inherit;
@@ -1080,26 +1107,51 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .k-card-badges {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
+    gap: 3px;
+}
+.k-card-badges .status-pill {
+    padding: 1px 6px;
+    font-size: 10.5px;
+    line-height: 15px;
 }
 .k-card-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     padding-top: 4px;
     border-top: 1px solid var(--border-subtle);
 }
-.k-card-author,
+.k-card-author {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+}
+.k-card-author-name {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .k-card-stats {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
 }
 .k-card-actions {
     display: flex;
-    gap: 6px;
-    padding-top: 2px;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+.k-card-actions .btn-xs {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+    line-height: 1;
 }
 
 /* Avatars, Project Chips & Status Pills */
@@ -2805,7 +2857,7 @@ kbd {
     line-height: 1.4;
 }
 
-/* Hidden Users Settings Panel */
+/* Hidden Users Settings Panel (compact high-density single-line rows) */
 .hidden-users-toolbar {
     display: flex;
     align-items: center;
@@ -2816,23 +2868,32 @@ kbd {
     flex: 1 1 220px;
 }
 .hidden-users-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-height: 310px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 4px 6px;
+    max-height: 360px;
     overflow-y: auto;
     padding-right: 4px;
+    align-content: start;
 }
 .hidden-user-row {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
+    gap: 7px;
+    padding: 4px 8px;
+    min-height: 28px;
     border-radius: var(--radius-sm);
     background: var(--bg);
     border: 1px solid var(--border);
     cursor: pointer;
+    line-height: 1.2;
     transition: border-color 120ms, background 120ms;
+}
+.hidden-user-row input[type="checkbox"] {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    flex-shrink: 0;
 }
 .hidden-user-row:hover {
     border-color: var(--border-strong);
@@ -2843,23 +2904,40 @@ kbd {
 }
 .hidden-user-info {
     display: flex;
-    flex-direction: column;
-    gap: 1px;
+    align-items: baseline;
+    gap: 6px;
     min-width: 0;
     flex: 1;
 }
 .hidden-user-name {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex-shrink: 1;
 }
-.hidden-user-meta {
-    font-size: 11.5px;
+.hidden-user-handle {
+    font-size: 11px;
     color: var(--text-muted);
     font-family: var(--font-mono);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 2;
+}
+.hidden-user-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    flex-shrink: 0;
+}
+.hidden-user-badge {
+    padding: 0 5px;
+    font-size: 10px;
+    line-height: 16px;
+    flex-shrink: 0;
 }
 
 /* VPN Dialog */

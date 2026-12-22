@@ -1130,12 +1130,14 @@ export class Phase2UiController {
                 const info = el('div', 'hidden-user-info');
                 info.append(
                     el('span', 'hidden-user-name', user.name || `User #${user.id}`),
-                    el('span', 'hidden-user-meta', `@${user.username || user.id} · ${user.mr_count ?? 0} MRs`),
+                    el('span', 'hidden-user-handle', `@${user.username || user.id}`),
                 );
+                const mrMeta = el('span', 'hidden-user-meta', `${user.mr_count ?? 0}`);
+                mrMeta.title = `${user.mr_count ?? 0} total MRs`;
 
-                row.append(cb, info);
+                row.append(cb, info, mrMeta);
                 if (hidden) {
-                    row.appendChild(el('span', 'pill-micro pill-warn', 'Hidden'));
+                    row.appendChild(el('span', 'pill-micro pill-warn hidden-user-badge', 'Hidden'));
                 }
                 listEl.appendChild(row);
             }

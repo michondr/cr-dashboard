@@ -410,7 +410,7 @@ function buildKanbanCard(mr, variant, {
         });
     }
 
-    // Top row: project avatar + Jira + !iid + pipeline
+    // Top row: project avatar + Jira + !iid on left; diff +/- + age + pipeline on right
     const top = el('div', 'k-card-top');
     const ids = el('div', 'k-card-ids');
     if (mr.project) {
@@ -432,6 +432,13 @@ function buildKanbanCard(mr, variant, {
     ids.appendChild(el('span', 'muted-xs mono-sm', `!${mr.iid}`));
 
     const topRight = el('div', 'k-card-right');
+    if (mr.additions != null || mr.deletions != null) {
+        topRight.append(
+            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
+        );
+    }
+    topRight.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
     if (mr.pipeline) {
         topRight.appendChild(renderPipeline(mr.pipeline));
     }
@@ -439,8 +446,10 @@ function buildKanbanCard(mr, variant, {
 
     // Title opens Smooth CR Viewer on normal click (Ctrl/Cmd/middle-click opens GitLab)
     const titleWrap = el('h3', 'k-card-title');
-    const titleLink = el('a', 'k-card-title-link', stripJiraPrefix(mr.title, mr.jira_ticket));
+    const cleanTitle = stripJiraPrefix(mr.title, mr.jira_ticket);
+    const titleLink = el('a', 'k-card-title-link', cleanTitle);
     titleLink.href = mr.web_url || '#';
+    titleLink.title = cleanTitle;
     titleLink.target = '_blank';
     titleLink.rel = 'noopener noreferrer';
     if (onOpenMr) {
@@ -453,14 +462,14 @@ function buildKanbanCard(mr, variant, {
     }
     titleWrap.appendChild(titleLink);
 
-    // Status pills
+    // Status & progress pills (compact single flex-wrap strip)
     const badges = el('div', 'k-card-badges');
     if (variant === 'returned') {
         const delta = mr.new_commits_since_review || 1;
         badges.appendChild(el(
             'span',
             'status-pill pill-returned',
-            `Returned after changes · +${delta} ${delta === 1 ? 'commit' : 'commits'}`,
+            `Returned after changes · +${delta}`,
         ));
     }
     if (mr.state === 'merged') {
@@ -474,7 +483,7 @@ function buildKanbanCard(mr, variant, {
         badges.appendChild(el('span', 'status-pill pill-dim', 'Draft'));
     }
     if (mr.needs_rebase) {
-        badges.appendChild(el('span', 'status-pill pill-fail', 'Needs rebase'));
+        badges.appendChild(el('span', 'status-pill pill-fail', 'Rebase'));
     }
     if (mr.stale) {
         badges.appendChild(el('span', 'status-pill pill-warn', 'Stale'));
@@ -488,42 +497,31 @@ function buildKanbanCard(mr, variant, {
     if (mr.ready && mr.state === 'opened') {
         badges.appendChild(el('span', 'status-pill pill-ok', 'Ready'));
     }
+    if (seenCount > 0) {
+        badges.appendChild(el('span', 'status-pill pill-seen-progress mono-sm', `${seenCount} seen`));
+    }
+    if (elapsedSec > 0) {
+        badges.appendChild(el('span', 'status-pill pill-timer mono-sm', `⏸ ${formatClockMini(elapsedSec)}`));
+    }
 
-    // Footer: author + seen/timer pills + changes + age
+    // Unified compact footer: author on left, inline quick actions on right
     const foot = el('div', 'k-card-foot');
     const authorWrap = el('div', 'k-card-author');
     if (mr.author) {
-        authorWrap.append(avatarImage(mr.author, 'avatar'), el('span', 'muted-sm', mr.author.name));
-    }
-    const stats = el('div', 'k-card-stats');
-    if (seenCount > 0) {
-        stats.appendChild(el('span', 'pill-seen-progress mono-sm', `${seenCount} seen`));
-    }
-    if (elapsedSec > 0) {
-        stats.appendChild(el('span', 'pill-timer mono-sm', `⏸ ${formatClockMini(elapsedSec)}`));
-    }
-    if (mr.additions != null || mr.deletions != null) {
-        stats.append(
-            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
-            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
+        authorWrap.append(
+            avatarImage(mr.author, 'avatar'),
+            el('span', 'k-card-author-name', mr.author.name),
         );
     }
-    stats.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
-    foot.append(authorWrap, stats);
+    foot.appendChild(authorWrap);
 
-    card.append(top, titleWrap);
-    if (badges.children.length > 0) {
-        card.appendChild(badges);
-    }
-    card.appendChild(foot);
-
-    // Quick inline Approve / Request changes actions for open reviewer cards
     if (mr.state === 'opened' && variant !== 'authored') {
         const actions = el('div', 'k-card-actions');
         if (variant !== 'approved') {
-            const approveBtn = el('button', 'btn btn-success btn-xs k-action-approve', busy ? 'Working…' : '✓ Approve');
+            const approveBtn = el('button', 'btn btn-success btn-xs k-action-approve', busy ? '…' : '✓ Approve');
             approveBtn.type = 'button';
             approveBtn.disabled = Boolean(busy);
+            approveBtn.title = 'Approve MR';
             approveBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 onApproveMr(mr);
@@ -531,17 +529,24 @@ function buildKanbanCard(mr, variant, {
             actions.appendChild(approveBtn);
         }
         if (variant !== 'rejected') {
-            const rcBtn = el('button', 'btn btn-secondary btn-xs k-action-request-changes', busy ? 'Working…' : '✗ Request changes');
+            const rcBtn = el('button', 'btn btn-secondary btn-xs k-action-request-changes', busy ? '…' : '✗ Changes');
             rcBtn.type = 'button';
             rcBtn.disabled = Boolean(busy);
+            rcBtn.title = 'Request changes';
             rcBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 onRequestChangesMr(mr);
             });
             actions.appendChild(rcBtn);
         }
-        card.appendChild(actions);
+        foot.appendChild(actions);
     }
+
+    card.append(top, titleWrap);
+    if (badges.children.length > 0) {
+        card.appendChild(badges);
+    }
+    card.appendChild(foot);
 
     return card;
 }
