@@ -2784,6 +2784,72 @@ kbd {
     gap: 4px;
     font-size: 12.5px;
 }
+.toggl-modal-error {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--fail) 14%, var(--bg));
+    border: 1px solid color-mix(in srgb, var(--fail) 44%, var(--border));
+    color: var(--text);
+    font-size: 12.5px;
+    line-height: 1.4;
+}
+
+/* Hidden Users Settings Panel */
+.hidden-users-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.hidden-users-toolbar .text-input {
+    flex: 1 1 220px;
+}
+.hidden-users-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 310px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+.hidden-user-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 120ms, background 120ms;
+}
+.hidden-user-row:hover {
+    border-color: var(--border-strong);
+}
+.hidden-user-row.is-hidden-user {
+    background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+    border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+}
+.hidden-user-info {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+}
+.hidden-user-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.hidden-user-meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+}
 
 /* VPN Dialog */
 .vpn-title-wrap { display: flex; align-items: center; gap: 10px; }

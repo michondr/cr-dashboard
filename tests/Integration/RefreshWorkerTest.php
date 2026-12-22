@@ -98,11 +98,19 @@ final class RefreshWorkerTest extends TestCase
         self::assertCount(1, $doneEvents);
         self::assertSame(101, $doneEvents[0]['data']['mr_id']);
 
-        $dataEvents = array_filter(
+        $changedEvents = array_values(array_filter(
             $this->hub->published,
-            static fn (array $event): bool => $event['topic'] === 'data',
-        );
-        self::assertCount(1, $dataEvents);
+            static fn (array $event): bool => $event['topic'] === 'data' && $event['data']['type'] === 'changed',
+        ));
+        self::assertCount(1, $changedEvents);
+        self::assertSame(101, $changedEvents[0]['data']['mr_id']);
+
+        $syncCompleteEvents = array_values(array_filter(
+            $this->hub->published,
+            static fn (array $event): bool => $event['topic'] === 'data' && $event['data']['type'] === 'sync_complete',
+        ));
+        self::assertCount(1, $syncCompleteEvents);
+        self::assertSame(1002, $this->synchronizer->lastSync());
     }
 
     public function testNewlyDiscoveredMrsAreQueuedFirstAndFlaggedIsNew(): void
@@ -217,6 +225,12 @@ final class RefreshWorkerTest extends TestCase
 
         self::assertSame(0, $this->rowCount('SELECT COUNT(*) FROM merge_requests'));
         self::assertSame(0, $this->rowCount('SELECT COUNT(*) FROM refresh_queue'));
+        $changed = array_values(array_filter(
+            $this->hub->published,
+            static fn (array $event): bool => $event['topic'] === 'data' && $event['data']['type'] === 'changed',
+        ));
+        self::assertCount(1, $changed);
+        self::assertSame(101, $changed[0]['data']['mr_id']);
     }
 
     public function testMergedMrsSurfacedByTheListCallLeaveTheBoard(): void

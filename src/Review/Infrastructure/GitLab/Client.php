@@ -190,7 +190,7 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
         $start = microtime(true);
 
         try {
-            $response = $this->execute($url, $this->gitlabToken(), 5);
+            $response = $this->execute($url, $this->gitlabToken(), 20);
         } catch (RuntimeException $e) {
             return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
         }

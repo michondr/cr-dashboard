@@ -509,7 +509,24 @@ function enrichMr(mr, userId) {
     };
 }
 
-function buildKanbanForUser(userId) {
+function parseExcludedUserIds(rawParam) {
+    const excluded = new Set();
+    if (!rawParam) return excluded;
+    const tokens = String(rawParam).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (tokens.length === 0) return excluded;
+    const tokenSet = new Set(tokens);
+    for (const t of tokens) {
+        if (/^\d+$/.test(t)) excluded.add(Number(t));
+    }
+    for (const u of fixture.users) {
+        if (tokenSet.has(String(u.id)) || tokenSet.has(String(u.username || '').toLowerCase())) {
+            excluded.add(Number(u.id));
+        }
+    }
+    return excluded;
+}
+
+function buildKanbanForUser(userId, excludedIds = new Set()) {
     const uid = Number(userId);
     const rejected = [];
     const needsReturned = [];
@@ -518,6 +535,7 @@ function buildKanbanForUser(userId) {
     const authored = [];
 
     for (const rawMr of fixture.mrs) {
+        if (excludedIds.has(Number(rawMr.author.id))) continue;
         const mr = enrichMr(rawMr, uid);
         if (mr.kanban_bucket === 'rejected') {
             rejected.push(mr);
@@ -545,13 +563,14 @@ function buildKanbanForUser(userId) {
     };
 }
 
-function buildLeaderboard(mode) {
+function buildLeaderboard(mode, excludedIds = new Set()) {
     const m = mode === 'median' ? 'median' : 'mean';
-    const users = fixture.users;
+    const users = fixture.users.filter((u) => !excludedIds.has(Number(u.id)));
     const byId = new Map(users.map((u) => [u.id, { id: u.id, name: u.name, username: u.username, avatar_url: u.avatar_url }]));
 
     const makeCard = (meta, pairs) => {
-        const sorted = [...pairs].sort((a, b) => (meta.direction === 'lower' ? a[1] - b[1] : b[1] - a[1]));
+        const visiblePairs = pairs.filter(([uid]) => !excludedIds.has(Number(uid)));
+        const sorted = [...visiblePairs].sort((a, b) => (meta.direction === 'lower' ? a[1] - b[1] : b[1] - a[1]));
         const entries = sorted.map(([uid, value], idx) => ({
             rank: idx + 1,
             user: byId.get(uid),
@@ -634,33 +653,57 @@ const server = http.createServer((req, res) => {
 
     if (url.pathname === '/api/data') {
         const user = url.searchParams.get('user');
-        const openMrs = user ? myViewMrs(fixture.mrs, user) : fixture.mrs.filter((m) => m.state === 'opened');
+        const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
+        const visibleUsers = fixture.users.filter((u) => !excludedIds.has(Number(u.id)));
+        const visibleMrs = fixture.mrs.filter((m) => !excludedIds.has(Number(m.author.id)));
+        const openMrs = user ? myViewMrs(visibleMrs, user) : visibleMrs.filter((m) => m.state === 'opened');
+        const filteredMetrics = {};
+        for (const [k, metric] of Object.entries(fixture.metrics || {})) {
+            const persons = {};
+            for (const [uidKey, series] of Object.entries(metric.persons || {})) {
+                if (!excludedIds.has(Number(uidKey))) {
+                    persons[uidKey] = series;
+                }
+            }
+            filteredMetrics[k] = { ...metric, persons };
+        }
         const payload = {
             ...fixture,
+            users: visibleUsers,
+            all_users: fixture.users,
             mrs: openMrs.map((m) => enrichMr(m, user)),
-            kanban: user ? buildKanbanForUser(user) : null,
+            kanban: user ? buildKanbanForUser(user, excludedIds) : null,
+            metrics: filteredMetrics,
         };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
         return;
     }
 
+    if (url.pathname === '/api/users' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ users: fixture.users }));
+        return;
+    }
+
     if (url.pathname === '/api/kanban' && req.method === 'GET') {
         const user = url.searchParams.get('user');
+        const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
         if (!user || !/^\d+$/.test(user)) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Numeric user parameter required.' }));
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(buildKanbanForUser(user)));
+        res.end(JSON.stringify(buildKanbanForUser(user, excludedIds)));
         return;
     }
 
     if (url.pathname === '/api/leaderboard' && req.method === 'GET') {
         const mode = url.searchParams.get('mode') === 'median' ? 'median' : 'mean';
+        const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(buildLeaderboard(mode)));
+        res.end(JSON.stringify(buildLeaderboard(mode, excludedIds)));
         return;
     }
 
@@ -1031,6 +1074,30 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if ((url.pathname === '/api/toggl/metadata' || url.pathname === '/api/toggl/me') && req.method === 'GET') {
+        const token = String(req.headers['x-toggl-token'] || '').trim();
+        if (!token) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Toggl API token required via X-Toggl-Token header.' }));
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            ok: true,
+            default_workspace_id: 4242,
+            workspaces: [{ id: 4242, name: 'Engineering Workspace' }],
+            projects: [
+                { id: 7001, workspace_id: 4242, name: 'cr', active: true },
+                { id: 7002, workspace_id: 4242, name: 'feature', active: true },
+            ],
+            tags: [
+                { id: 1, workspace_id: 4242, name: 'code-review' },
+                { id: 2, workspace_id: 4242, name: 'feature' },
+            ],
+        }));
+        return;
+    }
+
     if (url.pathname === '/api/toggl/workspaces' && req.method === 'GET') {
         const token = String(req.headers['x-toggl-token'] || '').trim();
         if (!token) {
@@ -1039,7 +1106,7 @@ const server = http.createServer((req, res) => {
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, workspaces: [{ id: 1, name: 'Engineering Workspace' }] }));
+        res.end(JSON.stringify({ ok: true, workspaces: [{ id: 4242, name: 'Engineering Workspace' }] }));
         return;
     }
 
@@ -1052,14 +1119,20 @@ const server = http.createServer((req, res) => {
         }
         readBody(req, (raw) => {
             const input = JSON.parse(raw || '{}');
+            const wsId = Number(input.workspace_id || 0);
+            if (!(wsId > 0)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'A valid numeric Toggl workspace_id is required.' }));
+                return;
+            }
             const mins = input.duration_minutes > 0
                 ? Number(input.duration_minutes)
                 : Math.max(15, Math.ceil(Math.max(1, Number(input.elapsed_seconds) || 0) / 60));
             const entry = {
                 id: 9000 + loggedTogglEntries.length + 1,
-                workspace_id: Number(input.workspace_id || 1),
+                workspace_id: wsId,
+                project_id: input.project_id ? Number(input.project_id) : null,
                 description: input.description || '',
-                project_name: input.project_name || '',
                 duration: mins * 60,
                 tags: input.tags || [],
             };
@@ -1083,7 +1156,12 @@ const server = http.createServer((req, res) => {
 
     const mrMatch = url.pathname.match(/^\/api\/mr\/(\d+)$/);
     if (mrMatch && req.method === 'GET') {
-        let mr = fixture.mrs.find((candidate) => String(candidate.id) === mrMatch[1] && candidate.state === 'opened') || null;
+        const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
+        let mr = fixture.mrs.find(
+            (candidate) => String(candidate.id) === mrMatch[1]
+                && candidate.state === 'opened'
+                && !excludedIds.has(Number(candidate.author.id)),
+        ) || null;
         const user = url.searchParams.get('user');
         if (mr && user && myViewMrs([mr], user).length === 0) {
             mr = null;

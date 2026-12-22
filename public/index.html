@@ -261,6 +261,7 @@
                     <button type="button" class="settings-tab" data-stab="cron">Schedules (Cron)</button>
                     <button type="button" class="settings-tab" data-stab="theme">Theme &amp; Colors</button>
                     <button type="button" class="settings-tab" data-stab="viewer">CR Viewer &amp; Minimap</button>
+                    <button type="button" class="settings-tab" data-stab="users">Users &amp; Filters</button>
                     <button type="button" class="settings-tab" data-stab="toggl">Toggl &amp; Templates</button>
                 </nav>
                 <div class="settings-content" id="settings-content"></div>
@@ -354,6 +355,21 @@
             </div>
             <form id="toggl-log-form" class="modal-body form-stack">
                 <div class="toggl-rounding-callout" id="toggl-rounding-callout"></div>
+                <div class="toggl-modal-error" id="toggl-modal-error" hidden></div>
+                <div class="form-row-2">
+                    <label class="field">
+                        <span>Toggl workspace</span>
+                        <select id="toggl-ws-select" class="text-input" hidden></select>
+                        <input type="text" id="toggl-ws-manual" class="text-input mono-sm" placeholder="Numeric workspace ID">
+                    </label>
+                    <div class="field">
+                        <span>Workspaces &amp; projects</span>
+                        <div class="settings-inline-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggl-refresh-meta">Load from Toggl</button>
+                            <span class="muted-xs" id="toggl-meta-hint"></span>
+                        </div>
+                    </div>
+                </div>
                 <label class="field">
                     <span>Entry template</span>
                     <select id="toggl-tpl-select" class="text-input"></select>
@@ -361,7 +377,8 @@
                 <div class="form-row-2">
                     <label class="field">
                         <span>Toggl project</span>
-                        <input type="text" id="toggl-project-input" class="text-input" required>
+                        <select id="toggl-project-select" class="text-input" hidden></select>
+                        <input type="text" id="toggl-project-input" class="text-input" placeholder="Optional project name or ID">
                     </label>
                     <label class="field">
                         <span>Duration (minutes)</span>

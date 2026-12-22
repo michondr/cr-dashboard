@@ -8,8 +8,13 @@ const STORAGE_KEY = 'cr-dashboard-toggl-v2';
 export const DEFAULT_TOGGL_CONFIG = {
     token: '',
     workspace: '',
+    workspaceId: null,
     defaultProject: 'cr',
+    defaultProjectId: null,
     defaultTags: 'code-review',
+    workspaces: [],
+    projects: [],
+    tags: [],
     templates: [
         {
             id: 'tpl-cr',
@@ -38,7 +43,13 @@ export function loadTogglConfig(storage = getLocalStorage()) {
         if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.templates) && parsed.templates.length > 0) {
-                return { ...DEFAULT_TOGGL_CONFIG, ...parsed };
+                return {
+                    ...DEFAULT_TOGGL_CONFIG,
+                    ...parsed,
+                    workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
+                    projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+                    tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+                };
             }
         }
     } catch {
@@ -47,8 +58,87 @@ export function loadTogglConfig(storage = getLocalStorage()) {
 
     return {
         ...DEFAULT_TOGGL_CONFIG,
+        workspaces: [],
+        projects: [],
+        tags: [],
         templates: DEFAULT_TOGGL_CONFIG.templates.map((t) => ({ ...t })),
     };
+}
+
+export function resolveTogglWorkspaceId(cfg) {
+    if (!cfg || typeof cfg !== 'object') {
+        return null;
+    }
+    const explicit = Number(cfg.workspaceId);
+    if (Number.isInteger(explicit) && explicit > 0) {
+        return explicit;
+    }
+    const rawWs = String(cfg.workspace ?? '').trim();
+    if (/^\d+$/.test(rawWs)) {
+        const num = Number(rawWs);
+        if (num > 0) return num;
+    }
+    const workspaces = Array.isArray(cfg.workspaces) ? cfg.workspaces : [];
+    if (rawWs !== '') {
+        const lowered = rawWs.toLowerCase();
+        const match = workspaces.find((w) => String(w && w.name || '').trim().toLowerCase() === lowered);
+        if (match && Number(match.id) > 0) {
+            return Number(match.id);
+        }
+    }
+    if (workspaces.length === 1 && Number(workspaces[0].id) > 0) {
+        return Number(workspaces[0].id);
+    }
+    return null;
+}
+
+export function projectsForWorkspace(projects, workspaceId = null) {
+    const list = Array.isArray(projects) ? projects : [];
+    const wsNum = Number(workspaceId);
+    return list
+        .filter((p) => {
+            if (!p || !(Number(p.id) > 0)) return false;
+            if (p.active === false) return false;
+            if (Number.isInteger(wsNum) && wsNum > 0 && Number(p.workspace_id) > 0) {
+                return Number(p.workspace_id) === wsNum;
+            }
+            return true;
+        })
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+export function resolveTogglProjectId(projectValue, projects = [], workspaceId = null) {
+    if (typeof projectValue === 'number') {
+        return Number.isInteger(projectValue) && projectValue > 0 ? projectValue : null;
+    }
+    const raw = String(projectValue ?? '').trim();
+    if (raw === '') {
+        return null;
+    }
+    if (/^\d+$/.test(raw)) {
+        const num = Number(raw);
+        return num > 0 ? num : null;
+    }
+    const lowered = raw.toLowerCase();
+    const list = Array.isArray(projects) ? projects : [];
+    const wsNum = Number(workspaceId);
+    if (Number.isInteger(wsNum) && wsNum > 0) {
+        const scoped = list.find(
+            (p) => p
+                && Number(p.id) > 0
+                && Number(p.workspace_id) === wsNum
+                && String(p.name || '').trim().toLowerCase() === lowered,
+        );
+        if (scoped) {
+            return Number(scoped.id);
+        }
+    }
+    const fallback = list.find(
+        (p) => p
+            && Number(p.id) > 0
+            && String(p.name || '').trim().toLowerCase() === lowered,
+    );
+    return fallback ? Number(fallback.id) : null;
 }
 
 export function saveTogglConfig(cfg, storage = getLocalStorage()) {

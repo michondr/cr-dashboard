@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\ReadModel\ApiBuilder;
+use App\ReadModel\Dataset;
 use App\ReadModel\DatasetRepository;
 use App\ReadModel\KanbanClassifier;
 use App\Review\Domain\MergeRequest\MergeRequestRepository;
@@ -66,8 +67,9 @@ final class ReviewActionController
         if ($userId === null) {
             return new JsonResponse(['error' => 'A positive numeric user query parameter is required.'], 400);
         }
+        $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
 
-        return new JsonResponse($this->apiBuilder->buildKanban($userId, time()));
+        return new JsonResponse($this->apiBuilder->buildKanban($userId, time(), $excludeUsers));
     }
 
     #[Route('/api/standup/clear', name: 'api_standup_clear', methods: ['POST'])]

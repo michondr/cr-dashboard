@@ -85,6 +85,13 @@ final class CronSchedulerTest extends TestCase
         self::assertSame(CronScheduler::STATUS_OK, $outcomes[0]['status']);
         self::assertSame([CronScheduleStore::JOB_NIGHTLY_SYNC], $runner->executed);
 
+        $syncEvents = array_values(array_filter(
+            $this->hub->published,
+            static fn (array $e): bool => $e['topic'] === 'data' && $e['data']['type'] === 'sync_complete',
+        ));
+        self::assertCount(1, $syncEvents);
+        self::assertSame(CronScheduleStore::JOB_NIGHTLY_SYNC, $syncEvents[0]['data']['job_key']);
+
         // Second tick within the same minute must NOT double-run the job.
         self::assertSame([], $scheduler->tick($at1415Later));
         self::assertSame([CronScheduleStore::JOB_NIGHTLY_SYNC], $runner->executed);

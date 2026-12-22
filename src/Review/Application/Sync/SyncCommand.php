@@ -12,7 +12,11 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
+use Symfony\Component\Mercure\HubInterface;
+use Symfony\Component\Mercure\Update;
+use Throwable;
 
+use function json_encode;
 use function time;
 
 #[AsCommand(
@@ -24,6 +28,7 @@ final class SyncCommand extends Command
     public function __construct(
         private readonly Synchronizer $synchronizer,
         private readonly SlackNotifier $slackNotifier,
+        private readonly null|HubInterface $hub = null,
     ) {
         parent::__construct();
     }
@@ -56,11 +61,14 @@ final class SyncCommand extends Command
         $io = new SymfonyStyle($input, $output);
         $notify = (bool) $input->getOption('notify-slack');
         $now = time();
+        $mode = 'incremental';
 
         try {
             if ($input->getOption('full')) {
+                $mode = 'full';
                 $this->synchronizer->full($now, $io);
             } elseif ($input->getOption('refresh-open')) {
+                $mode = 'refresh_open';
                 $this->synchronizer->refreshOpen($now, $io);
             } else {
                 $this->synchronizer->incremental($now, $io);
@@ -76,6 +84,20 @@ final class SyncCommand extends Command
             }
 
             return Command::FAILURE;
+        }
+
+        if ($this->hub !== null) {
+            try {
+                $this->hub->publish(new Update(
+                    'data',
+                    (string) json_encode([
+                        'type' => 'sync_complete',
+                        'source' => 'cli',
+                        'mode' => $mode,
+                    ]),
+                ));
+            } catch (Throwable) {
+            }
         }
 
         if ($notify) {

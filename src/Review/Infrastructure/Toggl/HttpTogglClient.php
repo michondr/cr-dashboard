@@ -53,6 +53,16 @@ final class HttpTogglClient implements TogglClientInterface
         );
     }
 
+    public function fetchMeWithRelatedData(string $apiToken): array
+    {
+        return $this->request(
+            'GET',
+            self::API_BASE . '/me?with_related_data=true',
+            $apiToken,
+            null,
+        );
+    }
+
     /**
      * @param non-empty-string $method
      * @param null|array<string, mixed> $jsonBody

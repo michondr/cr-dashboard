@@ -52,12 +52,18 @@ final class ApiBuilder
 
     /**
      * @param null|int $user Optional "my view" filter for the MR list.
+     * @param list<string> $excludeUsers Optional hidden user IDs/usernames to exclude from MRs, stats & users.
      *
      * @return array<string, mixed>
      */
-    public function build(string $granularity, int $now, null|int $user = null): array
-    {
-        $dataset = $this->dataset->load();
+    public function build(
+        string $granularity,
+        int $now,
+        null|int $user = null,
+        array $excludeUsers = [],
+    ): array {
+        $fullDataset = $this->dataset->load();
+        $dataset = $fullDataset->excludingUsers($excludeUsers);
 
         $metrics = [];
         foreach ($this->calculator->all($dataset, $granularity, $now) as $name => $result) {
@@ -71,6 +77,7 @@ final class ApiBuilder
         return [
             'meta' => $this->buildMeta($now),
             'users' => $this->buildUsers($dataset),
+            'all_users' => $this->buildUsers($fullDataset),
             'mrs' => $this->buildMrs($dataset, $projects, $now, $user, $reviewStates, $standupClear),
             'kanban' => $user === null
                 ? null
@@ -80,8 +87,20 @@ final class ApiBuilder
     }
 
     /**
+     * Returns all known synced users (unfiltered), for Settings -> Users & Filters.
+     *
+     * @return list<array{id: int, name: string, username: string, avatar_url: string|null, mr_count: int}>
+     */
+    public function buildAllUsers(): array
+    {
+        return $this->buildUsers($this->dataset->load());
+    }
+
+    /**
      * Dedicated 3-column Kanban payload for `$userId` (also embedded under
      * `kanban` in `/api/data?user=<id>`).
+     *
+     * @param list<string> $excludeUsers
      *
      * @return array{
      *   user_id: int,
@@ -92,9 +111,9 @@ final class ApiBuilder
      *   standup_cleared_at: null|string
      * }
      */
-    public function buildKanban(int $userId, int $now): array
+    public function buildKanban(int $userId, int $now, array $excludeUsers = []): array
     {
-        $dataset = $this->dataset->load();
+        $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
         $projects = $this->dataset->projectInfos();
         $reviewStates = $this->reviewStates?->forUser($userId) ?? [];
         $standupClear = $this->standupClears?->getForUser($userId);
@@ -105,16 +124,15 @@ final class ApiBuilder
     /**
      * Payload for a single open MR (same shape as one element of `mrs` in the
      * full payload), or null when the MR is not cached, not open, or hidden by
-     * the "my view" filter. Serves `/api/mr/{id}` so an SSE-driven row patch
-     * does not have to fetch and rebuild the whole dataset payload; the filter
-     * must match `buildMrs()` so a row the user approved does not get spliced
-     * back into "awaiting my review" by a `changed` event.
+     * the "my view" / hidden-users filters.
+     *
+     * @param list<string> $excludeUsers
      *
      * @return array<string, mixed>|null
      */
-    public function buildMr(int $id, int $now, null|int $user = null): null|array
+    public function buildMr(int $id, int $now, null|int $user = null, array $excludeUsers = []): null|array
     {
-        $dataset = $this->dataset->load();
+        $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
         $approvedByUser = $user === null ? [] : $this->approverMrIdsByUser($dataset, $user);
         $reviewStates = $user === null ? [] : ($this->reviewStates?->forUser($user) ?? []);
         $standupClear = $user === null ? null : $this->standupClears?->getForUser($user);

@@ -11,6 +11,7 @@ use RuntimeException;
 use function array_merge;
 use function array_slice;
 use function array_values;
+use function base64_encode;
 use function count;
 use function ctype_digit;
 use function explode;
@@ -59,6 +60,8 @@ final class GitMirrorService
         $sanitized = $text;
         if ($secretToken !== '') {
             $sanitized = str_replace($secretToken, '[REDACTED]', $sanitized);
+            $encodedBasic = base64_encode('oauth2:' . $secretToken);
+            $sanitized = str_replace($encodedBasic, '[REDACTED]', $sanitized);
         }
 
         $sanitized = (string) preg_replace(
@@ -106,6 +109,7 @@ final class GitMirrorService
         int $projectId,
         string $projectPathWithNamespace,
         bool $fetch = true,
+        null|string $fallbackToken = null,
     ): string {
         $reposDir = $this->reposDir();
         if (!is_dir($reposDir) && !@mkdir($reposDir, 0775, true) && !is_dir($reposDir)) {
@@ -120,25 +124,13 @@ final class GitMirrorService
         }
 
         try {
-            $token = $this->gitlabToken();
+            $sharedToken = $this->gitlabToken();
+            $personalToken = $fallbackToken !== null ? trim($fallbackToken) : '';
+            $tokensToTry = $this->candidateTokens($sharedToken, $personalToken);
             $remoteUrl = $this->remoteHttpsUrl($projectPathWithNamespace);
 
             if (!$this->hasMirror($projectId)) {
-                $args = $this->authConfigArgs($token);
-                $args[] = 'clone';
-                $args[] = '--bare';
-                $args[] = '--no-tags';
-                $args[] = $remoteUrl;
-                $args[] = $repoPath;
-
-                $result = $this->runner->run($args, null, [], 180);
-                if (!$result->isSuccess()) {
-                    throw new RuntimeException(sprintf(
-                        'Git mirror clone failed for project %d: %s',
-                        $projectId,
-                        self::redactSecrets(trim($result->stderr !== '' ? $result->stderr : $result->stdout), $token),
-                    ));
-                }
+                $this->cloneMirrorWithFallback($projectId, $repoPath, $remoteUrl, $tokensToTry);
 
                 // Configure refspec to also fetch GitLab MR head refs
                 $this->runner->run([
@@ -151,7 +143,7 @@ final class GitMirrorService
             }
 
             if ($fetch) {
-                $this->fetchMirror($projectId, $repoPath, $remoteUrl, $token);
+                $this->fetchMirrorWithFallback($projectId, $repoPath, $remoteUrl, $tokensToTry);
             }
 
             return $repoPath;
@@ -535,31 +527,103 @@ final class GitMirrorService
         ];
     }
 
-    private function fetchMirror(int $projectId, string $repoPath, string $remoteUrl, string $token): void
+    /**
+     * @return list<string>
+     */
+    private function candidateTokens(string $sharedToken, string $fallbackToken): array
     {
-        $args = array_merge(
-            $this->authConfigArgs($token),
-            [
-                '--git-dir=' . $repoPath,
-                'fetch',
-                '--prune',
-                $remoteUrl,
-                '+refs/heads/*:refs/heads/*',
-                '+refs/merge-requests/*/head:refs/merge-requests/*/head',
-            ],
-        );
-
-        $result = $this->runner->run($args, null, [], 120);
-        if (!$result->isSuccess()) {
-            throw new RuntimeException(sprintf(
-                'Git mirror fetch failed for project %d: %s',
-                $projectId,
-                self::redactSecrets(trim($result->stderr !== '' ? $result->stderr : $result->stdout), $token),
-            ));
+        $candidates = [];
+        if ($sharedToken !== '') {
+            $candidates[] = $sharedToken;
         }
+        if ($fallbackToken !== '' && $fallbackToken !== $sharedToken) {
+            $candidates[] = $fallbackToken;
+        }
+        if ($candidates === []) {
+            $candidates[] = '';
+        }
+
+        return $candidates;
     }
 
     /**
+     * @param list<string> $tokens
+     */
+    private function cloneMirrorWithFallback(
+        int $projectId,
+        string $repoPath,
+        string $remoteUrl,
+        array $tokens,
+    ): void {
+        $lastError = '';
+        foreach ($tokens as $token) {
+            $args = $this->authConfigArgs($token);
+            $args[] = 'clone';
+            $args[] = '--bare';
+            $args[] = '--no-tags';
+            $args[] = $remoteUrl;
+            $args[] = $repoPath;
+
+            $result = $this->runner->run($args, null, [], 180);
+            if ($result->isSuccess()) {
+                return;
+            }
+
+            $rawErr = trim($result->stderr !== '' ? $result->stderr : $result->stdout);
+            $lastError = self::redactSecrets($rawErr, $token);
+        }
+
+        throw new RuntimeException(sprintf(
+            'Git mirror clone failed for project %d: %s',
+            $projectId,
+            $lastError,
+        ));
+    }
+
+    /**
+     * @param list<string> $tokens
+     */
+    private function fetchMirrorWithFallback(
+        int $projectId,
+        string $repoPath,
+        string $remoteUrl,
+        array $tokens,
+    ): void {
+        $lastError = '';
+        foreach ($tokens as $token) {
+            $args = array_merge(
+                $this->authConfigArgs($token),
+                [
+                    '--git-dir=' . $repoPath,
+                    'fetch',
+                    '--prune',
+                    $remoteUrl,
+                    '+refs/heads/*:refs/heads/*',
+                    '+refs/merge-requests/*/head:refs/merge-requests/*/head',
+                ],
+            );
+
+            $result = $this->runner->run($args, null, [], 120);
+            if ($result->isSuccess()) {
+                return;
+            }
+
+            $rawErr = trim($result->stderr !== '' ? $result->stderr : $result->stdout);
+            $lastError = self::redactSecrets($rawErr, $token);
+        }
+
+        throw new RuntimeException(sprintf(
+            'Git mirror fetch failed for project %d: %s',
+            $projectId,
+            $lastError,
+        ));
+    }
+
+    /**
+     * GitLab Git-over-HTTPS requires HTTP Basic auth (`oauth2:<token>`).
+     * Passed ephemerally via `-c http.extraHeader=...` so credentials are never
+     * written into `.git/config`.
+     *
      * @return list<string>
      */
     private function authConfigArgs(string $token): array
@@ -570,7 +634,7 @@ final class GitMirrorService
 
         return [
             '-c',
-            'http.extraHeader=Authorization: Bearer ' . $token,
+            'http.extraHeader=Authorization: Basic ' . base64_encode('oauth2:' . $token),
         ];
     }
 

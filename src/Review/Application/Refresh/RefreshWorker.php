@@ -174,6 +174,7 @@ final class RefreshWorker
             $state = $this->stringValue($mr, 'state');
             if ($state === 'closed') {
                 $this->synchronizer->removeMergeRequest($id);
+                $this->publish('data', ['type' => 'changed', 'mr_id' => $id]);
                 continue;
             }
             if ($state === 'merged') {
@@ -255,8 +256,8 @@ final class RefreshWorker
             $status = $this->queue->status();
             if ($this->cycleFullFetchedIds !== null) {
                 $this->synchronizer->reconcileMrs($this->cycleFullFetchedIds);
-                $this->synchronizer->markLastSync($now);
             }
+            $this->synchronizer->markLastSync($now);
             $this->queue->endCycle($now);
             $this->log(sprintf(
                 '[refresh-worker] cycle_done mode=%s done=%d/%d',
@@ -266,6 +267,13 @@ final class RefreshWorker
             ));
             $this->publish('refresh', [
                 'type' => 'cycle_done',
+                'mode' => $status['mode'],
+                'total' => $status['total'],
+                'done' => $status['done'],
+            ]);
+            $this->publish('data', [
+                'type' => 'sync_complete',
+                'source' => 'refresh_worker',
                 'mode' => $status['mode'],
                 'total' => $status['total'],
                 'done' => $status['done'],

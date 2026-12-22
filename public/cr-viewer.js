@@ -309,7 +309,11 @@ export class CrViewerController {
             let resp;
             let body;
             try {
-                resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`);
+                const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+                resp = await fetch(
+                    `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
+                    pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
+                );
                 body = await resp.json().catch(() => ({}));
             } catch (err) {
                 if (token !== this.openToken) return;

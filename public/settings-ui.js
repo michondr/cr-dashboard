@@ -16,8 +16,15 @@ import {
     drawGaussianCurve,
 } from './theme.js';
 import { describeCron } from './cron.js';
-import { loadTogglConfig, saveTogglConfig } from './toggl.js';
+import {
+    loadTogglConfig,
+    saveTogglConfig,
+    resolveTogglWorkspaceId,
+    resolveTogglProjectId,
+    projectsForWorkspace,
+} from './toggl.js';
 import { loadViewerPrefs, saveViewerPrefs } from './viewer-prefs.js';
+import { loadHiddenUsers, saveHiddenUsers, isUserHidden, toggleHiddenUser } from './hidden-users.js';
 import { setPullActivity, triggerApiShot } from './activity.js';
 
 const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
@@ -62,16 +69,28 @@ export function showToast(message, tone = 'info') {
 }
 
 export class Phase2UiController {
-    constructor({ onThemeChanged, onTriggerRefresh, onSettingsSaved, onViewerPrefsChanged, getActiveUserName }) {
+    constructor({
+        onThemeChanged,
+        onTriggerRefresh,
+        onSettingsSaved,
+        onViewerPrefsChanged,
+        getActiveUserName,
+        getAllUsers,
+        onHiddenUsersChanged,
+    }) {
         this.onThemeChanged = onThemeChanged || (() => {});
         this.onTriggerRefresh = onTriggerRefresh || (() => {});
         this.onSettingsSaved = onSettingsSaved || (() => {});
         this.onViewerPrefsChanged = onViewerPrefsChanged || (() => {});
         this.getActiveUserName = getActiveUserName || (() => '');
+        this.getAllUsers = getAllUsers || (() => []);
+        this.onHiddenUsersChanged = onHiddenUsersChanged || (() => {});
 
         this.theme = loadThemeState();
         this.togglConfig = loadTogglConfig();
         this.viewerPrefs = loadViewerPrefs();
+        this.hiddenUsers = loadHiddenUsers();
+        this.hiddenUsersQuery = '';
         this.serverSettings = null;
         this.schedules = [];
         this.colRequests = [];
@@ -287,6 +306,8 @@ export class Phase2UiController {
             this.renderSettingsTheme(content);
         } else if (this.settingsTab === 'viewer') {
             this.renderSettingsViewer(content);
+        } else if (this.settingsTab === 'users') {
+            this.renderSettingsUsers(content);
         } else if (this.settingsTab === 'toggl') {
             this.renderSettingsToggl(content);
         }
@@ -1028,9 +1049,118 @@ export class Phase2UiController {
         container.appendChild(wrap);
     }
 
+    // --- Hidden Users & Filters (This Browser Only) ---
+
+    renderSettingsUsers(container) {
+        this.hiddenUsers = loadHiddenUsers();
+        const wrap = el('div', 'settings-section');
+        wrap.appendChild(el('h3', 'settings-h3', 'Hidden Users (This Browser Only)'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Hide users who are not relevant to your reviews. Hidden users are excluded from open MRs (Table & Kanban), stacked graphs, 30-day leaderboard rankings, and the top-right user selector. Stored only in this browser\'s localStorage so teammates are unaffected.',
+        ));
+
+        const allUsers = [...(this.getAllUsers() || [])].sort(
+            (a, b) => (b.mr_count ?? 0) - (a.mr_count ?? 0) || String(a.name || '').localeCompare(String(b.name || '')),
+        );
+
+        const toolbar = el('div', 'hidden-users-toolbar');
+        const searchInput = document.createElement('input');
+        searchInput.id = 'hidden-users-search';
+        searchInput.type = 'search';
+        searchInput.className = 'text-input';
+        searchInput.placeholder = 'Filter users by name or @username…';
+        searchInput.value = this.hiddenUsersQuery || '';
+
+        const countPill = el('span', 'pill-micro', '');
+        countPill.id = 'hidden-users-count';
+
+        const resetBtn = el('button', 'btn btn-ghost btn-sm', 'Reset / Show all');
+        resetBtn.type = 'button';
+        resetBtn.id = 'btn-hidden-users-reset';
+
+        toolbar.append(searchInput, countPill, resetBtn);
+        wrap.appendChild(toolbar);
+
+        const listEl = el('div', 'hidden-users-list');
+        listEl.id = 'hidden-users-list';
+        wrap.appendChild(listEl);
+
+        const renderRows = () => {
+            const hiddenCount = allUsers.filter((u) => isUserHidden(u, this.hiddenUsers)).length;
+            countPill.textContent = `${hiddenCount} hidden of ${allUsers.length} user${allUsers.length === 1 ? '' : 's'}`;
+            resetBtn.disabled = this.hiddenUsers.length === 0;
+
+            listEl.textContent = '';
+            const q = (this.hiddenUsersQuery || '').trim().toLowerCase();
+            const filtered = allUsers.filter((u) => {
+                if (!q) return true;
+                return String(u.name || '').toLowerCase().includes(q)
+                    || String(u.username || '').toLowerCase().includes(q);
+            });
+
+            if (filtered.length === 0) {
+                listEl.appendChild(el(
+                    'div',
+                    'muted-sm',
+                    allUsers.length === 0
+                        ? 'No synced users yet. Run a GitLab sync first.'
+                        : 'No users match your search filter.',
+                ));
+                return;
+            }
+
+            for (const user of filtered) {
+                const hidden = isUserHidden(user, this.hiddenUsers);
+                const row = el('label', `hidden-user-row ${hidden ? 'is-hidden-user' : ''}`);
+                row.dataset.userId = String(user.id);
+
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = hidden;
+                cb.dataset.hideUserId = String(user.id);
+                cb.setAttribute('aria-label', `Hide ${user.name}`);
+                cb.addEventListener('change', () => {
+                    this.hiddenUsers = saveHiddenUsers(toggleHiddenUser(this.hiddenUsers, user));
+                    this.onHiddenUsersChanged(this.hiddenUsers);
+                    renderRows();
+                });
+
+                const info = el('div', 'hidden-user-info');
+                info.append(
+                    el('span', 'hidden-user-name', user.name || `User #${user.id}`),
+                    el('span', 'hidden-user-meta', `@${user.username || user.id} · ${user.mr_count ?? 0} MRs`),
+                );
+
+                row.append(cb, info);
+                if (hidden) {
+                    row.appendChild(el('span', 'pill-micro pill-warn', 'Hidden'));
+                }
+                listEl.appendChild(row);
+            }
+        };
+
+        searchInput.addEventListener('input', () => {
+            this.hiddenUsersQuery = searchInput.value;
+            renderRows();
+        });
+
+        resetBtn.addEventListener('click', () => {
+            this.hiddenUsers = saveHiddenUsers([]);
+            this.onHiddenUsersChanged(this.hiddenUsers);
+            renderRows();
+            showToast('Showing all users', 'info');
+        });
+
+        renderRows();
+        container.appendChild(wrap);
+    }
+
     // --- Toggl & Templates (This Browser Only) ---
 
     renderSettingsToggl(container) {
+        this.togglConfig = loadTogglConfig();
         const wrap = el('div', 'settings-section');
         wrap.appendChild(el('h3', 'settings-h3', 'Toggl Track Integration (This Browser Only)'));
         wrap.appendChild(el(
@@ -1047,25 +1177,221 @@ export class Phase2UiController {
             'password',
             this.togglConfig.token,
             'Toggl API token (kept only in this browser)',
-            { hint: 'Sent only when you submit a time entry; never stored on the server.' },
+            {
+                span2: true,
+                hint: 'Sent only via X-Toggl-Token when loading workspaces or logging time; never stored on the server.',
+            },
         );
         tokInput.classList.add('mono-sm');
-        const wsInput = this.buildField(grid, 'Default Workspace', 'tgl-ws', 'text', this.togglConfig.workspace, 'Workspace name or ID');
-        const projInput = this.buildField(grid, 'Default Project', 'tgl-proj', 'text', this.togglConfig.defaultProject, 'cr');
-        const tagsInput = this.buildField(grid, 'Default Tags', 'tgl-tags', 'text', this.togglConfig.defaultTags, 'code-review');
-        wrap.appendChild(grid);
 
-        const bindCfg = (input, key) => {
-            input.addEventListener('change', () => {
-                this.togglConfig[key] = input.value.trim();
+        const loadBar = el('div', 'settings-inline-actions field-span-2');
+        const loadMetaBtn = el('button', 'btn btn-secondary btn-sm', 'Load workspaces & projects');
+        loadMetaBtn.type = 'button';
+        loadMetaBtn.id = 'btn-toggl-load-meta';
+        const metaStatus = el('span', 'muted-sm', '');
+        metaStatus.id = 'tgl-meta-status';
+        if ((this.togglConfig.workspaces || []).length > 0) {
+            const wsCount = this.togglConfig.workspaces.length;
+            const projCount = (this.togglConfig.projects || []).filter((p) => p.active !== false).length;
+            metaStatus.textContent = `Loaded ${wsCount} workspace${wsCount === 1 ? '' : 's'}, ${projCount} project${projCount === 1 ? '' : 's'}.`;
+            metaStatus.className = 'status-text-ok';
+        } else if (this.togglConfig.togglMetaError) {
+            metaStatus.textContent = this.togglConfig.togglMetaError;
+            metaStatus.className = 'status-text-fail';
+        }
+        loadBar.append(loadMetaBtn, metaStatus);
+        grid.appendChild(loadBar);
+
+        const loadTogglMetadata = async () => {
+            const token = tokInput.value.trim();
+            this.togglConfig.token = token;
+            saveTogglConfig(this.togglConfig);
+            if (!token) {
+                metaStatus.textContent = 'Enter your Personal Toggl API Token first.';
+                metaStatus.className = 'status-text-fail';
+                return;
+            }
+            loadMetaBtn.disabled = true;
+            metaStatus.textContent = 'Loading workspaces & projects from Toggl…';
+            metaStatus.className = 'muted-sm';
+            triggerApiShot('toggl');
+            try {
+                const resp = await fetch('/api/toggl/metadata', {
+                    headers: { 'X-Toggl-Token': token },
+                });
+                const body = await resp.json().catch(() => ({}));
+                if (!resp.ok || !body.ok) {
+                    const errMsg = body.error || `Failed to load Toggl metadata (HTTP ${resp.status})`;
+                    this.togglConfig.togglMetaError = errMsg;
+                    metaStatus.textContent = errMsg;
+                    metaStatus.className = 'status-text-fail';
+                    return;
+                }
+                const workspaces = Array.isArray(body.workspaces) ? body.workspaces : [];
+                const projects = Array.isArray(body.projects) ? body.projects : [];
+                const tags = Array.isArray(body.tags) ? body.tags : [];
+                this.togglConfig.workspaces = workspaces;
+                this.togglConfig.projects = projects;
+                this.togglConfig.tags = tags;
+                delete this.togglConfig.togglMetaError;
+
+                const currentWsId = resolveTogglWorkspaceId(this.togglConfig);
+                const validCurrent = workspaces.find((w) => Number(w.id) === Number(currentWsId));
+                const chosenWs = validCurrent
+                    || workspaces.find((w) => Number(w.id) === Number(body.default_workspace_id))
+                    || workspaces[0]
+                    || null;
+                if (chosenWs) {
+                    this.togglConfig.workspaceId = Number(chosenWs.id);
+                    this.togglConfig.workspace = chosenWs.name || String(chosenWs.id);
+                }
+                const matchedProjId = resolveTogglProjectId(
+                    this.togglConfig.defaultProject,
+                    projects,
+                    this.togglConfig.workspaceId,
+                );
+                if (matchedProjId) {
+                    this.togglConfig.defaultProjectId = matchedProjId;
+                }
                 saveTogglConfig(this.togglConfig);
-                showToast('Saved browser-local Toggl setting', 'info');
-            });
+                showToast(
+                    `Loaded ${workspaces.length} Toggl workspace${workspaces.length === 1 ? '' : 's'} & ${projects.length} project${projects.length === 1 ? '' : 's'}`,
+                    'ok',
+                );
+                this.renderSettingsModal();
+            } catch (err) {
+                metaStatus.textContent = `Load failed: ${err.message}`;
+                metaStatus.className = 'status-text-fail';
+            } finally {
+                loadMetaBtn.disabled = false;
+            }
         };
-        bindCfg(tokInput, 'token');
-        bindCfg(wsInput, 'workspace');
-        bindCfg(projInput, 'defaultProject');
-        bindCfg(tagsInput, 'defaultTags');
+
+        loadMetaBtn.addEventListener('click', loadTogglMetadata);
+        tokInput.addEventListener('change', () => {
+            const nextToken = tokInput.value.trim();
+            this.togglConfig.token = nextToken;
+            saveTogglConfig(this.togglConfig);
+            if (nextToken) {
+                loadTogglMetadata();
+            } else {
+                showToast('Cleared browser-local Toggl token', 'info');
+            }
+        });
+
+        const selectedWsId = resolveTogglWorkspaceId(this.togglConfig);
+        const workspaces = Array.isArray(this.togglConfig.workspaces) ? this.togglConfig.workspaces : [];
+        if (workspaces.length > 0) {
+            const wsField = el('label', 'field');
+            wsField.appendChild(el('span', '', 'Default Workspace'));
+            const wsSel = document.createElement('select');
+            wsSel.id = 'tgl-ws-select';
+            wsSel.className = 'text-input';
+            for (const ws of workspaces) {
+                const opt = document.createElement('option');
+                opt.value = String(ws.id);
+                opt.textContent = `${ws.name} (#${ws.id})`;
+                wsSel.appendChild(opt);
+            }
+            if (selectedWsId && workspaces.some((w) => Number(w.id) === selectedWsId)) {
+                wsSel.value = String(selectedWsId);
+            }
+            wsSel.addEventListener('change', () => {
+                const wsObj = workspaces.find((w) => String(w.id) === wsSel.value);
+                this.togglConfig.workspaceId = wsObj ? Number(wsObj.id) : null;
+                this.togglConfig.workspace = wsObj ? wsObj.name : wsSel.value;
+                saveTogglConfig(this.togglConfig);
+                this.renderSettingsModal();
+                showToast('Updated default Toggl workspace', 'info');
+            });
+            wsField.appendChild(wsSel);
+            grid.appendChild(wsField);
+        } else {
+            const wsInput = this.buildField(
+                grid,
+                'Default Workspace ID',
+                'tgl-ws',
+                'text',
+                this.togglConfig.workspaceId ? String(this.togglConfig.workspaceId) : this.togglConfig.workspace,
+                'Numeric workspace ID (or click Load workspaces)',
+            );
+            wsInput.classList.add('mono-sm');
+            wsInput.addEventListener('change', () => {
+                const val = wsInput.value.trim();
+                this.togglConfig.workspace = val;
+                this.togglConfig.workspaceId = /^\d+$/.test(val) ? Number(val) : null;
+                saveTogglConfig(this.togglConfig);
+                showToast('Saved browser-local Toggl workspace', 'info');
+            });
+        }
+
+        const wsProjects = projectsForWorkspace(this.togglConfig.projects, selectedWsId);
+        if (wsProjects.length > 0) {
+            const projField = el('label', 'field');
+            projField.appendChild(el('span', '', 'Default Project'));
+            const projSel = document.createElement('select');
+            projSel.id = 'tgl-proj-select';
+            projSel.className = 'text-input';
+            const noneOpt = document.createElement('option');
+            noneOpt.value = '';
+            noneOpt.textContent = 'No project (optional)';
+            projSel.appendChild(noneOpt);
+            for (const p of wsProjects) {
+                const opt = document.createElement('option');
+                opt.value = String(p.id);
+                opt.textContent = p.name;
+                projSel.appendChild(opt);
+            }
+            const currentProjId = this.togglConfig.defaultProjectId
+                || resolveTogglProjectId(this.togglConfig.defaultProject, wsProjects, selectedWsId);
+            projSel.value = currentProjId && wsProjects.some((p) => Number(p.id) === Number(currentProjId))
+                ? String(currentProjId)
+                : '';
+            projSel.addEventListener('change', () => {
+                const pObj = wsProjects.find((p) => String(p.id) === projSel.value);
+                this.togglConfig.defaultProjectId = pObj ? Number(pObj.id) : null;
+                this.togglConfig.defaultProject = pObj ? pObj.name : '';
+                saveTogglConfig(this.togglConfig);
+                showToast('Updated default Toggl project', 'info');
+            });
+            projField.appendChild(projSel);
+            grid.appendChild(projField);
+        } else {
+            const projInput = this.buildField(
+                grid,
+                'Default Project (optional)',
+                'tgl-proj',
+                'text',
+                this.togglConfig.defaultProject,
+                'cr (resolved by name once loaded)',
+            );
+            projInput.addEventListener('change', () => {
+                this.togglConfig.defaultProject = projInput.value.trim();
+                this.togglConfig.defaultProjectId = resolveTogglProjectId(
+                    this.togglConfig.defaultProject,
+                    this.togglConfig.projects,
+                    selectedWsId,
+                );
+                saveTogglConfig(this.togglConfig);
+                showToast('Saved browser-local Toggl project', 'info');
+            });
+        }
+
+        const tagsInput = this.buildField(
+            grid,
+            'Default Tags',
+            'tgl-tags',
+            'text',
+            this.togglConfig.defaultTags,
+            'code-review',
+            { span2: true },
+        );
+        tagsInput.addEventListener('change', () => {
+            this.togglConfig.defaultTags = tagsInput.value.trim();
+            saveTogglConfig(this.togglConfig);
+            showToast('Saved browser-local Toggl tags', 'info');
+        });
+        wrap.appendChild(grid);
 
         wrap.appendChild(el('hr', 'settings-divider'));
         wrap.appendChild(el('h3', 'settings-h3', 'Reusable Toggl Entry Templates'));

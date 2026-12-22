@@ -69,6 +69,7 @@ final class CronScheduler
                 $this->runner->run($jobKey, $now);
                 $this->store->recordRun($jobKey, self::STATUS_OK, null, $now, $nextRun);
                 $this->healthService->reportSuccess($now);
+                $this->publishDataSyncComplete($jobKey, $now);
                 $outcomes[] = [
                     'job_key' => $jobKey,
                     'status' => self::STATUS_OK,
@@ -105,6 +106,22 @@ final class CronScheduler
         }
 
         return $outcomes;
+    }
+
+    private function publishDataSyncComplete(string $jobKey, int $now): void
+    {
+        try {
+            $this->hub->publish(new Update(
+                'data',
+                (string) json_encode([
+                    'type' => 'sync_complete',
+                    'source' => 'cron',
+                    'job_key' => $jobKey,
+                    'completed_at' => PortableTimestamp::toIso($now),
+                ]),
+            ));
+        } catch (Throwable) {
+        }
     }
 
     /**

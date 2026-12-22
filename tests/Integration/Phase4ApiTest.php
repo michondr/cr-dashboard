@@ -12,8 +12,10 @@ use App\Controller\CheckpointController;
 use App\Controller\CoverageController;
 use App\Controller\DiscussionController;
 use App\Controller\TogglController;
+use App\Metrics\LeaderboardCalculator;
 use App\Metrics\MetricCalculator;
 use App\ReadModel\ApiBuilder;
+use App\ReadModel\Dataset;
 use App\ReadModel\DbalDatasetRepository;
 use App\Review\Application\Sync\Synchronizer;
 use App\Review\Infrastructure\Coverage\CoverageCacheStore;
@@ -21,6 +23,7 @@ use App\Review\Infrastructure\Coverage\CoverageService;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use App\Review\Infrastructure\GitLab\GitLabHealthService;
 use App\Review\Infrastructure\GitLab\GitLabReviewActionClientInterface;
+use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
 use App\Review\Infrastructure\Persistence\DbalApprovalRepository;
 use App\Review\Infrastructure\Persistence\DbalCommitRepository;
 use App\Review\Infrastructure\Persistence\DbalDiscussionRepository;
@@ -40,9 +43,13 @@ use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
+use function array_column;
+use function gzencode;
 use function is_array;
 use function json_decode;
 use function json_encode;
+use function str_contains;
+use function str_ends_with;
 use function time;
 
 final class Phase4ApiTest extends TestCase
@@ -135,6 +142,11 @@ final class Phase4ApiTest extends TestCase
 
             public int $rawGetCalls = 0;
 
+            /** @var list<array{path: string, query: array<string, int|string>}> */
+            public array $rawGetHistory = [];
+
+            public bool $returnGzip = false;
+
             public function __construct(private readonly string $xml)
             {
             }
@@ -192,6 +204,14 @@ final class Phase4ApiTest extends TestCase
             public function rawGet(string $path, array $query = []): array
             {
                 $this->rawGetCalls++;
+                $this->rawGetHistory[] = ['path' => $path, 'query' => $query];
+                if ($this->returnGzip) {
+                    if (($query['file_type'] ?? null) !== 'cobertura') {
+                        return ['status' => 404, 'body' => '{"message":"404 Not found"}', 'seconds' => 0.01];
+                    }
+
+                    return ['status' => 200, 'body' => (string) gzencode($this->xml), 'seconds' => 0.01];
+                }
 
                 return ['status' => 200, 'body' => $this->xml, 'seconds' => 0.01];
             }
@@ -231,7 +251,25 @@ final class Phase4ApiTest extends TestCase
         self::assertTrue($cachedResp['cached']);
         self::assertSame(1, $client->rawGetCalls);
 
-        // 3. Missing artifact on another MR -> structured unavailable reason
+        // 3. Gzipped GitLab report artifact (`file_type=cobertura`, `.xml.gz`) uses ?file_type=cobertura & gzdecodes
+        $this->seedMr(803, 10, 83, 'sha803');
+        $client->returnGzip = true;
+        $client->pipelines = [['id' => 504, 'sha' => 'sha803', 'status' => 'success']];
+        $client->jobs = [[
+            'id' => 9003,
+            'artifacts' => [
+                ['file_type' => 'cobertura', 'filename' => 'cobertura-coverage.xml.gz', 'file_format' => 'gzip'],
+            ],
+        ]];
+        $gzResp = $this->decodeJson($controller->coverage(803, Request::create('/api/mrs/803/coverage'))->getContent());
+        self::assertTrue($gzResp['available']);
+        self::assertArrayHasKey('src/Foo.php', is_array($gzResp['files']) ? $gzResp['files'] : []);
+        $lastCall = $client->rawGetHistory[count($client->rawGetHistory) - 1];
+        self::assertSame('projects/10/jobs/9003/artifacts', $lastCall['path']);
+        self::assertSame(['file_type' => 'cobertura'], $lastCall['query']);
+        $client->returnGzip = false;
+
+        // 4. Missing artifact on another MR -> structured unavailable reason
         $this->seedMr(802, 10, 82, 'sha802');
         $client->pipelines = [['id' => 503, 'sha' => 'sha802', 'status' => 'success']];
         $client->jobs = [['id' => 9002, 'artifacts' => []]];
@@ -321,6 +359,8 @@ final class Phase4ApiTest extends TestCase
         $fakeToggl = new class implements TogglClientInterface {
             public string $lastToken = '';
             public int $lastWorkspace = 0;
+            public int $nextCreateStatus = 200;
+            public string $nextCreateBody = '{"id":555,"duration":900}';
 
             /** @var array<string, mixed> */
             public array $lastPayload = [];
@@ -331,22 +371,75 @@ final class Phase4ApiTest extends TestCase
                 $this->lastWorkspace = $workspaceId;
                 $this->lastPayload = $payload;
 
-                return ['status' => 200, 'body' => '{"id":555,"duration":900}'];
+                return ['status' => $this->nextCreateStatus, 'body' => $this->nextCreateBody];
             }
 
             public function fetchWorkspaces(string $apiToken): array
             {
                 return ['status' => 200, 'body' => '[{"id":7,"name":"Eng"}]'];
             }
+
+            public function fetchMeWithRelatedData(string $apiToken): array
+            {
+                $this->lastToken = $apiToken;
+
+                return [
+                    'status' => 200,
+                    'body' => (string) json_encode([
+                        'default_workspace_id' => 7,
+                        'workspaces' => [['id' => 7, 'name' => 'Eng']],
+                        'projects' => [
+                            ['id' => 701, 'workspace_id' => 7, 'name' => 'cr', 'active' => true],
+                            ['id' => 702, 'workspace_id' => 7, 'name' => 'archived', 'active' => false],
+                        ],
+                        'tags' => [['id' => 11, 'workspace_id' => 7, 'name' => 'code-review']],
+                    ]),
+                ];
+            }
         };
 
-        $controller = new TogglController($fakeToggl);
+        $activityPublisher = new ApiCallActivityPublisher($this->hub, 0.0);
+        $controller = new TogglController($fakeToggl, $activityPublisher);
 
         // Missing token -> 401
         $noTok = $controller->createTimeEntry(Request::create('/api/toggl/time-entries', 'POST'));
         self::assertSame(401, $noTok->getStatusCode());
 
-        // Elapsed 420s rounds up to 15 min (900s) and forwards X-Toggl-Token cleanly
+        // GET /api/toggl/metadata returns workspaces/projects/tags and publishes Toggl activity shot
+        $metaReq = Request::create(
+            '/api/toggl/metadata',
+            'GET',
+            [],
+            [],
+            [],
+            ['HTTP_X_TOGGL_TOKEN' => 'tgl-secret-user-token'],
+        );
+        $metaResp = $controller->metadata($metaReq);
+        self::assertSame(200, $metaResp->getStatusCode());
+        $metaBody = $this->decodeJson($metaResp->getContent());
+        self::assertTrue($metaBody['ok']);
+        self::assertSame(7, $metaBody['default_workspace_id']);
+        self::assertIsArray($metaBody['workspaces']);
+        self::assertCount(1, $metaBody['workspaces']);
+        self::assertIsArray($metaBody['projects']);
+        self::assertCount(2, $metaBody['projects']);
+        self::assertIsArray($metaBody['tags']);
+        self::assertCount(1, $metaBody['tags']);
+        self::assertCount(1, $this->hub->published);
+
+        // Missing or zero workspace_id -> 400 with helpful message (never silently defaults to 1)
+        $noWsReq = Request::create(
+            '/api/toggl/time-entries',
+            'POST',
+            [],
+            [],
+            [],
+            ['HTTP_X_TOGGL_TOKEN' => 'tgl-secret-user-token'],
+            (string) json_encode(['description' => 'REC-701', 'workspace_id' => 0]),
+        );
+        self::assertSame(400, $controller->createTimeEntry($noWsReq)->getStatusCode());
+
+        // Elapsed 420s rounds up to 15 min (900s), omits project_id when unset/0, uses UTC Z start
         $req = Request::create(
             '/api/toggl/time-entries',
             'POST',
@@ -356,6 +449,7 @@ final class Phase4ApiTest extends TestCase
             ['HTTP_X_TOGGL_TOKEN' => 'tgl-secret-user-token'],
             (string) json_encode([
                 'workspace_id' => 7,
+                'project_id' => 0,
                 'description' => 'REC-701',
                 'elapsed_seconds' => 420,
                 'tags' => 'code-review, backend',
@@ -369,7 +463,128 @@ final class Phase4ApiTest extends TestCase
         self::assertSame(900, $body['duration_seconds']);
         self::assertSame('tgl-secret-user-token', $fakeToggl->lastToken);
         self::assertSame(7, $fakeToggl->lastWorkspace);
+        self::assertSame('cr-dashboard', $fakeToggl->lastPayload['created_with']);
+        self::assertIsString($fakeToggl->lastPayload['start']);
+        self::assertTrue(str_ends_with($fakeToggl->lastPayload['start'], 'Z'));
+        self::assertArrayNotHasKey('project_id', $fakeToggl->lastPayload);
         self::assertSame(['code-review', 'backend'], $fakeToggl->lastPayload['tags']);
+
+        // Positive numeric project_id IS included in Toggl v9 payload
+        $withProjReq = Request::create(
+            '/api/toggl/time-entries',
+            'POST',
+            [],
+            [],
+            [],
+            ['HTTP_X_TOGGL_TOKEN' => 'tgl-secret-user-token'],
+            (string) json_encode([
+                'workspace_id' => 7,
+                'project_id' => 701,
+                'description' => 'REC-701',
+                'duration_minutes' => 20,
+            ]),
+        );
+        self::assertSame(201, $controller->createTimeEntry($withProjReq)->getStatusCode());
+        self::assertSame(701, $fakeToggl->lastPayload['project_id']);
+
+        // Upstream 403 error message is surfaced cleanly with token redacted
+        $fakeToggl->nextCreateStatus = 403;
+        $fakeToggl->nextCreateBody = '"User cannot access workspace with token tgl-secret-user-token"';
+        $errResp = $controller->createTimeEntry($withProjReq);
+        self::assertSame(403, $errResp->getStatusCode());
+        $errBody = $this->decodeJson($errResp->getContent());
+        self::assertFalse($errBody['ok']);
+        self::assertIsString($errBody['error']);
+        self::assertStringContainsString('User cannot access workspace', $errBody['error']);
+        self::assertFalse(str_contains($errBody['error'], 'tgl-secret-user-token'));
+        self::assertStringContainsString('[REDACTED]', $errBody['error']);
+    }
+
+    public function testExcludeUsersFiltersMrsMetricsLeaderboardAndPreservesAllUsers(): void
+    {
+        $now = time();
+        $fakeClient = new FakeGitLabClient();
+        $fakeClient->projects = [
+            ['id' => 10, 'path_with_namespace' => 'group/app', 'name' => 'App', 'avatar_url' => null],
+        ];
+        $fakeClient->mergeRequests['opened'] = [
+            [
+                'id' => 901,
+                'iid' => 1,
+                'project_id' => 10,
+                'title' => 'Alice MR',
+                'description' => '',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice', 'avatar_url' => null],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => '2026-12-20T10:00:00Z',
+                'updated_at' => '2026-12-20T12:00:00Z',
+                'web_url' => 'https://gitlab.example.test/group/app/-/merge_requests/1',
+                'sha' => 'sha901',
+            ],
+            [
+                'id' => 902,
+                'iid' => 2,
+                'project_id' => 10,
+                'title' => 'Bot MR',
+                'description' => '',
+                'author' => ['id' => 2, 'name' => 'Renovate Bot', 'username' => 'renovate', 'avatar_url' => null],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => '2026-12-20T11:00:00Z',
+                'updated_at' => '2026-12-20T12:00:00Z',
+                'web_url' => 'https://gitlab.example.test/group/app/-/merge_requests/2',
+                'sha' => 'sha902',
+            ],
+        ];
+        $fakeClient->mergeRequests['merged'] = [];
+
+        $sync = new Synchronizer(
+            $fakeClient,
+            new DbalMergeRequestRepository($this->connection),
+            new DbalUserRepository($this->connection),
+            new DbalProjectRepository($this->connection),
+            new DbalApprovalRepository($this->connection),
+            new DbalDiscussionRepository($this->connection),
+            new DbalCommitRepository($this->connection),
+            new DbalPipelineRepository($this->connection),
+            new SyncStateStore($this->connection),
+            $this->connection,
+            $this->config,
+        );
+        $sync->full($now);
+
+        $datasetRepo = new DbalDatasetRepository($this->connection);
+        $builder = new ApiBuilder(
+            $datasetRepo,
+            new MetricCalculator(),
+            $this->config,
+            new SyncStateStore($this->connection),
+        );
+
+        $exclude = Dataset::parseExcludeUsersParam('renovate');
+        $data = $builder->build('day', $now, null, $exclude);
+        /** @var list<array{id: int, username: string}> $visibleUsers */
+        $visibleUsers = $data['users'];
+        /** @var list<array{id: int, username: string}> $allUsers */
+        $allUsers = $data['all_users'];
+        /** @var list<array{id: int}> $mrs */
+        $mrs = $data['mrs'];
+
+        self::assertSame(['alice'], array_column($visibleUsers, 'username'));
+        self::assertCount(2, $allUsers);
+        self::assertSame([901], array_column($mrs, 'id'));
+        self::assertNull($builder->buildMr(902, $now, null, $exclude));
+        self::assertNotNull($builder->buildMr(901, $now, null, $exclude));
+
+        $lb = (new LeaderboardCalculator())->compute($datasetRepo->load()->excludingUsers($exclude), $now);
+        /** @var list<array{key: string, entries: list<array{rank: int, user: array{id: int}}>}> $directional */
+        $directional = $lb['directional'];
+        foreach ($directional as $card) {
+            foreach ($card['entries'] as $entry) {
+                self::assertNotSame(2, $entry['user']['id']);
+            }
+        }
     }
 
     public function testDiscussionEndpointsReadCreateReplyResolve(): void

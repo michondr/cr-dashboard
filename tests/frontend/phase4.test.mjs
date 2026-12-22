@@ -4,6 +4,9 @@ import {
     roundBillableMinutes,
     formatTimerClock,
     renderTemplateDescription,
+    resolveTogglWorkspaceId,
+    resolveTogglProjectId,
+    projectsForWorkspace,
     TogglTimerManager,
 } from '../../public/toggl.js';
 import {
@@ -18,6 +21,14 @@ import {
     triggerApiShot,
     resetActivityStateForTest,
 } from '../../public/activity.js';
+import {
+    loadHiddenUsers,
+    saveHiddenUsers,
+    isUserHidden,
+    toggleHiddenUser,
+    formatExcludeUsersParam,
+    filterVisibleUsers,
+} from '../../public/hidden-users.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -49,6 +60,42 @@ test('Toggl billable rounding enforces max(15 min, ceil(total minutes)) and form
         renderTemplateDescription('{jira} — {mr_title} ({extra})', mr, 'approved'),
         'REC-401 — Optimize query planner (approved)',
     );
+});
+
+test('Toggl workspace and project helpers resolve real numeric IDs and never invent workspace 1', () => {
+    assert.equal(resolveTogglWorkspaceId({ workspace: '', workspaceId: null, workspaces: [] }), null);
+    assert.equal(resolveTogglWorkspaceId({ workspace: 'My Workspace', workspaceId: null, workspaces: [] }), null);
+    assert.equal(resolveTogglWorkspaceId({ workspace: '4242', workspaceId: null, workspaces: [] }), 4242);
+    assert.equal(
+        resolveTogglWorkspaceId({
+            workspace: 'Engineering',
+            workspaceId: null,
+            workspaces: [{ id: 4242, name: 'Engineering' }, { id: 9001, name: 'Personal' }],
+        }),
+        4242,
+    );
+    assert.equal(
+        resolveTogglWorkspaceId({
+            workspace: '',
+            workspaceId: null,
+            workspaces: [{ id: 4242, name: 'Engineering' }],
+        }),
+        4242,
+    );
+
+    const projects = [
+        { id: 7001, workspace_id: 4242, name: 'cr', active: true },
+        { id: 7002, workspace_id: 4242, name: 'Feature', active: true },
+        { id: 7003, workspace_id: 4242, name: 'Old', active: false },
+        { id: 8001, workspace_id: 9001, name: 'cr', active: true },
+    ];
+    const wsProjects = projectsForWorkspace(projects, 4242);
+    assert.deepEqual(wsProjects.map((p) => p.id), [7001, 7002]);
+    assert.equal(resolveTogglProjectId('CR', projects, 4242), 7001);
+    assert.equal(resolveTogglProjectId('feature', projects, 4242), 7002);
+    assert.equal(resolveTogglProjectId('7002', projects, 4242), 7002);
+    assert.equal(resolveTogglProjectId('unknown-project', projects, 4242), null);
+    assert.equal(resolveTogglProjectId('0', projects, 4242), null);
 });
 
 test('TogglTimerManager auto-starts, auto-pauses on MR switch/leave, and auto-resumes on return', () => {
@@ -180,4 +227,31 @@ test('formatPullLabel formats live sync progress and triggerApiShot coalesces in
     assert.equal(triggerApiShot('gitlab', { nowMs: 1250 }), true);
     assert.equal(triggerApiShot('toggl', { nowMs: 1250 }), true);
     resetActivityStateForTest();
+});
+
+test('Hidden users preference persists in localStorage and filters users cleanly', () => {
+    const store = memoryStorage();
+    assert.deepEqual(loadHiddenUsers(store), []);
+
+    const users = [
+        { id: 1, name: 'Jane Doe', username: 'jane' },
+        { id: 2, name: 'John Roe', username: 'john' },
+        { id: 3, name: 'Bot', username: 'renovate' },
+    ];
+
+    let hidden = toggleHiddenUser([], users[2]);
+    assert.deepEqual(hidden, ['3']);
+    saveHiddenUsers(hidden, store);
+    assert.deepEqual(loadHiddenUsers(store), ['3']);
+
+    assert.equal(isUserHidden(users[2], hidden), true);
+    assert.equal(isUserHidden(users[0], hidden), false);
+    assert.equal(formatExcludeUsersParam(hidden), '3');
+    assert.deepEqual(filterVisibleUsers(users, hidden).map((u) => u.id), [1, 2]);
+
+    // Toggling again removes the user
+    hidden = toggleHiddenUser(hidden, users[2]);
+    assert.deepEqual(hidden, []);
+    // Username matching works too
+    assert.equal(isUserHidden(users[0], ['JANE']), true);
 });

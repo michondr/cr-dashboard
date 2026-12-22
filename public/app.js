@@ -18,6 +18,10 @@ import {
 } from './sidebar.js';
 import {
     loadTogglConfig,
+    saveTogglConfig,
+    resolveTogglWorkspaceId,
+    resolveTogglProjectId,
+    projectsForWorkspace,
     roundBillableMinutes,
     formatTimerClock,
     renderTemplateDescription,
@@ -25,6 +29,12 @@ import {
 } from './toggl.js';
 import { CrViewerController } from './cr-viewer.js';
 import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
+import {
+    loadHiddenUsers,
+    isUserHidden,
+    formatExcludeUsersParam,
+    filterVisibleUsers,
+} from './hidden-users.js';
 
 const REFRESH_MS = 60_000;
 
@@ -215,11 +225,14 @@ let state = {
     refreshCycleDone: 0,
     sseConnected: false,
     columns: loadColumnConfig(),
+    hiddenUsers: loadHiddenUsers(),
 };
 let usersById = new Map();
+let allUsers = [];
 let leaderboardData = null;
 let busyMrIds = new Set();
 let sseErrorStreak = 0;
+let kanbanSyncTimer = null;
 let phase2Ui = null;
 let crViewer = null;
 let togglTimer = null;
@@ -410,10 +423,16 @@ function connectRefreshStream() {
     params.append('topic', 'health');
     params.append('topic', 'system');
     const source = new EventSource(`${MERCURE_URL}?${params.toString()}`);
+    let hasConnectedOnce = false;
 
     source.onopen = () => {
         state.sseConnected = true;
         sseErrorStreak = 0;
+        if (hasConnectedOnce) {
+            refreshChartsAndMeta();
+            pollRefreshStatus();
+        }
+        hasConnectedOnce = true;
     };
 
     source.onerror = () => {
@@ -518,8 +537,76 @@ function handleRefreshEvent(payload) {
         return;
     }
 
+    if (payload.type === 'sync_complete') {
+        refreshChartsAndMeta();
+
+        return;
+    }
+
     if (payload.type === 'changed') {
         refetchAndPatchRow(payload.mr_id);
+    }
+}
+
+function appendExcludeUsersParam(params) {
+    const excluded = formatExcludeUsersParam(state.hiddenUsers);
+    if (excluded) {
+        params.set('exclude_users', excluded);
+    }
+}
+
+function buildDataFingerprint(data, bucket) {
+    const excludeKey = formatExcludeUsersParam(state.hiddenUsers);
+    const mrSig = (data.mrs || [])
+        .map((m) => `${m.id}:${m.updated_at || ''}:${m.approvals_count ?? 0}:${m.state || ''}`)
+        .join(',');
+    return `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}|${excludeKey}|${mrSig}`;
+}
+
+function updateTableHeadingAndSummary() {
+    const visibleRows = document.querySelectorAll('#mr-list .mr-row');
+    const headingEl = document.getElementById('table-heading');
+    if (headingEl) {
+        headingEl.textContent = `Open Merge Requests (${visibleRows.length})`;
+    }
+    const returnedSummary = document.getElementById('table-returned-summary');
+    if (returnedSummary) {
+        const returnedCount = document.querySelectorAll('#mr-list .mr-row.is-returned-row').length;
+        returnedSummary.hidden = returnedCount === 0;
+        returnedSummary.textContent = `${returnedCount} returned after changes`;
+    }
+}
+
+function scheduleKanbanSync() {
+    if (kanbanSyncTimer !== null) {
+        clearTimeout(kanbanSyncTimer);
+    }
+    kanbanSyncTimer = setTimeout(() => {
+        kanbanSyncTimer = null;
+        refreshChartsAndMeta();
+    }, 350);
+}
+
+function syncMrIntoChartData(mrId, mr) {
+    if (!chartData || !Array.isArray(chartData.mrs)) {
+        return;
+    }
+    const numericId = Number(mrId);
+    const prevLen = chartData.mrs.length;
+    if (!mr || isDraftHidden(mr)) {
+        chartData.mrs = chartData.mrs.filter((item) => Number(item.id) !== numericId);
+    } else {
+        const idx = chartData.mrs.findIndex((item) => Number(item.id) === numericId);
+        if (idx >= 0) {
+            chartData.mrs[idx] = mr;
+        } else {
+            chartData.mrs.push(mr);
+        }
+    }
+    if (state.view === VIEW_KANBAN || chartData.mrs.length !== prevLen) {
+        if (state.view === VIEW_KANBAN) {
+            scheduleKanbanSync();
+        }
     }
 }
 
@@ -582,13 +669,14 @@ function removeMrRow(row) {
 // (follow-up F2).
 async function refetchAndPatchRow(mrId) {
     try {
-        // Pass the same "my view" filter as /api/data so a `changed` event for
-        // an MR I just approved is answered with 404 and the row is dropped
-        // instead of being spliced back into "awaiting my review".
+        // Pass the same "my view" & hidden-users filters as /api/data so a
+        // `changed` event for an MR I just approved or from a hidden user is
+        // answered with 404 and dropped instead of spliced back in.
         const params = new URLSearchParams();
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
         const query = params.toString();
         const response = await fetch(
             `/api/mr/${encodeURIComponent(String(mrId))}${query ? `?${query}` : ''}`,
@@ -599,6 +687,8 @@ async function refetchAndPatchRow(mrId) {
         const body = await response.json();
         const mr = body.mr;
 
+        syncMrIntoChartData(mrId, mr);
+
         const existingRow = refreshProgressRow(mrId);
         // 404 / null: no longer cached or no longer open. A draft that the
         // "Hide drafts" checkbox filters out is treated the same way, so a
@@ -608,6 +698,7 @@ async function refetchAndPatchRow(mrId) {
             if (existingRow) {
                 removeMrRow(existingRow);
             }
+            updateTableHeadingAndSummary();
 
             return;
         }
@@ -617,6 +708,7 @@ async function refetchAndPatchRow(mrId) {
         } else {
             spliceNewMrRow(mr);
         }
+        updateTableHeadingAndSummary();
     } catch {
         // Offline or the API is unreachable; the row keeps its last-known state.
     }
@@ -798,8 +890,9 @@ function renderSidebarLeaderboard() {
 
 async function loadLeaderboard() {
     try {
-        const mode = getMode();
-        const response = await fetch(`/api/leaderboard?mode=${encodeURIComponent(mode)}`);
+        const params = new URLSearchParams({ mode: getMode() });
+        appendExcludeUsersParam(params);
+        const response = await fetch(`/api/leaderboard?${params.toString()}`);
         if (!response.ok) {
             return;
         }
@@ -1068,25 +1161,82 @@ async function pollRefreshStatus() {
     }
 }
 
-// Refetches the dataset to update the charts, header and user list WITHOUT
-// rebuilding the MR list (rows are patched individually via SSE events, and a
-// full list rebuild would lose scroll position mid-review).
+// Reconciles the Table DOM against the authoritative `/api/data` payload
+// without losing scroll position: adds any MRs whose per-MR `changed` SSE
+// event was missed, removes vanished/hidden rows, and refreshes counts.
+function reconcileMrList(data) {
+    const container = document.getElementById('mr-list');
+    if (!container) {
+        return;
+    }
+    const tableSurface = document.getElementById('table-surface');
+    const savedScrollTop = tableSurface ? tableSurface.scrollTop : 0;
+
+    const expectedMrs = (data.mrs || []).filter((mr) => {
+        if (isDraftHidden(mr)) return false;
+        if (state.userId && String(mr.author.id) !== state.userId && mr.stale) {
+            return false;
+        }
+        return true;
+    });
+    const expectedById = new Map(expectedMrs.map((mr) => [String(mr.id), mr]));
+
+    const hasSections = container.querySelector('.mr-section') !== null;
+    const structureMatches = state.userId ? hasSections : !hasSections;
+    if (!structureMatches) {
+        renderMrList(data);
+        if (tableSurface) {
+            tableSurface.scrollTop = savedScrollTop;
+        }
+        return;
+    }
+
+    for (const row of [...container.querySelectorAll('.mr-row')]) {
+        const id = row.dataset.mrId || '';
+        if (!expectedById.has(id)) {
+            removeMrRow(row);
+        }
+    }
+
+    for (const mr of expectedMrs) {
+        const existingRow = refreshProgressRow(mr.id);
+        if (existingRow) {
+            existingRow.replaceWith(renderMrRow(mr, mr.stale === true));
+        } else {
+            spliceNewMrRow(mr);
+        }
+    }
+
+    updateTableHeadingAndSummary();
+    if (tableSurface) {
+        tableSurface.scrollTop = savedScrollTop;
+    }
+}
+
+// Refetches the dataset to update the charts, header, user list, Kanban,
+// Leaderboard, and reconcile any missed MR rows in place without losing
+// scroll position.
 async function refreshChartsAndMeta() {
     try {
         const params = new URLSearchParams({ bucket: state.bucket });
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             return;
         }
         const data = await response.json();
         state.jiraUrl = data.meta.jira_url || '';
+        allUsers = data.all_users || data.users || [];
         usersById = new Map((data.users || []).map((user) => [String(user.id), user]));
+        buildColorMap(data.users || []);
         chartData = data;
+        lastRenderedFingerprint = buildDataFingerprint(data, state.bucket);
         renderHeader(data);
         renderUserFilter(data);
+        reconcileMrList(data);
         if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
             renderStats(data);
         }
@@ -2726,18 +2876,34 @@ async function loadData(bucket) {
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
         const data = await response.json();
         state.jiraUrl = data.meta.jira_url || '';
+        allUsers = data.all_users || data.users || [];
+
+        // If the selected user is currently hidden, gracefully fall back to Everyone.
+        if (state.userId) {
+            const selectedUserObj = allUsers.find((u) => String(u.id) === String(state.userId))
+                || { id: state.userId, username: '' };
+            if (isUserHidden(selectedUserObj, state.hiddenUsers)) {
+                state.userId = null;
+                setUrlUser(null);
+                saveUserId(null);
+                lastRenderedFingerprint = null;
+                await loadData(bucket);
+                return;
+            }
+        }
 
         // The 60s poll re-fetches on the same bucket/user filter; when nothing
         // changed server-side, skip the rebuild so open tooltips/zoom aren't
-        // yanked out from under the cursor. A changed bucket or user filter
-        // always has a different fingerprint, so it always rerenders.
-        const fingerprint = `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}`;
+        // yanked out from under the cursor. Any MR addition/removal/update or
+        // changed bucket/user/hidden-users filter always produces a new fingerprint.
+        const fingerprint = buildDataFingerprint(data, bucket);
         if (fingerprint === lastRenderedFingerprint) {
             chartData = data;
             return;
@@ -2759,13 +2925,16 @@ function renderUserFilter(data) {
     if (!select) {
         return;
     }
-    const current = state.userId || '';
+    const visibleUsers = filterVisibleUsers(data.users || [], state.hiddenUsers);
+    const current = state.userId && visibleUsers.some((u) => String(u.id) === String(state.userId))
+        ? state.userId
+        : '';
     select.textContent = '';
     const everyone = el('option');
     everyone.value = '';
     everyone.textContent = 'Everyone';
     select.appendChild(everyone);
-    for (const user of data.users || []) {
+    for (const user of visibleUsers) {
         const opt = el('option');
         opt.value = String(user.id);
         opt.textContent = `${user.name} (${user.mr_count ?? 0}) @${user.username}`;
@@ -2774,6 +2943,126 @@ function renderUserFilter(data) {
     select.value = current;
     if (clear) {
         clear.hidden = !state.userId;
+    }
+}
+
+async function fetchAndStoreTogglMetadata(token) {
+    const trimmed = String(token || '').trim();
+    if (!trimmed) {
+        return { ok: false, cfg: loadTogglConfig(), error: 'Configure your Personal Toggl API Token in Settings → Toggl & Templates first.' };
+    }
+    triggerApiShot('toggl');
+    try {
+        const resp = await fetch('/api/toggl/metadata', {
+            headers: { 'X-Toggl-Token': trimmed },
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok || !body.ok) {
+            return {
+                ok: false,
+                cfg: loadTogglConfig(),
+                error: body.error || `Failed to load Toggl metadata (HTTP ${resp.status})`,
+            };
+        }
+        const cfg = loadTogglConfig();
+        const workspaces = Array.isArray(body.workspaces) ? body.workspaces : [];
+        const projects = Array.isArray(body.projects) ? body.projects : [];
+        const tags = Array.isArray(body.tags) ? body.tags : [];
+        cfg.workspaces = workspaces;
+        cfg.projects = projects;
+        cfg.tags = tags;
+
+        const currentWsId = resolveTogglWorkspaceId(cfg);
+        const validCurrent = workspaces.find((w) => Number(w.id) === Number(currentWsId));
+        const chosenWs = validCurrent
+            || workspaces.find((w) => Number(w.id) === Number(body.default_workspace_id))
+            || workspaces[0]
+            || null;
+        if (chosenWs) {
+            cfg.workspaceId = Number(chosenWs.id);
+            cfg.workspace = chosenWs.name || String(chosenWs.id);
+        }
+        saveTogglConfig(cfg);
+        return { ok: true, cfg, error: null };
+    } catch (err) {
+        return { ok: false, cfg: loadTogglConfig(), error: `Failed to reach Toggl: ${err.message}` };
+    }
+}
+
+function setTogglModalError(message) {
+    const errEl = document.getElementById('toggl-modal-error');
+    if (!errEl) return;
+    if (!message) {
+        errEl.hidden = true;
+        errEl.textContent = '';
+    } else {
+        errEl.hidden = false;
+        errEl.textContent = message;
+    }
+}
+
+function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
+    const wsSel = document.getElementById('toggl-ws-select');
+    const wsManual = document.getElementById('toggl-ws-manual');
+    const projSel = document.getElementById('toggl-project-select');
+    const projInput = document.getElementById('toggl-project-input');
+    const metaHint = document.getElementById('toggl-meta-hint');
+    if (!wsSel || !wsManual || !projSel || !projInput) return;
+
+    const workspaces = Array.isArray(cfg.workspaces) ? cfg.workspaces : [];
+    const selectedWsId = resolveTogglWorkspaceId(cfg);
+
+    if (workspaces.length > 0) {
+        wsSel.hidden = false;
+        wsManual.hidden = true;
+        wsSel.textContent = '';
+        for (const ws of workspaces) {
+            const opt = document.createElement('option');
+            opt.value = String(ws.id);
+            opt.textContent = `${ws.name} (#${ws.id})`;
+            wsSel.appendChild(opt);
+        }
+        if (selectedWsId && workspaces.some((w) => Number(w.id) === selectedWsId)) {
+            wsSel.value = String(selectedWsId);
+        }
+        if (metaHint) {
+            const wsCount = workspaces.length;
+            const projCount = (cfg.projects || []).filter((p) => p.active !== false).length;
+            metaHint.textContent = `${wsCount} ws · ${projCount} proj`;
+        }
+    } else {
+        wsSel.hidden = true;
+        wsManual.hidden = false;
+        wsManual.value = selectedWsId ? String(selectedWsId) : (cfg.workspace || '');
+        if (metaHint) {
+            metaHint.textContent = cfg.token ? 'Not loaded yet' : 'No token set';
+        }
+    }
+
+    const activeWsId = !wsSel.hidden && /^\d+$/.test(wsSel.value)
+        ? Number(wsSel.value)
+        : selectedWsId;
+    const wsProjects = projectsForWorkspace(cfg.projects, activeWsId);
+    const currentProjectVal = preserveProjectValue ? projInput.value : (cfg.defaultProject || '');
+
+    if (wsProjects.length > 0) {
+        projSel.hidden = false;
+        projSel.textContent = '';
+        const noneOpt = document.createElement('option');
+        noneOpt.value = '';
+        noneOpt.textContent = 'No project (optional)';
+        projSel.appendChild(noneOpt);
+        for (const p of wsProjects) {
+            const opt = document.createElement('option');
+            opt.value = String(p.id);
+            opt.textContent = p.name;
+            projSel.appendChild(opt);
+        }
+        const matchedId = resolveTogglProjectId(currentProjectVal, wsProjects, activeWsId);
+        projSel.value = matchedId ? String(matchedId) : '';
+    } else {
+        projSel.hidden = true;
+        projSel.textContent = '';
     }
 }
 
@@ -2786,6 +3075,8 @@ function openTogglLogModal(mr, action) {
     const sub = document.getElementById('toggl-modal-subtitle');
     const callout = document.getElementById('toggl-rounding-callout');
     const tplSel = document.getElementById('toggl-tpl-select');
+    const wsSel = document.getElementById('toggl-ws-select');
+    const projSel = document.getElementById('toggl-project-select');
     const projInput = document.getElementById('toggl-project-input');
     const minInput = document.getElementById('toggl-minutes-input');
     const descInput = document.getElementById('toggl-desc-input');
@@ -2793,6 +3084,8 @@ function openTogglLogModal(mr, action) {
     const submitBtn = document.getElementById('btn-toggl-submit');
     const skipBtn = document.getElementById('btn-toggl-skip');
     if (!modal || !tplSel || !projInput || !minInput || !descInput || !tagsInput) return;
+
+    setTogglModalError('');
 
     const actionLabel = action === 'approve'
         ? 'Approve MR & log time'
@@ -2830,19 +3123,63 @@ function openTogglLogModal(mr, action) {
         tplSel.appendChild(opt);
     }
 
+    const syncProjectSelectFromInput = () => {
+        if (!projSel || projSel.hidden) return;
+        const latest = loadTogglConfig();
+        const activeWsId = wsSel && !wsSel.hidden && /^\d+$/.test(wsSel.value)
+            ? Number(wsSel.value)
+            : resolveTogglWorkspaceId(latest);
+        const wsProjects = projectsForWorkspace(latest.projects, activeWsId);
+        const matchedId = resolveTogglProjectId(projInput.value, wsProjects, activeWsId);
+        projSel.value = matchedId ? String(matchedId) : '';
+    };
+
     const applyTemplate = () => {
-        const tpl = (cfg.templates || []).find((t) => t.id === tplSel.value) || (cfg.templates || [])[0];
+        const latest = loadTogglConfig();
+        const tpl = (latest.templates || []).find((t) => t.id === tplSel.value) || (latest.templates || [])[0];
         if (!tpl) return;
         projInput.value = tpl.project;
         descInput.value = renderTemplateDescription(tpl.description, mr, action === 'approve' ? 'approved' : 'feedback');
         tagsInput.value = tpl.tags;
+        syncProjectSelectFromInput();
     };
 
     tplSel.onchange = applyTemplate;
+    projInput.oninput = syncProjectSelectFromInput;
+    if (projSel) {
+        projSel.onchange = () => {
+            const latest = loadTogglConfig();
+            const chosen = (latest.projects || []).find((p) => String(p.id) === projSel.value);
+            projInput.value = chosen ? chosen.name : '';
+        };
+    }
+    if (wsSel) {
+        wsSel.onchange = () => {
+            const latest = loadTogglConfig();
+            const wsObj = (latest.workspaces || []).find((w) => String(w.id) === wsSel.value);
+            latest.workspaceId = wsObj ? Number(wsObj.id) : null;
+            latest.workspace = wsObj ? wsObj.name : wsSel.value;
+            saveTogglConfig(latest);
+            populateTogglModalSelectors(latest, true);
+        };
+    }
+
     minInput.value = String(roundedMin);
     applyTemplate();
+    populateTogglModalSelectors(cfg, true);
 
     modal.hidden = false;
+
+    if ((cfg.token || '').trim() && (cfg.workspaces || []).length === 0) {
+        fetchAndStoreTogglMetadata(cfg.token).then((result) => {
+            if (!pendingTogglAction || modal.hidden) return;
+            if (result.ok) {
+                populateTogglModalSelectors(result.cfg, true);
+            } else if (result.error) {
+                setTogglModalError(result.error);
+            }
+        });
+    }
 }
 
 function closeTogglModal() {
@@ -2872,6 +3209,24 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!state.userId) return '';
             const user = usersById.get(String(state.userId));
             return user ? user.name : '';
+        },
+        getAllUsers: () => allUsers,
+        onHiddenUsersChanged: (nextHidden) => {
+            state.hiddenUsers = Array.isArray(nextHidden) ? nextHidden : [];
+            if (state.userId) {
+                const selectedObj = allUsers.find((u) => String(u.id) === String(state.userId))
+                    || { id: state.userId, username: '' };
+                if (isUserHidden(selectedObj, state.hiddenUsers)) {
+                    state.userId = null;
+                    const select = document.getElementById('user-filter-select');
+                    if (select) select.value = '';
+                    setUrlUser(null);
+                    saveUserId(null);
+                }
+            }
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+            loadLeaderboard();
         },
     });
     phase2Ui.init();
@@ -2921,7 +3276,27 @@ document.addEventListener('DOMContentLoaded', () => {
     const togglClose = document.getElementById('btn-toggl-close');
     const togglSkip = document.getElementById('btn-toggl-skip');
     const togglForm = document.getElementById('toggl-log-form');
+    const togglRefreshMeta = document.getElementById('btn-toggl-refresh-meta');
     if (togglClose) togglClose.addEventListener('click', closeTogglModal);
+    if (togglRefreshMeta) {
+        togglRefreshMeta.addEventListener('click', async () => {
+            const cfg = loadTogglConfig();
+            togglRefreshMeta.disabled = true;
+            setTogglModalError('');
+            try {
+                const res = await fetchAndStoreTogglMetadata(cfg.token);
+                if (res.ok) {
+                    populateTogglModalSelectors(res.cfg, true);
+                    showToast('Loaded Toggl workspaces & projects', 'ok');
+                } else {
+                    setTogglModalError(res.error);
+                    showToast(res.error, 'fail');
+                }
+            } finally {
+                togglRefreshMeta.disabled = false;
+            }
+        });
+    }
     if (togglSkip) {
         togglSkip.addEventListener('click', async () => {
             const pending = pendingTogglAction;
@@ -2938,21 +3313,67 @@ document.addEventListener('DOMContentLoaded', () => {
             e.preventDefault();
             const pending = pendingTogglAction;
             if (!pending) return;
-            const cfg = loadTogglConfig();
+            setTogglModalError('');
+            let cfg = loadTogglConfig();
             const minutes = Math.max(1, Number(document.getElementById('toggl-minutes-input')?.value) || 15);
             const project = (document.getElementById('toggl-project-input')?.value || '').trim();
             const description = (document.getElementById('toggl-desc-input')?.value || '').trim();
             const tags = (document.getElementById('toggl-tags-input')?.value || '').trim();
+            const wsSel = document.getElementById('toggl-ws-select');
+            const wsManual = document.getElementById('toggl-ws-manual');
+            const projSel = document.getElementById('toggl-project-select');
 
             const submitBtn = document.getElementById('btn-toggl-submit');
             if (submitBtn) submitBtn.disabled = true;
 
             try {
                 const token = (cfg.token || '').trim();
-                const wsNumeric = /^\d+$/.test(String(cfg.workspace || '').trim())
-                    ? Number(String(cfg.workspace).trim())
-                    : 1;
                 if (token) {
+                    let wsNumeric = null;
+                    if (wsSel && !wsSel.hidden && /^\d+$/.test(wsSel.value)) {
+                        wsNumeric = Number(wsSel.value);
+                    } else if (wsManual && !wsManual.hidden && /^\d+$/.test(wsManual.value.trim())) {
+                        wsNumeric = Number(wsManual.value.trim());
+                    } else {
+                        wsNumeric = resolveTogglWorkspaceId(cfg);
+                    }
+
+                    if (!wsNumeric) {
+                        const fetched = await fetchAndStoreTogglMetadata(token);
+                        if (fetched.ok) {
+                            cfg = fetched.cfg;
+                            populateTogglModalSelectors(cfg, true);
+                            wsNumeric = resolveTogglWorkspaceId(cfg);
+                        } else if (fetched.error) {
+                            setTogglModalError(fetched.error);
+                            showToast(fetched.error, 'fail');
+                            return;
+                        }
+                    }
+
+                    if (!wsNumeric) {
+                        const msg = 'No valid numeric Toggl workspace ID selected. Click "Load from Toggl" or set your workspace in Settings → Toggl & Templates.';
+                        setTogglModalError(msg);
+                        showToast(msg, 'fail');
+                        return;
+                    }
+
+                    const explicitProjId = projSel && !projSel.hidden && /^\d+$/.test(projSel.value)
+                        ? Number(projSel.value)
+                        : null;
+                    const resolvedProjId = explicitProjId || resolveTogglProjectId(project, cfg.projects, wsNumeric);
+
+                    const payload = {
+                        workspace_id: wsNumeric,
+                        description,
+                        tags,
+                        duration_minutes: minutes,
+                        elapsed_seconds: togglTimer ? togglTimer.getElapsed(pending.mr.id) : minutes * 60,
+                    };
+                    if (resolvedProjId && resolvedProjId > 0) {
+                        payload.project_id = resolvedProjId;
+                    }
+
                     triggerApiShot('toggl');
                     const resp = await fetch('/api/toggl/time-entries', {
                         method: 'POST',
@@ -2960,21 +3381,17 @@ document.addEventListener('DOMContentLoaded', () => {
                             'Content-Type': 'application/json',
                             'X-Toggl-Token': token,
                         },
-                        body: JSON.stringify({
-                            workspace_id: wsNumeric,
-                            project_name: project,
-                            description,
-                            tags,
-                            duration_minutes: minutes,
-                            elapsed_seconds: togglTimer ? togglTimer.getElapsed(pending.mr.id) : minutes * 60,
-                        }),
+                        body: JSON.stringify(payload),
                     });
                     const body = await resp.json().catch(() => ({}));
                     if (!resp.ok || !body.ok) {
-                        showToast(body.error || `Toggl logging failed (HTTP ${resp.status})`, 'fail');
+                        const errMsg = body.error || `Toggl logging failed (HTTP ${resp.status})`;
+                        setTogglModalError(errMsg);
+                        showToast(errMsg, 'fail');
                         return;
                     }
-                    showToast(`Logged ${minutes}m to Toggl [${project}]: "${description}"`, 'ok');
+                    const projLabel = project ? ` [${project}]` : '';
+                    showToast(`Logged ${minutes}m to Toggl${projLabel}: "${description}"`, 'ok');
                 } else {
                     showToast('No Toggl API token configured in Settings — skipped Toggl POST.', 'warn');
                 }

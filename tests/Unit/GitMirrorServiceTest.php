@@ -4,17 +4,24 @@ declare(strict_types=1);
 
 namespace App\Tests\Unit;
 
+use App\Config\RuntimeConfig;
+use App\Config\SecretCipher;
+use App\Config\SettingsStore;
 use App\Review\Infrastructure\Git\GitCommandResult;
 use App\Review\Infrastructure\Git\GitCommandRunnerInterface;
 use App\Review\Infrastructure\Git\GitDiffParser;
 use App\Review\Infrastructure\Git\GitMirrorService;
 use App\Review\Infrastructure\Git\ProcessGitCommandRunner;
+use App\Shared\Infrastructure\Persistence\ConnectionFactory;
 use App\Tests\Support\TestAppConfig;
+use App\Tests\Support\TestSchema;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
+use function base64_encode;
 use function count;
 use function file_put_contents;
+use function in_array;
 use function is_dir;
 use function mkdir;
 use function rmdir;
@@ -148,21 +155,26 @@ final class GitMirrorServiceTest extends TestCase
     public function testTokenRedactionNeverLeaksSyncTokenInErrors(): void
     {
         $secret = 'glpat-super-secret-sync-token-999';
+        $basicEncoded = base64_encode('oauth2:' . $secret);
         $redacted = GitMirrorService::redactSecrets(
             sprintf(
-                'fatal: Authorization: Bearer %s and https://oauth2:%s@gitlab.internal/repo.git failed',
+                'fatal: Authorization: Basic %s and Authorization: Bearer %s and https://oauth2:%s@gitlab.internal/repo.git failed',
+                $basicEncoded,
                 $secret,
                 $secret,
             ),
             $secret,
         );
         self::assertFalse(str_contains($redacted, $secret));
+        self::assertFalse(str_contains($redacted, $basicEncoded));
         self::assertStringContainsString('[REDACTED]', $redacted);
 
-        // Simulated failing runner echoing token in stderr: exception must redact it
-        $failingRunner = new class ($secret) implements GitCommandRunnerInterface {
-            public function __construct(private readonly string $secret)
-            {
+        // Simulated failing runner echoing token & base64 header in stderr: exception must redact both
+        $failingRunner = new class ($secret, $basicEncoded) implements GitCommandRunnerInterface {
+            public function __construct(
+                private readonly string $secret,
+                private readonly string $basicEncoded,
+            ) {
             }
 
             public function run(
@@ -174,7 +186,7 @@ final class GitMirrorServiceTest extends TestCase
                 return new GitCommandResult(
                     128,
                     '',
-                    'fatal: unable to access with Authorization: Bearer ' . $this->secret,
+                    'fatal: unable to access with Authorization: Basic ' . $this->basicEncoded . ' ' . $this->secret,
                 );
             }
         };
@@ -190,8 +202,70 @@ final class GitMirrorServiceTest extends TestCase
             self::fail('Expected RuntimeException on failing git clone.');
         } catch (RuntimeException $e) {
             self::assertFalse(str_contains($e->getMessage(), $secret));
+            self::assertFalse(str_contains($e->getMessage(), $basicEncoded));
             self::assertStringContainsString('[REDACTED]', $e->getMessage());
         }
+    }
+
+    public function testEnsureMirroredUsesLiveRuntimeConfigBasicOauth2HeaderAndFallsBackToPersonalPat(): void
+    {
+        $sharedToken = 'glpat-db-shared-token-123';
+        $personalPat = 'glpat-personal-fallback-456';
+        $expectedSharedHeader = 'http.extraHeader=Authorization: Basic ' . base64_encode('oauth2:' . $sharedToken);
+        $expectedPatHeader = 'http.extraHeader=Authorization: Basic ' . base64_encode('oauth2:' . $personalPat);
+
+        $config = TestAppConfig::create(null, [
+            'gitReposDir' => $this->tmpDir . '/repos-auth',
+            'gitlabToken' => 'env-stale-token',
+        ]);
+        TestSchema::migrate($config);
+        $conn = (new ConnectionFactory($config))->create();
+        $store = new SettingsStore($conn);
+        $runtimeConfig = new RuntimeConfig($config, $store, new SecretCipher('test-secret'));
+        $runtimeConfig->saveFromInput([
+            'gitlab_url' => 'https://gitlab.example.com',
+            'gitlab_token' => $sharedToken,
+        ]);
+
+        // Runner rejects shared token on first clone attempt, succeeds on personal PAT fallback
+        $recordingRunner = new class ($expectedPatHeader) implements GitCommandRunnerInterface {
+            /** @var list<list<string>> */
+            public array $calls = [];
+
+            public function __construct(private readonly string $acceptHeader)
+            {
+            }
+
+            public function run(
+                array $args,
+                null|string $cwd = null,
+                array $env = [],
+                int $timeoutSeconds = 60,
+            ): GitCommandResult {
+                $this->calls[] = $args;
+                if (in_array($this->acceptHeader, $args, true)) {
+                    return new GitCommandResult(0, '', '');
+                }
+
+                return new GitCommandResult(128, '', 'fatal: Authentication failed');
+            }
+        };
+
+        $service = new GitMirrorService($config, $runtimeConfig, $recordingRunner);
+        $path = $service->ensureMirrored(5, 'team/backend', true, $personalPat);
+
+        self::assertSame($this->tmpDir . '/repos-auth/5.git', $path);
+        // 2 clone attempts (shared fail -> PAT ok) + 1 refspec config + 2 fetch attempts (shared fail -> PAT ok)
+        self::assertCount(5, $recordingRunner->calls);
+        // First clone attempt uses live DB shared token with Basic oauth2:<token> (never Bearer)
+        self::assertContains($expectedSharedHeader, $recordingRunner->calls[0]);
+        self::assertNotContains('http.extraHeader=Authorization: Bearer ' . $sharedToken, $recordingRunner->calls[0]);
+        self::assertContains('https://gitlab.example.com/team/backend.git', $recordingRunner->calls[0]);
+        // Second clone attempt falls back cleanly to caller's personal PAT
+        self::assertContains($expectedPatHeader, $recordingRunner->calls[1]);
+        // Fetch attempts follow the exact same Basic oauth2 + fallback order
+        self::assertContains($expectedSharedHeader, $recordingRunner->calls[3]);
+        self::assertContains($expectedPatHeader, $recordingRunner->calls[4]);
     }
 
     public function testDefaultTestPatternsMatchExpectedFiles(): void

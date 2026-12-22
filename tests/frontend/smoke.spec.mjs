@@ -1397,25 +1397,41 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(page.locator('.inline-note-body', { hasText: 'New inline note from side-by-side view' })).toBeVisible();
 
     // Click Approve -> opens editable pre-filled Toggl log modal with 15 min minimum rounding
+    // and auto-loads real Toggl workspaces & projects from /api/toggl/metadata
     await page.locator('#btn-cr-approve').click();
     await expect(page.locator('#toggl-modal')).toBeVisible();
+    await expect(page.locator('#toggl-ws-select')).toBeVisible();
+    await expect(page.locator('#toggl-ws-select')).toHaveValue('4242');
+    await expect(page.locator('#toggl-project-select')).toBeVisible();
     await expect(page.locator('#toggl-minutes-input')).toHaveValue('15');
     await expect(page.locator('#toggl-desc-input')).toHaveValue('REC-200');
 
-    // Switch template to Feature — Detailed and submit
+    // Switch template to Feature — Detailed and submit -> sends real numeric workspace_id + project_id
     await page.locator('#toggl-tpl-select').selectOption('tpl-feature');
     await expect(page.locator('#toggl-project-input')).toHaveValue('feature');
+    await expect(page.locator('#toggl-project-select')).toHaveValue('7002');
 
     const [togglReq] = await Promise.all([
         page.waitForRequest((req) => req.url().includes('/api/toggl/time-entries') && req.method() === 'POST'),
         page.locator('#btn-toggl-submit').click(),
     ]);
     expect(togglReq.headers()['x-toggl-token']).toBe('tgl-test-token');
+    const togglPayload = togglReq.postDataJSON();
+    expect(togglPayload.workspace_id).toBe(4242);
+    expect(togglPayload.project_id).toBe(7002);
     await expect(page.locator('#toggl-modal')).toBeHidden();
     await expect(overlay).toBeHidden();
 
-    // Verify Settings has the CR Viewer & Minimap tab with Test File Placement toggle
+    // Verify Settings -> Toggl & Templates "Load workspaces & projects" loads selects & fires Toggl shot bubble
     await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    await expect(page.locator('#tgl-ws-select')).toHaveValue('4242');
+    await expect(page.locator('#tgl-proj-select')).toBeVisible();
+    await page.locator('#btn-toggl-load-meta').click();
+    await expect(page.locator('#tgl-meta-status')).toContainText('Loaded 1 workspace, 2 projects.');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'true');
+
+    // Verify Settings has the CR Viewer & Minimap tab with Test File Placement toggle
     await page.locator('#settings-nav [data-stab="viewer"]').click();
     await expect(page.locator('#set-minimap-pos')).toBeVisible();
     await expect(page.locator('#set-diff-layout')).toBeVisible();
@@ -1512,4 +1528,95 @@ test('Live pull indicator and independent GitLab/Toggl shot bubbles animate next
     // Both shot bubbles fade back to inactive automatically after ~1.6s
     await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
     await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
+});
+
+test('SSE sync_complete reconciles missed new MRs into Table & Kanban without page reload', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(300);
+
+    const beforeCount = await page.locator('#mr-list .mr-row').count();
+
+    // Add a brand-new MR server-side WITHOUT sending a per-MR `changed` SSE event,
+    // simulating a missed per-MR event or a scheduled cron sync, then emit `sync_complete`.
+    await request.post('/__test/mr', {
+        data: {
+            id: 9901,
+            iid: 991,
+            project: { id: 10, path_with_namespace: 'team/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-991',
+            title: 'REC-991 - Reconciled via sync_complete',
+            description: 'Added while per-MR changed event was missed.',
+            author: { id: 1, name: 'Jane Doe', username: 'jane', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-22T15:00:00+00:00',
+            updated_at: '2026-12-22T15:00:00+00:00',
+            web_url: 'https://gitlab.example.test/team/app/-/merge_requests/991',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', url: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 12,
+            deletions: 3,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/reconcile',
+        },
+    });
+    await request.post('/__test/sse', {
+        data: { type: 'sync_complete', source: 'cron', job_key: 'sync_incremental' },
+    });
+
+    await expect(page.locator('#mr-list .mr-row[data-mr-id="9901"]')).toHaveCount(1);
+    await expect(page.locator('#mr-list .mr-row')).toHaveCount(beforeCount + 1);
+    await expect(page.locator('#table-heading')).toContainText(`(${beforeCount + 1})`);
+});
+
+test('Settings -> Users & Filters hides users from Table, Leaderboard, and top-right user select and persists', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=1');
+    await page.waitForSelector('#mr-list .mr-row');
+
+    // Jane Doe (id=1) is currently selected and present in user select & Leaderboard
+    await expect(page.locator('#user-filter-select')).toHaveValue('1');
+    await expect(page.locator('#sidebar-leaderboard')).toContainText('Jane Doe');
+
+    // Open Settings -> Users & Filters, search for Jane, and hide her
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="users"]').click();
+    await expect(page.locator('#hidden-users-list')).toBeVisible();
+    await page.locator('#hidden-users-search').fill('jane');
+    await expect(page.locator('#hidden-users-list .hidden-user-row')).toHaveCount(1);
+    await page.locator('#hidden-users-list input[data-hide-user-id="1"]').check();
+    await expect(page.locator('#hidden-users-count')).toContainText('1 hidden');
+    await page.locator('#btn-settings-done').click();
+
+    // Jane Doe is gracefully deselected (falls back to Everyone), absent from dropdown, Table MRs, and Leaderboard
+    await expect(page.locator('#user-filter-select')).toHaveValue('');
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(0);
+    await expect(page.locator('#sidebar-leaderboard')).not.toContainText('Jane Doe');
+    await expect(page.locator('#mr-list .mr-row[data-author-name="Jane Doe"]')).toHaveCount(0);
+
+    // Persists across reload
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(0);
+    await expect(page.locator('#sidebar-leaderboard')).not.toContainText('Jane Doe');
+
+    // Reset / Show all restores Jane Doe cleanly
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="users"]').click();
+    await page.locator('#btn-hidden-users-reset').click();
+    await expect(page.locator('#hidden-users-count')).toContainText('0 hidden');
+    await page.locator('#btn-settings-done').click();
+
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(1);
+    await expect(page.locator('#sidebar-leaderboard')).toContainText('Jane Doe');
 });

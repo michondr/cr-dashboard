@@ -133,61 +133,75 @@ final class CoverageService
         foreach ($candidates as $candidate) {
             $jobId = $candidate['job_id'];
             $artifactPath = $candidate['artifact_path'];
-            $apiPath = sprintf(
-                'projects/%d/jobs/%d/artifacts/%s',
-                $projectId,
-                $jobId,
-                $this->encodeArtifactPath($artifactPath),
-            );
+            $fileType = $candidate['file_type'];
 
-            $probe = $this->client->rawGet($apiPath);
-            $httpStatus = $probe['status'];
-            if ($httpStatus >= 200 && $httpStatus < 300) {
-                $this->healthService?->reportSuccess($clock);
-                $parsed = CoberturaParser::parse($probe['body']);
-                if ($parsed === null) {
-                    $lastDownloadReason = sprintf(
-                        'Failed to parse Cobertura XML from job #%d (%s).',
-                        $jobId,
-                        $artifactPath,
-                    );
-                    continue;
-                }
-
-                $this->cache->save($projectId, $commitSha, $pipelineId, true, null, $parsed, $clock);
-
-                return [
-                    'available' => true,
-                    'commit_sha' => $commitSha,
-                    'pipeline_id' => $pipelineId,
-                    'reason' => null,
-                    'files' => $parsed,
-                    'cached' => false,
-                    'vpn_down' => false,
+            $attempts = [];
+            if ($fileType === 'cobertura') {
+                $attempts[] = [
+                    'path' => sprintf('projects/%d/jobs/%d/artifacts', $projectId, $jobId),
+                    'query' => ['file_type' => 'cobertura'],
                 ];
             }
+            $attempts[] = [
+                'path' => sprintf(
+                    'projects/%d/jobs/%d/artifacts/%s',
+                    $projectId,
+                    $jobId,
+                    $this->encodeArtifactPath($artifactPath),
+                ),
+                'query' => [],
+            ];
 
-            $classified = GitLabConnectivityClassifier::classifyResponse($httpStatus, $probe['body']);
-            if ($classified['vpn_down']) {
-                $exc = $httpStatus === 0
-                    ? GitLabException::transportError($classified['error'] ?? 'GitLab unreachable.')
-                    : GitLabException::httpError($httpStatus, $classified['error'] ?? 'GitLab HTTP error.');
-                $this->healthService?->reportFailure($exc, $clock, 'coverage');
+            foreach ($attempts as $attempt) {
+                $probe = $this->client->rawGet($attempt['path'], $attempt['query']);
+                $httpStatus = $probe['status'];
+                if ($httpStatus >= 200 && $httpStatus < 300) {
+                    $this->healthService?->reportSuccess($clock);
+                    $parsed = CoberturaParser::parse($probe['body']);
+                    if ($parsed === null) {
+                        $lastDownloadReason = sprintf(
+                            'Failed to parse Cobertura XML from job #%d (%s).',
+                            $jobId,
+                            $artifactPath,
+                        );
+                        continue;
+                    }
 
-                return $this->unavailable(
-                    $commitSha,
-                    $pipelineId,
-                    sprintf('Failed to download coverage report (GitLab unreachable / HTTP %d).', $httpStatus),
-                    true,
+                    $this->cache->save($projectId, $commitSha, $pipelineId, true, null, $parsed, $clock);
+
+                    return [
+                        'available' => true,
+                        'commit_sha' => $commitSha,
+                        'pipeline_id' => $pipelineId,
+                        'reason' => null,
+                        'files' => $parsed,
+                        'cached' => false,
+                        'vpn_down' => false,
+                    ];
+                }
+
+                $classified = GitLabConnectivityClassifier::classifyResponse($httpStatus, $probe['body']);
+                if ($classified['vpn_down']) {
+                    $exc = $httpStatus === 0
+                        ? GitLabException::transportError($classified['error'] ?? 'GitLab unreachable.')
+                        : GitLabException::httpError($httpStatus, $classified['error'] ?? 'GitLab HTTP error.');
+                    $this->healthService?->reportFailure($exc, $clock, 'coverage');
+
+                    return $this->unavailable(
+                        $commitSha,
+                        $pipelineId,
+                        sprintf('Failed to download coverage report (GitLab unreachable / HTTP %d).', $httpStatus),
+                        true,
+                    );
+                }
+
+                $lastDownloadReason = sprintf(
+                    'Failed to download Cobertura artifact "%s" from job #%d (HTTP %d).',
+                    $artifactPath,
+                    $jobId,
+                    $httpStatus,
                 );
             }
-
-            $lastDownloadReason = sprintf(
-                'Failed to download Cobertura artifact "%s" from job #%d (HTTP %d).',
-                $artifactPath,
-                $jobId,
-                $httpStatus,
-            );
         }
 
         $reason = $lastDownloadReason !== ''
@@ -225,7 +239,7 @@ final class CoverageService
      *
      * @param list<array<string, mixed>> $jobs
      *
-     * @return list<array{job_id: int, artifact_path: string}>
+     * @return list<array{job_id: int, artifact_path: string, file_type: string}>
      */
     private function findCoberturaCandidates(array $jobs): array
     {
@@ -255,6 +269,7 @@ final class CoverageService
                         $candidates[] = [
                             'job_id' => $jobId,
                             'artifact_path' => $filename !== '' ? $filename : 'cobertura.xml',
+                            'file_type' => $fileType,
                         ];
                     }
                 }

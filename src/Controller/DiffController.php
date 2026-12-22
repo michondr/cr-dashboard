@@ -77,12 +77,15 @@ final class DiffController
             }
         }
 
+        $personalPat = trim((string) $request->headers->get('X-GitLab-Token', ''));
+        $fallbackToken = $personalPat !== '' ? $personalPat : null;
+
         try {
             if (!$this->gitMirror->hasMirror($projectId) || $refresh) {
                 if ($projectPath === '') {
                     return new JsonResponse(['error' => 'Project path unavailable for Git mirror clone.'], 422);
                 }
-                $this->gitMirror->ensureMirrored($projectId, $projectPath, true);
+                $this->gitMirror->ensureMirrored($projectId, $projectPath, true, $fallbackToken);
             }
 
             try {
@@ -98,7 +101,7 @@ final class DiffController
             } catch (Throwable) {
                 // Commit might be newer than the mirror; fetch once and retry.
                 if ($projectPath !== '') {
-                    $this->gitMirror->ensureMirrored($projectId, $projectPath, true);
+                    $this->gitMirror->ensureMirrored($projectId, $projectPath, true, $fallbackToken);
                 }
                 $diff = $this->gitMirror->extractDiff(
                     $projectId,
@@ -112,7 +115,7 @@ final class DiffController
             }
         } catch (Throwable $e) {
             return new JsonResponse([
-                'error' => GitMirrorService::redactSecrets($e->getMessage()),
+                'error' => GitMirrorService::redactSecrets($e->getMessage(), $personalPat),
             ], 502);
         }
 

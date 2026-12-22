@@ -25,4 +25,12 @@ interface TogglClientInterface
      * @return array{status: int, body: string}
      */
     public function fetchWorkspaces(string $apiToken): array;
+
+    /**
+     * Fetches the caller's profile along with workspaces, projects, and tags
+     * (`GET /api/v9/me?with_related_data=true`).
+     *
+     * @return array{status: int, body: string}
+     */
+    public function fetchMeWithRelatedData(string $apiToken): array;
 }
