@@ -34,6 +34,11 @@ import {
     computeVirtualWindow,
     pickNextFetchBatch,
 } from '../../public/diff-virtualizer.js';
+import {
+    detectLanguage,
+    highlightLine,
+    highlightHunkLines,
+} from '../../public/syntax.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -312,4 +317,81 @@ test('Diff virtualizer bounds mounted files, keeps pinned composers mounted, and
         bgBatch.items.map((it) => it.path),
         ['src/File2.php', 'src/File3.php', 'src/File4.php', 'src/File5.php'],
     );
+});
+
+test('PhpStorm Darcula syntax highlighter detects languages, tokenizes PHP/JS/JSON/YAML/HTML, handles multiline PHPDoc, and strictly escapes XSS', () => {
+    assert.equal(detectLanguage('src/Controller/DiffController.php'), 'php');
+    assert.equal(detectLanguage('public/cr-viewer.js'), 'js');
+    assert.equal(detectLanguage('templates/mail.html.twig'), 'markup');
+    assert.equal(detectLanguage('public/style.css'), 'css');
+    assert.equal(detectLanguage('composer.json'), 'json');
+    assert.equal(detectLanguage('phpstan.neon'), 'yaml');
+    assert.equal(detectLanguage('config/packages/doctrine.yaml'), 'yaml');
+    assert.equal(detectLanguage('Dockerfile'), 'dockerfile');
+    assert.equal(detectLanguage('Makefile'), 'makefile');
+    assert.equal(detectLanguage('README.md'), 'markdown');
+    assert.equal(detectLanguage('notes.unknownext'), 'plain');
+
+    // PHP: attribute, visibility keyword, function name, variable, method call, property, string + escape, number
+    const attrHtml = highlightLine("#[Route('/api/diff', methods: ['GET'])]", 'php').html;
+    assert.match(attrHtml, /<span class="tok-attr">#\[Route<\/span>/);
+    assert.match(attrHtml, /<span class="tok-string">&#39;\/api\/diff&#39;<\/span>/);
+
+    const phpFnHtml = highlightLine('public function run(int $limit = 42): string', 'php').html;
+    assert.match(phpFnHtml, /<span class="tok-keyword">public<\/span>/);
+    assert.match(phpFnHtml, /<span class="tok-keyword">function<\/span>/);
+    assert.match(phpFnHtml, /<span class="tok-function">run<\/span>/);
+    assert.match(phpFnHtml, /<span class="tok-variable">\$limit<\/span>/);
+    assert.match(phpFnHtml, /<span class="tok-number">42<\/span>/);
+
+    const phpCallHtml = highlightLine('return $this->db->query("SELECT $name\\n");', 'php').html;
+    assert.match(phpCallHtml, /<span class="tok-variable">\$this<\/span>/);
+    assert.match(phpCallHtml, /<span class="tok-variable">db<\/span>/);
+    assert.match(phpCallHtml, /<span class="tok-function">query<\/span>/);
+    assert.match(phpCallHtml, /<span class="tok-escape">\\n<\/span>/);
+    assert.match(phpCallHtml, /<span class="tok-variable">\$name<\/span>/);
+
+    // Multiline PHPDoc across diff hunk lines
+    const docHunk = highlightHunkLines([
+        { type: 'add', text: '/**' },
+        { type: 'add', text: ' * @param int $userId Active reviewer' },
+        { type: 'add', text: ' */' },
+        { type: 'add', text: 'const MAX_ITEMS = 10;' },
+    ], 'src/Service.php');
+    assert.match(docHunk[1], /<span class="tok-doc">/);
+    assert.match(docHunk[1], /<span class="tok-doc-tag">@param<\/span>/);
+    assert.match(docHunk[1], /<span class="tok-variable">\$userId<\/span>/);
+    assert.match(docHunk[3], /<span class="tok-keyword">const<\/span>/);
+    assert.match(docHunk[3], /<span class="tok-variable">MAX_ITEMS<\/span>/);
+
+    // JS, JSON, YAML, Twig/HTML
+    const jsHtml = highlightLine('export async function fetchDiff(url) { return await fetch(url); }', 'js').html;
+    assert.match(jsHtml, /<span class="tok-keyword">async<\/span>/);
+    assert.match(jsHtml, /<span class="tok-function">fetchDiff<\/span>/);
+
+    const jsonHtml = highlightLine('  "timeout": 300, "enabled": true', 'json').html;
+    assert.match(jsonHtml, /<span class="tok-variable">&quot;timeout&quot;<\/span>/);
+    assert.match(jsonHtml, /<span class="tok-number">300<\/span>/);
+    assert.match(jsonHtml, /<span class="tok-keyword">true<\/span>/);
+
+    const yamlHtml = highlightLine('database_url: "postgresql://localhost/db" # comment', 'yaml').html;
+    assert.match(yamlHtml, /<span class="tok-variable">database_url<\/span>/);
+    assert.match(yamlHtml, /<span class="tok-string">&quot;postgresql:\/\/localhost\/db&quot;<\/span>/);
+    assert.match(yamlHtml, /<span class="tok-comment"># comment<\/span>/);
+
+    const htmlOut = highlightLine('<div class="card">{{ user.name }}</div>', 'markup').html;
+    assert.match(htmlOut, /<span class="tok-tag">&lt;div<\/span>/);
+    assert.match(htmlOut, /<span class="tok-tag-attr">class<\/span>/);
+    assert.match(htmlOut, /<span class="tok-meta">\{\{<\/span>/);
+
+    // Strict XSS escaping: raw tags, quotes, and ampersands can NEVER inject markup
+    const xss = highlightLine('$html = "<script>alert(\'xss\') & <b>bad</b></script>";', 'php').html;
+    assert.equal(xss.includes('<script>'), false);
+    assert.equal(xss.includes('<b>'), false);
+    assert.ok(xss.includes('&lt;script&gt;'));
+    assert.ok(xss.includes('&amp;'));
+
+    // Unknown file extension falls back to safe escaped plain text
+    const plain = highlightHunkLines([{ type: 'context', text: '<raw>&"text"' }], 'data.unknown');
+    assert.equal(plain[0], '&lt;raw&gt;&amp;&quot;text&quot;');
 });

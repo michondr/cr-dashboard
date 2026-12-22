@@ -91,6 +91,8 @@ function deleteCookie(name) {
 const MERCURE_URL = '/.well-known/mercure';
 const SSE_ERROR_THRESHOLD = 3;
 const PRESENCE_POLL_MS = 15_000;
+const WATCHER_HEARTBEAT_MS = 30_000;
+const WATCHER_CLIENT_STORAGE_KEY = 'cr-dashboard-watcher-client-id';
 
 const COLORS = [
     '#5b9bd5',
@@ -659,6 +661,58 @@ function syncMrIntoChartData(mrId, mr) {
     }
 }
 
+function getWatcherClientId() {
+    try {
+        const existing = window.sessionStorage.getItem(WATCHER_CLIENT_STORAGE_KEY);
+        if (existing) {
+            return existing;
+        }
+        const generated = (typeof window.crypto?.randomUUID === 'function')
+            ? window.crypto.randomUUID()
+            : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem(WATCHER_CLIENT_STORAGE_KEY, generated);
+        return generated;
+    } catch {
+        return `w-${Date.now()}`;
+    }
+}
+
+const watcherClientId = getWatcherClientId();
+
+async function sendWatcherHeartbeat() {
+    try {
+        const activeUser = state.userId
+            ? (usersById.get(String(state.userId)) || allUsers.find((u) => String(u.id) === String(state.userId)) || null)
+            : null;
+        await fetch('/api/presence/watch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: watcherClientId,
+                user_id: state.userId ? Number(state.userId) : null,
+                username: activeUser ? (activeUser.username || null) : null,
+                hidden_users: Array.isArray(state.hiddenUsers) ? state.hiddenUsers : [],
+            }),
+        });
+    } catch {
+        // Ignore transient offline heartbeat errors; next 30s tick retries.
+    }
+}
+
+function sendWatcherLeaveBeacon() {
+    try {
+        const payload = JSON.stringify({ client_id: watcherClientId, action: 'leave' });
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+            navigator.sendBeacon(
+                '/api/presence/watch',
+                new Blob([payload], { type: 'application/json' }),
+            );
+        }
+    } catch {
+        // TTL auto-expires within 90s even if beacon is unavailable.
+    }
+}
+
 async function pollPresence() {
     try {
         const response = await fetch('/api/presence');
@@ -1017,6 +1071,7 @@ function renderKanban() {
             setUrlUser(state.userId);
             saveUserId(state.userId);
             syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
             lastRenderedFingerprint = null;
             loadData(state.bucket);
         },
@@ -3314,6 +3369,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
             lastRenderedFingerprint = null;
+            sendWatcherHeartbeat();
             loadData(state.bucket);
             loadLeaderboard();
         },
@@ -3590,6 +3646,7 @@ document.addEventListener('DOMContentLoaded', () => {
             setUrlUser(state.userId);
             saveUserId(state.userId);
             syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
             loadData(state.bucket);
         });
     }
@@ -3603,6 +3660,7 @@ document.addEventListener('DOMContentLoaded', () => {
             setUrlUser(null);
             saveUserId(null);
             syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
             loadData(state.bucket);
         });
     }
@@ -3721,8 +3779,16 @@ document.addEventListener('DOMContentLoaded', () => {
     loadLeaderboard();
     connectRefreshStream();
     pollPresence();
+    sendWatcherHeartbeat();
     pollRefreshStatus();
     setInterval(pollPresence, PRESENCE_POLL_MS);
+    setInterval(sendWatcherHeartbeat, WATCHER_HEARTBEAT_MS);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            sendWatcherHeartbeat();
+        }
+    });
+    window.addEventListener('beforeunload', sendWatcherLeaveBeacon);
     // While SSE is connected, `data`-topic events drive targeted refetches
     // instead of this poll; it only resumes as a fallback once the stream
     // has errored persistently (see connectRefreshStream()).

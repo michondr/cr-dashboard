@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace App\Tests\Integration;
 
 use App\Config\AppConfig;
+use App\Controller\PresenceController;
 use App\Review\Application\Refresh\RefreshWorker;
 use App\Review\Application\Sync\Synchronizer;
+use App\Review\Infrastructure\Mercure\MercureSubscriptionReaderInterface;
+use App\Review\Infrastructure\Mercure\PresenceService;
+use App\Review\Infrastructure\Persistence\ActiveWatcherStore;
 use App\Review\Infrastructure\Persistence\DbalApprovalRepository;
 use App\Review\Infrastructure\Persistence\DbalCommitRepository;
 use App\Review\Infrastructure\Persistence\DbalDiscussionRepository;
@@ -15,6 +19,8 @@ use App\Review\Infrastructure\Persistence\DbalPipelineRepository;
 use App\Review\Infrastructure\Persistence\DbalProjectRepository;
 use App\Review\Infrastructure\Persistence\DbalUserRepository;
 use App\Review\Infrastructure\Persistence\RefreshQueueStore;
+use App\Review\Infrastructure\Persistence\StandupClearStore;
+use App\Review\Infrastructure\Persistence\UserReviewStateStore;
 use App\Review\Infrastructure\Slack\SlackNotifier;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
 use App\Shared\Infrastructure\Persistence\DbRows;
@@ -26,12 +32,16 @@ use App\Tests\Support\TestAppConfig;
 use App\Tests\Support\TestSchema;
 use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\HttpFoundation\Request;
 
 use function array_column;
 use function array_filter;
 use function array_key_last;
+use function array_slice;
 use function array_values;
+use function json_encode;
 use function strtotime;
+use function time;
 
 final class RefreshWorkerTest extends TestCase
 {
@@ -397,6 +407,161 @@ final class RefreshWorkerTest extends TestCase
         self::assertSame(1, $this->rowCount('SELECT COUNT(*) FROM projects'));
         self::assertSame(2, $this->rowCount('SELECT COUNT(*) FROM merge_requests'));
         self::assertSame('3001', $this->value("SELECT value FROM sync_state WHERE key = 'last_sync'"));
+    }
+
+    public function testWatcherAwareQueueOrdersAllFourTiersDynamicallyAcrossSingleMultiAndNoWatchers(): void
+    {
+        $now = (int) strtotime('2026-12-22T12:00:00+00:00');
+        $day = 86400;
+
+        // Users: 1=Alice, 2=Bob, 3=Carol, 4=HiddenBot
+        foreach ([[1, 'alice'], [2, 'bob'], [3, 'carol'], [4, 'hiddenbot']] as [$uid, $uname]) {
+            $this->connection->executeStatement(
+                'INSERT INTO users (id, name, username, avatar_url) VALUES (?, ?, ?, NULL)',
+                [$uid, $uname, $uname],
+            );
+        }
+
+        $insertMr = function (
+            int $id,
+            int $authorId,
+            int $createdAt,
+            int $updatedAt,
+            string $headSha = 'sha_base',
+        ): void {
+            $this->connection->executeStatement(
+                "INSERT INTO merge_requests
+                    (id, iid, project_id, author_id, title, state, created_at, updated_at, web_url, head_sha)
+                 VALUES (?, ?, 1, ?, ?, 'opened', ?, ?, '', ?)",
+                [
+                    $id,
+                    $id,
+                    $authorId,
+                    'MR ' . $id,
+                    PortableTimestamp::toStorage($createdAt),
+                    PortableTimestamp::toStorage($updatedAt),
+                    $headSha,
+                ],
+            );
+        };
+
+        // Tier 1: 901 is brand-new (is_new = true, not in merge_requests yet)
+        // Tier 2: Alice's authored MRs: 902 (non-stale), 903 (stale > 60d)
+        $insertMr(902, 1, $now - (2 * $day), $now - 600);
+        $insertMr(903, 1, $now - (70 * $day), $now - 500);
+        // Tier 3a (Left: Rejected by Alice): 904 authored by Bob, requested_changes at same head_sha
+        $insertMr(904, 2, $now - (3 * $day), $now - 800, 'sha_904');
+        // Tier 3b (Middle: Returned after changes for Alice): 905 authored by Bob, newer head_sha after rejection
+        $insertMr(905, 2, $now - (3 * $day), $now - 900, 'sha_905_new');
+        // Tier 3b (Middle: Untouched Needs review for Alice): 906 authored by Carol
+        $insertMr(906, 3, $now - (1 * $day), $now - 700);
+        // Tier 3c (Right: Approved Standup for Alice): 907 authored by Carol
+        $insertMr(907, 3, $now - (2 * $day), $now - 200);
+        // Tier 4: HiddenBot's MR (908) hidden by Alice + Carol's stale MR (909, >60d) + cleared approved MR (910)
+        $insertMr(908, 4, $now - (1 * $day), $now - 50);
+        $insertMr(909, 3, $now - (65 * $day), $now - 400);
+        $insertMr(910, 3, $now - (2 * $day), $now - 100);
+
+        $reviewStates = new UserReviewStateStore($this->connection);
+        $reviewStates->recordRequestChanges(904, 1, 'sha_904', $now - 1000, $now - 1000);
+        $reviewStates->recordRequestChanges(905, 1, 'sha_905_old', $now - 2000, $now - 2000);
+
+        $this->connection->executeStatement(
+            'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (907, 1, ?), (910, 1, ?)',
+            [PortableTimestamp::toStorage($now - 300), PortableTimestamp::toStorage($now - 500)],
+        );
+        $standupClears = new StandupClearStore($this->connection);
+        $standupClears->clearForUser(1, [910], $now - 400);
+
+        // Enqueue all 10 MRs in scrambled order
+        $this->queue->beginCycle($now, null);
+        foreach ([910, 909, 908, 907, 906, 905, 904, 903, 902, 901] as $mrId) {
+            $this->queue->enqueue($mrId, $mrId === 901, $now);
+        }
+
+        // Alice is watching and hiding 'hiddenbot'
+        $watchers = new ActiveWatcherStore($this->connection);
+        $watchers->heartbeat('tab-alice', null, 'alice', ['hiddenbot'], $now);
+
+        // Expected exact order for Alice:
+        // Tier 1 (new): 901
+        // Tier 2 (Alice authored: non-stale 902, then stale 903)
+        // Tier 3a (Rejected): 904
+        // Tier 3b (Returned 905, then untouched Needs review 906)
+        // Tier 3c (Approved Standup): 907
+        // Tier 3 stale (stale Needs review): 909
+        // Tier 4 (rest — hidden user 908 & cleared approved 910, newest updated first -> 908 then 910)
+        self::assertSame(
+            [901, 902, 903, 904, 905, 906, 907, 909, 908, 910],
+            $this->queue->orderedQueuedMrIds(null, $now),
+        );
+
+        // Pop Tier 1 (901), then dynamically switch watcher mid-cycle from Alice to Bob!
+        $first = $this->queue->nextQueuedJob(null, $now);
+        self::assertNotNull($first);
+        self::assertSame(901, $first['mr_id']);
+        $this->queue->markDone(901);
+
+        $watchers->heartbeat('tab-alice', 2, 'bob', [], $now + 5);
+        // Immediately on next dequeue, Bob's own authored MRs (904, 905) jump to Tier 2 ahead of Alice's (902)!
+        $nextForBob = $this->queue->nextQueuedJob(null, $now + 5);
+        self::assertNotNull($nextForBob);
+        self::assertSame(904, $nextForBob['mr_id']);
+
+        // Multi-watcher: BOTH Alice and Bob watching simultaneously -> best (lowest) tier wins!
+        // Alice's authored (902, 903) and Bob's authored (904, 905) are all Tier 2 (non-stale first)
+        $watchers->heartbeat('tab-alice-2', 1, 'alice', ['hiddenbot'], $now + 10);
+        $multiOrder = $this->queue->orderedQueuedMrIds(null, $now + 10);
+        self::assertSame([902, 904, 905, 903], array_values(array_slice($multiOrder, 0, 4)));
+
+        // Expired watchers (>90s TTL) fall back cleanly: non-stale open MRs before stale MRs (903, 909)
+        $afterTtl = $now + 10 + ActiveWatcherStore::TTL_SECONDS + 5;
+        $fallbackOrder = $this->queue->orderedQueuedMrIds(null, $afterTtl);
+        // Stale MRs (903, 909) must be at the very end when nobody is watching
+        self::assertSame([909, 903], array_values(array_slice($fallbackOrder, -2)));
+    }
+
+    public function testPresenceControllerWatchHeartbeatAndLeaveEndpoints(): void
+    {
+        $watchers = new ActiveWatcherStore($this->connection);
+        $reader = new class () implements MercureSubscriptionReaderInterface {
+            public function activeSubscriberCount(string $topic): int
+            {
+                return 2;
+            }
+        };
+        $controller = new PresenceController(new PresenceService($reader), $watchers);
+
+        $hbBody = (string) json_encode([
+            'client_id' => 'tab-1',
+            'user_id' => 7,
+            'username' => 'alice',
+            'hidden_users' => ['bot'],
+        ]);
+        $hbReq = Request::create(
+            '/api/presence/watch',
+            'POST',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json'],
+            $hbBody,
+        );
+        self::assertSame(200, $controller->watch($hbReq)->getStatusCode());
+        self::assertCount(1, $watchers->activeWatchers(time()));
+
+        // Beacon leave removes watcher immediately
+        $leaveReq = Request::create(
+            '/api/presence/watch',
+            'POST',
+            [],
+            [],
+            [],
+            ['CONTENT_TYPE' => 'application/json'],
+            (string) json_encode(['client_id' => 'tab-1', 'action' => 'leave']),
+        );
+        self::assertSame(200, $controller->watch($leaveReq)->getStatusCode());
+        self::assertCount(0, $watchers->activeWatchers(time()));
     }
 
     protected function tearDown(): void

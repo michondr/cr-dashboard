@@ -1359,10 +1359,11 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     expect(await page.locator('.cr-commit-boundary').count()).toBe(2);
     expect(await page.locator('.cr-test-separator').count()).toBe(2);
 
-    // Production file has Cobertura coverage gutter; no missing-coverage warning on MR 201
+    // Production file has Cobertura coverage gutter & PhpStorm syntax highlight tokens in Unified view; no missing-coverage warning on MR 201
     await expect(page.locator('#cr-coverage-warning')).toHaveCount(0);
     expect(await page.locator('.diff-cov.cov-covered').count()).toBeGreaterThanOrEqual(1);
     expect(await page.locator('.diff-cov.cov-uncovered').count()).toBeGreaterThanOrEqual(1);
+    expect(await page.locator('.diff-line .tok-keyword, .diff-line .tok-variable, .diff-line .tok-function').count()).toBeGreaterThanOrEqual(1);
 
     // Explicit localStorage fallback banner visible when no personal PAT is configured
     await expect(page.locator('#cr-checkpoint-fallback-banner')).toBeVisible();
@@ -1389,9 +1390,10 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     const seenOpacity = await firstCard.evaluate((el) => getComputedStyle(el).opacity);
     expect(seenOpacity).toBe('1');
 
-    // Switch Unified -> Side-by-side & verify aligned split rows
+    // Switch Unified -> Side-by-side & verify aligned split rows WITH syntax highlight tokens
     await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
     expect(await page.locator('.diff-split-row').count()).toBeGreaterThan(0);
+    expect(await page.locator('.diff-split-row .tok-keyword, .diff-split-row .tok-variable, .diff-split-row .tok-function').count()).toBeGreaterThanOrEqual(1);
 
     // Switch Commit-by-commit -> Squashed -> back to Commit-by-commit
     await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();

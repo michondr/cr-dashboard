@@ -20,6 +20,24 @@
     --purple: #b388eb;
     --code-bg: #232527;
 
+    /* PhpStorm Darcula syntax highlighting tokens */
+    --syn-default: #a9b7c6;
+    --syn-keyword: #cc7832;
+    --syn-variable: #9876aa;
+    --syn-function: #ffc66d;
+    --syn-string: #6a8759;
+    --syn-escape: #cc7832;
+    --syn-number: #6897bb;
+    --syn-comment: #808080;
+    --syn-doc: #629755;
+    --syn-doc-tag: #74b365;
+    --syn-attr: #bbb529;
+    --syn-tag: #e8bf6a;
+    --syn-tag-attr: #bababa;
+    --syn-css-sel: #e8bf6a;
+    --syn-css-prop: #9876aa;
+    --syn-meta: #bbb529;
+
     --radius-sm: 5px;
     --radius-md: 8px;
     --radius-lg: 11px;
@@ -43,6 +61,23 @@ html[data-theme-mode="dark"] {
 }
 html[data-theme-mode="light"] {
     color-scheme: light;
+    /* IntelliJ / PhpStorm Light syntax highlighting overrides */
+    --syn-default: #080808;
+    --syn-keyword: #0033b3;
+    --syn-variable: #871094;
+    --syn-function: #00627a;
+    --syn-string: #067d17;
+    --syn-escape: #0037a6;
+    --syn-number: #1750eb;
+    --syn-comment: #8c8c8c;
+    --syn-doc: #5b8a42;
+    --syn-doc-tag: #3d6b26;
+    --syn-attr: #9e880d;
+    --syn-tag: #0033b3;
+    --syn-tag-attr: #174ad4;
+    --syn-css-sel: #0033b3;
+    --syn-css-prop: #871094;
+    --syn-meta: #9e880d;
 }
 
 html,
@@ -2555,7 +2590,25 @@ a.pill-ci:hover {
     white-space: pre-wrap;
     word-break: break-word;
     padding-right: 12px;
+    color: var(--syn-default);
 }
+
+/* PhpStorm Darcula syntax token classes */
+.tok-keyword { color: var(--syn-keyword); font-weight: 500; }
+.tok-variable { color: var(--syn-variable); }
+.tok-function { color: var(--syn-function); }
+.tok-string { color: var(--syn-string); }
+.tok-escape { color: var(--syn-escape); font-weight: 600; }
+.tok-number { color: var(--syn-number); }
+.tok-comment { color: var(--syn-comment); font-style: italic; }
+.tok-doc { color: var(--syn-doc); font-style: italic; }
+.tok-doc-tag { color: var(--syn-doc-tag); font-weight: 700; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--syn-doc-tag) 45%, transparent); }
+.tok-attr { color: var(--syn-attr); }
+.tok-tag { color: var(--syn-tag); }
+.tok-tag-attr { color: var(--syn-tag-attr); }
+.tok-css-sel { color: var(--syn-css-sel); }
+.tok-css-prop { color: var(--syn-css-prop); }
+.tok-meta { color: var(--syn-meta); }
 
 /* Side-by-side Split Diff Layout */
 .diff-split-row {

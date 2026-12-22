@@ -4,33 +4,58 @@ declare(strict_types=1);
 
 namespace App\Review\Infrastructure\Persistence;
 
+use App\ReadModel\Dataset;
+use App\ReadModel\DbalDatasetRepository;
+use App\ReadModel\KanbanClassifier;
 use App\Shared\Infrastructure\Persistence\DbRows;
-use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 
+use function array_key_exists;
 use function array_map;
+use function min;
+use function strtolower;
+use function time;
+use function trim;
 use function usort;
 
 /**
- * Persists the DB-backed refresh cycle/queue state (see docs/feature-sse-refresh.md
- * item 2) in `refresh_queue` plus a handful of `sync_state` keys — the
- * RefreshWorker's persistence boundary, on the DBAL connection:
+ * Persists the DB-backed refresh cycle/queue state in `refresh_queue` plus a
+ * handful of `sync_state` keys, and dynamically prioritizes queued MRs on every
+ * dequeue according to currently active watchers:
  *
- * - `refresh_requested` / `refresh_requested_user`: a trigger waiting for the
- *   worker to pick up (set by `POST /api/refresh`, cleared once a cycle starts).
- * - `refresh_active` / `refresh_active_user`: the cycle currently running.
- *   A trigger arriving mid-cycle updates `refresh_active_user` in place
- *   (merges its ordering into the pending remainder) rather than queuing
- *   a second cycle.
+ *  - Tier 1 (0): Brand-new MRs discovered in GitLab not yet cached (`is_new = true`)
+ *  - Tier 2 (10..11): Open MRs authored by any active watcher (non-stale, then stale)
+ *  - Tier 3 (20..29): MRs on any active watcher's board from left to right
+ *      (excluding hidden users for that watcher; non-stale before stale):
+ *        3a. Rejected (20 / 26)
+ *        3b. Needs my review — Returned after changes (22 / 27), then untouched (23 / 28)
+ *        3c. Approved (Standup) (24 / 29)
+ *  - Tier 4 (40..45): Remaining queued MRs (non-stale open first, then stale/rest)
  */
 final class RefreshQueueStore
 {
     public const MODE_INCREMENTAL = 'incremental';
     public const MODE_FULL = 'full';
 
-    public function __construct(private readonly Connection $connection)
-    {
+    private readonly ActiveWatcherStore $watcherStore;
+    private readonly DbalDatasetRepository $datasetRepository;
+    private readonly UserReviewStateStore $reviewStateStore;
+    private readonly StandupClearStore $standupClearStore;
+    private readonly KanbanClassifier $kanbanClassifier;
+
+    public function __construct(
+        private readonly Connection $connection,
+        null|ActiveWatcherStore $watcherStore = null,
+        null|UserReviewStateStore $reviewStateStore = null,
+        null|StandupClearStore $standupClearStore = null,
+        null|KanbanClassifier $kanbanClassifier = null,
+    ) {
+        $this->watcherStore = $watcherStore ?? new ActiveWatcherStore($connection);
+        $this->datasetRepository = new DbalDatasetRepository($connection);
+        $this->reviewStateStore = $reviewStateStore ?? new UserReviewStateStore($connection);
+        $this->standupClearStore = $standupClearStore ?? new StandupClearStore($connection);
+        $this->kanbanClassifier = $kanbanClassifier ?? new KanbanClassifier();
     }
 
     /**
@@ -129,16 +154,14 @@ final class RefreshQueueStore
     }
 
     /**
-     * Next queued job ordered for `$userId` (spec item 2): new MRs first, then
-     * for a known user (a) authored by them, (b) open MRs not yet approved by
-     * them, (c) MRs they approved, (d) the rest — ties by `updated_at DESC`.
-     * With no user: new MRs first, then `updated_at DESC`.
+     * Dynamically picks the highest-priority queued job for the active watcher(s)
+     * (falling back to `$userId` when no active watchers are registered).
      *
      * @return null|array{mr_id: int, is_new: bool}
      */
-    public function nextQueuedJob(null|int $userId): null|array
+    public function nextQueuedJob(null|int $userId, null|int $now = null): null|array
     {
-        $rows = $this->fetchOrderedQueuedRows($userId);
+        $rows = $this->fetchOrderedQueuedRows($userId, $now);
         if ($rows === []) {
             return null;
         }
@@ -148,16 +171,15 @@ final class RefreshQueueStore
 
     /**
      * Snapshot of every currently-queued job's mr_id, ordered exactly as
-     * `nextQueuedJob()` would pop them (used to broadcast queue membership
-     * on `cycle_started` — see docs/feature-sse-refresh.md follow-up F1).
+     * `nextQueuedJob()` would pop them.
      *
      * @return list<int>
      */
-    public function orderedQueuedMrIds(null|int $userId): array
+    public function orderedQueuedMrIds(null|int $userId, null|int $now = null): array
     {
         return array_map(
             static fn (array $row): int => (int) $row['mr_id'],
-            $this->fetchOrderedQueuedRows($userId),
+            $this->fetchOrderedQueuedRows($userId, $now),
         );
     }
 
@@ -218,65 +240,212 @@ final class RefreshQueueStore
     }
 
     /**
-     * @return list<array<string, int|float|string|null>>
+     * @return list<array{mr_id: int, is_new: bool, enqueued_at: int, updated_at: int, rank: int}>
      */
-    private function fetchOrderedQueuedRows(null|int $userId): array
+    private function fetchOrderedQueuedRows(null|int $fallbackUserId, null|int $now = null): array
     {
-        // LEFT JOIN: a newly discovered MR (is_new = true) has no `merge_requests`
-        // row yet — its own fetch is what creates it — so it must still be
-        // selectable; it always ranks first regardless of the joined columns.
-        $rows = DbRows::list(
+        $rawRows = DbRows::list(
             $this->connection,
-            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new,
-                    COALESCE(mr.author_id, -1) AS author_id,
-                    mr.updated_at AS mr_updated_at,
-                    rq.enqueued_at AS enqueued_at,
-                    EXISTS(SELECT 1 FROM approvals a
-                           WHERE a.merge_request_id = rq.mr_id AND a.user_id = ?) AS approved_by_user
+            "SELECT rq.mr_id AS mr_id, rq.is_new AS is_new, rq.enqueued_at AS enqueued_at
              FROM refresh_queue rq
-             LEFT JOIN merge_requests mr ON mr.id = rq.mr_id
              WHERE rq.state = 'queued'",
-            [$userId ?? 0],
         );
-
-        foreach ($rows as &$row) {
-            $row['updated_at'] = PortableTimestamp::fromStorage($row['mr_updated_at'])
-                ?? (int) $row['enqueued_at'];
+        if ($rawRows === []) {
+            return [];
         }
-        unset($row);
 
-        usort($rows, function (array $a, array $b) use ($userId): int {
-            $rankA = $this->rank($a, $userId);
-            $rankB = $this->rank($b, $userId);
-            if ($rankA !== $rankB) {
-                return $rankA <=> $rankB;
+        $clock = $now ?? time();
+        $dataset = $this->datasetRepository->load();
+
+        $mrsById = [];
+        foreach ($dataset->mrs as $mr) {
+            $mrsById[(int) $mr['id']] = $mr;
+        }
+        $usernamesById = [];
+        foreach ($dataset->users as $user) {
+            $usernamesById[(int) $user['id']] = strtolower((string) ($user['username'] ?? ''));
+        }
+
+        $watchers = $this->resolveEffectiveWatchers($fallbackUserId, $clock);
+
+        $watcherContexts = [];
+        foreach ($watchers as $watcher) {
+            $uid = $watcher['user_id'];
+            $hiddenSet = [];
+            foreach ($watcher['hidden_users'] as $entry) {
+                $norm = strtolower(trim($entry));
+                if ($norm !== '') {
+                    $hiddenSet[$norm] = true;
+                }
+            }
+            $watcherContexts[] = [
+                'user_id' => $uid,
+                'hidden' => $hiddenSet,
+                'review_states' => $this->reviewStateStore->forUser($uid),
+                'standup_clear' => $this->standupClearStore->getForUser($uid),
+            ];
+        }
+
+        $items = [];
+        foreach ($rawRows as $row) {
+            $mrId = (int) $row['mr_id'];
+            $isNew = (bool) $row['is_new'];
+            $enqueuedAt = (int) $row['enqueued_at'];
+            $mr = $mrsById[$mrId] ?? null;
+            $updatedAt = $mr !== null && $mr['updated_at'] !== null
+                ? (int) $mr['updated_at']
+                : $enqueuedAt;
+
+            $rank = $this->computePriorityRank(
+                $isNew,
+                $mr,
+                $dataset,
+                $usernamesById,
+                $watcherContexts,
+                $clock,
+            );
+
+            $items[] = [
+                'mr_id' => $mrId,
+                'is_new' => $isNew,
+                'enqueued_at' => $enqueuedAt,
+                'updated_at' => $updatedAt,
+                'rank' => $rank,
+            ];
+        }
+
+        usort($items, static function (array $a, array $b): int {
+            if ($a['rank'] !== $b['rank']) {
+                return $a['rank'] <=> $b['rank'];
+            }
+            if ($a['updated_at'] !== $b['updated_at']) {
+                return $b['updated_at'] <=> $a['updated_at'];
+            }
+            if ($a['enqueued_at'] !== $b['enqueued_at']) {
+                return $a['enqueued_at'] <=> $b['enqueued_at'];
             }
 
-            return (int) $b['updated_at'] <=> (int) $a['updated_at'];
+            return $a['mr_id'] <=> $b['mr_id'];
         });
 
-        return $rows;
+        return $items;
     }
 
     /**
-     * @param array<string, int|float|string|null> $row
+     * @return list<array{user_id: int, hidden_users: list<string>}>
      */
-    private function rank(array $row, null|int $userId): int
+    private function resolveEffectiveWatchers(null|int $fallbackUserId, int $clock): array
     {
-        if ((int) $row['is_new'] === 1) {
-            return 0;
-        }
-        if ($userId === null) {
-            return 1;
-        }
-        if ((int) $row['author_id'] === $userId) {
-            return 1;
-        }
-        if ((int) $row['approved_by_user'] === 0) {
-            return 2;
+        $active = $this->watcherStore->activeWatchers($clock);
+        $resolved = [];
+        foreach ($active as $watcher) {
+            if ($watcher['user_id'] !== null && $watcher['user_id'] > 0) {
+                $resolved[] = [
+                    'user_id' => $watcher['user_id'],
+                    'hidden_users' => $watcher['hidden_users'],
+                ];
+            }
         }
 
-        return 3;
+        if ($resolved === [] && $fallbackUserId !== null && $fallbackUserId > 0) {
+            $resolved[] = [
+                'user_id' => $fallbackUserId,
+                'hidden_users' => [],
+            ];
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * @param null|array<string, int|float|string|null> $mr
+     * @param array<int, string> $usernamesById
+     * @param list<array{
+     *   user_id: int,
+     *   hidden: array<string, true>,
+     *   review_states: array<int, array{
+     *     merge_request_id: int,
+     *     user_id: int,
+     *     requested_changes_at: null|int,
+     *     requested_changes_sha: null|string,
+     *     discussion_at: null|int,
+     *     discussion_sha: null|string,
+     *     approved_at: null|int,
+     *     updated_at: int
+     *   }>,
+     *   standup_clear: null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>}
+     * }> $watcherContexts
+     */
+    private function computePriorityRank(
+        bool $isNew,
+        null|array $mr,
+        Dataset $dataset,
+        array $usernamesById,
+        array $watcherContexts,
+        int $clock,
+    ): int {
+        // Tier 1: brand-new MRs not yet loaded on the dashboard
+        if ($isNew) {
+            return 0;
+        }
+        if ($mr === null) {
+            return 45;
+        }
+
+        $isOpen = (string) ($mr['state'] ?? '') === 'opened';
+        $isStale = KanbanClassifier::isStale($mr, $clock);
+        $fallbackRank = $isOpen && !$isStale ? 40 : 45;
+
+        if ($watcherContexts === []) {
+            return $fallbackRank;
+        }
+
+        $mrId = (int) $mr['id'];
+        $authorId = (int) ($mr['author_id'] ?? 0);
+        $authorUsername = $usernamesById[$authorId] ?? '';
+        $bestRank = $fallbackRank;
+
+        foreach ($watcherContexts as $ctx) {
+            $watcherUserId = $ctx['user_id'];
+
+            // Tier 2: open MRs authored by a currently watching user (non-stale first, then stale)
+            if ($isOpen && $authorId === $watcherUserId) {
+                $bestRank = min($bestRank, $isStale ? 11 : 10);
+                continue;
+            }
+
+            // Hidden authors for this watcher drop to Tier 4 for this watcher
+            if (
+                array_key_exists((string) $authorId, $ctx['hidden'])
+                || ($authorUsername !== '' && array_key_exists($authorUsername, $ctx['hidden']))
+            ) {
+                continue;
+            }
+
+            // Tier 3: MRs visible on this watcher's Kanban board left-to-right
+            $classified = $this->kanbanClassifier->classify(
+                $mr,
+                $dataset,
+                $watcherUserId,
+                $ctx['review_states'][$mrId] ?? null,
+                $ctx['standup_clear'],
+                $clock,
+                true,
+            );
+
+            $watcherRank = match ($classified['bucket']) {
+                KanbanClassifier::BUCKET_REJECTED => $isStale ? 26 : 20,
+                KanbanClassifier::BUCKET_NEEDS_REVIEW => $classified['returned_after_changes']
+                    ? ($isStale ? 27 : 22)
+                    : ($isStale ? 28 : 23),
+                KanbanClassifier::BUCKET_APPROVED => $isStale ? 29 : 24,
+                default => $fallbackRank,
+            };
+
+            $bestRank = min($bestRank, $watcherRank);
+        }
+
+        return $bestRank;
     }
 
     private function getState(string $key): null|string

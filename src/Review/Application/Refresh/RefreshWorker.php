@@ -141,7 +141,7 @@ final class RefreshWorker
             'type' => 'cycle_started',
             'mode' => $mode,
             'total' => $total,
-            'mr_ids' => $this->queue->orderedQueuedMrIds($userId),
+            'mr_ids' => $this->queue->orderedQueuedMrIds($userId, $now),
         ]);
 
         return true;
@@ -251,7 +251,7 @@ final class RefreshWorker
 
     private function processNextJob(int $now): bool
     {
-        $job = $this->queue->nextQueuedJob($this->queue->activeUserId());
+        $job = $this->queue->nextQueuedJob($this->queue->activeUserId(), $now);
         if ($job === null) {
             $status = $this->queue->status();
             if ($this->cycleFullFetchedIds !== null) {

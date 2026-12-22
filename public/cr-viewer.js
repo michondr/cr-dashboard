@@ -13,6 +13,7 @@
 
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
+import { highlightHunkLines } from './syntax.js';
 import {
     loadViewerPrefs,
     saveViewerPrefs,
@@ -139,6 +140,7 @@ export class CrViewerController {
         this.diffState = null;
         this.manifest = null;
         this.fileDiffCache = new Map(); // fileKey -> full file payload with hunks
+        this.syntaxCache = new Map(); // `${fileKey}::${hunkIdx}` -> Map<lineObj, safeHtml>
         this.virtualItems = [];
         this.virtualByKey = new Map();
         this.priorityKeys = new Set();
@@ -247,6 +249,7 @@ export class CrViewerController {
     resetDiffRuntimeState(mr) {
         this.manifest = null;
         this.fileDiffCache = new Map();
+        this.syntaxCache = new Map();
         this.virtualItems = [];
         this.virtualByKey = new Map();
         this.fileAnchors = [];
@@ -1517,14 +1520,15 @@ export class CrViewerController {
             );
             tableWrap.appendChild(emptyNote);
         } else {
-            for (const hunk of hunks) {
+            hunks.forEach((hunk, hunkIdx) => {
                 tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
+                const highlightedMap = this.getHighlightedHunkMap(item.key, hunkIdx, hunk, file.path);
                 if (this.diffLayout === 'split') {
-                    this.renderSplitHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage);
+                    this.renderSplitHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
                 } else {
-                    this.renderUnifiedHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage);
+                    this.renderUnifiedHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
                 }
-            }
+            });
         }
 
         item.bodyEl.hidden = false;
@@ -1594,7 +1598,22 @@ export class CrViewerController {
         });
     }
 
-    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+    getHighlightedHunkMap(fileKey, hunkIdx, hunk, filePath) {
+        const cacheKey = `${fileKey}::${hunkIdx}`;
+        if (this.syntaxCache.has(cacheKey)) {
+            return this.syntaxCache.get(cacheKey);
+        }
+        const lines = hunk.lines || [];
+        const htmlList = highlightHunkLines(lines, filePath);
+        const byLine = new Map();
+        for (let i = 0; i < lines.length; i++) {
+            byLine.set(lines[i], htmlList[i]);
+        }
+        this.syntaxCache.set(cacheKey, byLine);
+        return byLine;
+    }
+
+    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
         const fileKey = `${commitSha}::${file.path}`;
         const renderedDiscIds = new Set();
         for (const line of hunk.lines || []) {
@@ -1626,7 +1645,13 @@ export class CrViewerController {
             const oldCell = el('span', 'diff-ln mono-sm', oldNo ?? '');
             const newCell = el('span', 'diff-ln mono-sm', newNo ?? '');
             const signCell = el('span', 'diff-sign mono-sm', line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ');
-            const codeCell = el('span', 'diff-code mono-sm', line.text);
+            const codeCell = el('span', 'diff-code mono-sm');
+            const html = highlightedMap ? highlightedMap.get(line) : null;
+            if (html != null) {
+                codeCell.innerHTML = html;
+            } else {
+                codeCell.textContent = line.text;
+            }
 
             row.append(covCell, addCommentBtn, oldCell, newCell, signCell, codeCell);
             tableWrap.appendChild(row);
@@ -1643,7 +1668,7 @@ export class CrViewerController {
         }
     }
 
-    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage) {
+    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
         const fileKey = `${commitSha}::${file.path}`;
         const pairs = buildSplitHunkPairs(hunk.lines || []);
         const renderedDiscIds = new Set();
@@ -1666,11 +1691,18 @@ export class CrViewerController {
                     this.openComposerKey = this.openComposerKey === leftKey ? null : leftKey;
                     this.rehydrateSingleItem(fileKey);
                 });
+                const leftCode = el('span', 'diff-code mono-sm');
+                const leftHtml = highlightedMap ? highlightedMap.get(pair.left) : null;
+                if (leftHtml != null) {
+                    leftCode.innerHTML = leftHtml;
+                } else {
+                    leftCode.textContent = pair.left.text;
+                }
                 leftCell.append(
                     leftAddBtn,
                     el('span', 'diff-ln mono-sm', leftOldNo ?? ''),
                     el('span', 'diff-sign mono-sm', pair.left.type === 'del' ? '-' : ' '),
-                    el('span', 'diff-code mono-sm', pair.left.text),
+                    leftCode,
                 );
             } else {
                 leftCell.append(
@@ -1701,12 +1733,19 @@ export class CrViewerController {
                     this.openComposerKey = this.openComposerKey === rightKey ? null : rightKey;
                     this.rehydrateSingleItem(fileKey);
                 });
+                const rightCode = el('span', 'diff-code mono-sm');
+                const rightHtml = highlightedMap ? highlightedMap.get(pair.right) : null;
+                if (rightHtml != null) {
+                    rightCode.innerHTML = rightHtml;
+                } else {
+                    rightCode.textContent = pair.right.text;
+                }
                 rightCell.append(
                     covCell,
                     rightAddBtn,
                     el('span', 'diff-ln mono-sm', rightNewNo ?? ''),
                     el('span', 'diff-sign mono-sm', pair.right.type === 'add' ? '+' : ' '),
-                    el('span', 'diff-code mono-sm', pair.right.text),
+                    rightCode,
                 );
             } else {
                 rightCell.append(

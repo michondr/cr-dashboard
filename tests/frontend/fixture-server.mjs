@@ -1413,9 +1413,17 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (url.pathname === '/api/presence/watch') {
+        readBody(req, () => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, status: req.method === 'DELETE' ? 'removed' : 'active' }));
+        });
+        return;
+    }
+
     if (url.pathname === '/api/presence') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ online: global.__presenceOnline ?? 3 }));
+        res.end(JSON.stringify({ online: global.__presenceOnline ?? 3, watchers: 1 }));
         return;
     }
 

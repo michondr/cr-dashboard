@@ -130,9 +130,14 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
 - **Explicit non-trigger:** HTTP `401 Unauthorized` and `403 Forbidden` NEVER trigger the VPN Down popup — they surface as an authentication/token error pointing to Settings.
 - **Delivery & UX:** State transitions (`online` ↔ `unreachable`) publish on Mercure topic `health`. When `unreachable`, a centered modal/popup informs the user (*"GitLab unreachable — VPN may be down"*), shows the last error and timestamp, offers **"Retry now"** (`POST /api/health/retry`), and **auto-closes** immediately when the next healthcheck or retry succeeds.
 
-### 4.7 Manual Refresh Dropdown & Online Presence
+### 4.7 Manual Refresh Dropdown, Watcher-Aware Queue Priority & Online Presence
 - Replace the single "Sync now" button with a compact split button / dropdown beside the auto-refresh countdown:
   - **Incremental refresh** (default click): `POST /api/refresh?mode=incremental&user=<id>` — updates MRs changed since `last_sync - 60s` plus cached open MR sub-resources.
+- **Watcher-Aware MR Refresh Priority Order:** Connected tabs heartbeat their selected reviewer + hidden users to `POST /api/presence/watch` (PostgreSQL `active_watchers`, 90s TTL, cleared on `beforeunload` beacon). On every dequeue, `RefreshQueueStore` dynamically ranks queued MRs across all currently watching users:
+  1. **Tier 1:** Brand-new MRs discovered in GitLab not yet cached on the dashboard (`is_new = true`).
+  2. **Tier 2:** Open MRs authored by any active watcher (non-stale first, then stale).
+  3. **Tier 3:** MRs on any active watcher's board left-to-right (excluding that watcher's hidden users; non-stale before stale): **Rejected** → **Needs my review** (**Returned after changes** first, then untouched) → **Approved (Standup)**.
+  4. **Tier 4:** Remaining queued MRs (non-stale open first, then stale/rest). Multi-watcher takes the best (lowest) tier across all online watchers; with no active watchers, Tier 1 (new MRs) precedes active open MRs and the rest.
   - **Full refresh:** `POST /api/refresh?mode=full&user=<id>` — enqueues a full backfill/reconciliation through `app:refresh-worker` (projects, open MRs, merged MRs within `RETENTION_DAYS`, sub-resources, and stale pruning).
 - Both modes execute exclusively inside `app:refresh-worker` so `GITLAB_RPS` throttling is strictly honored and live progress streams to all connected clients via Mercure `refresh` / `data` topics.
 - **Online Users Counter & Live Activity Indicators:** Preserve existing `● N online` indicator powered by `/api/presence` and Mercure subscriptions. Immediately beside it in a stable-width flex slot (never shifting left or right header buttons):
@@ -245,7 +250,7 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
 - **Diff Modes & Layout:**
   - **Commit-by-commit (default):** One continuous vertical stream from the oldest MR commit to the newest commit — zero clicking between commit pages.
   - **Squashed MR diff:** Single click toggles to the combined `base_sha..head_sha` diff.
-  - **Unified | Side-by-side layout toggle:** Switchable directly in the CR Viewer toolbar and mirrored in Settings → CR Viewer (`localStorage`-persisted). In **Side-by-side** mode, deletions and additions pair into aligned two-column rows (old line # + code left, new line # + Cobertura coverage gutter + code right) while keeping commit/test separator bars, full-width inline discussions (reply, resolve, add new comment), vim navigation, and the Sublime minimap fully functional.
+  - **Unified | Side-by-side layout toggle & PhpStorm Darcula Syntax Highlighting:** Switchable directly in the CR Viewer toolbar and mirrored in Settings → CR Viewer (`localStorage`-persisted). Diff code lines are lazily syntax-highlighted per mounted file (cached per hunk in memory, strictly HTML-escaped) using an authentic PhpStorm Darcula palette (with IntelliJ Light overrides for Light theme) covering PHP (including PHP 8 attributes, variables, properties, methods, escapes, and multiline PHPDoc), JS/TS, HTML/XML/Twig, CSS/SCSS, JSON, YAML/NEON, SQL, Shell, Dockerfile, Makefile, INI/TOML, and Markdown. In **Side-by-side** mode, deletions and additions pair into aligned two-column rows (old line # + code left, new line # + Cobertura coverage gutter + code right) while keeping commit/test separator bars, full-width inline discussions (reply, resolve, add new comment), vim navigation, and the Sublime minimap fully functional.
 - **Within-Commit File Ordering & Visual Separators (configurable placement):**
   - **End of each commit (default):**
     1. **Production files** (sorted by path).

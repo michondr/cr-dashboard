@@ -11,6 +11,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\Migrations\AbstractMigration;
 use DoctrineMigrations\Version20261222000001;
+use DoctrineMigrations\Version20261222000002;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -47,6 +48,10 @@ final class TestSchema
         $baseline = new Version20261222000001($connection, new NullLogger());
         $baseline->up(new Schema());
         self::executeQueries($connection, $baseline);
+
+        $watchers = new Version20261222000002($connection, new NullLogger());
+        $watchers->up(new Schema());
+        self::executeQueries($connection, $watchers);
 
         $connection->close();
     }
