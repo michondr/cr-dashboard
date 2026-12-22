@@ -16,6 +16,14 @@ import {
     saveSidebarState,
     renderLeaderboard,
 } from './sidebar.js';
+import {
+    loadTogglConfig,
+    roundBillableMinutes,
+    formatTimerClock,
+    renderTemplateDescription,
+    TogglTimerManager,
+} from './toggl.js';
+import { CrViewerController } from './cr-viewer.js';
 
 const REFRESH_MS = 60_000;
 
@@ -25,18 +33,19 @@ const DEFAULT_REFRESH_INTERVAL_SECONDS = 300;
 const COLUMNS_STORAGE_KEY = 'cr-dashboard-columns-v2';
 
 const TABLE_COLUMNS = [
-    { key: 'project', label: 'Project', defaultWidth: 56, minWidth: 42 },
-    { key: 'jira', label: 'Jira', defaultWidth: 96, minWidth: 70 },
-    { key: 'title', label: 'Title', defaultWidth: 260, minWidth: 140 },
-    { key: 'desc', label: 'Description', defaultWidth: 145, minWidth: 80 },
-    { key: 'author', label: 'Author', defaultWidth: 130, minWidth: 90 },
-    { key: 'state', label: 'Status', defaultWidth: 220, minWidth: 110 },
-    { key: 'age', label: 'Age', defaultWidth: 100, minWidth: 76 },
-    { key: 'first', label: '1st App', defaultWidth: 96, minWidth: 70 },
-    { key: 'approvers', label: 'Approvers', defaultWidth: 100, minWidth: 64 },
-    { key: 'pipe', label: 'Pipe', defaultWidth: 48, minWidth: 38 },
+    { key: 'project', label: 'Project', defaultWidth: 48, minWidth: 38 },
+    { key: 'jira', label: 'Jira', defaultWidth: 84, minWidth: 66 },
+    { key: 'title', label: 'Title', defaultWidth: 220, minWidth: 130 },
+    { key: 'desc', label: 'Description', defaultWidth: 112, minWidth: 72 },
+    { key: 'author', label: 'Author', defaultWidth: 118, minWidth: 84 },
+    { key: 'state', label: 'Status', defaultWidth: 175, minWidth: 105 },
+    { key: 'behind', label: 'Behind', defaultWidth: 96, minWidth: 76 },
+    { key: 'age', label: 'Age', defaultWidth: 102, minWidth: 78 },
+    { key: 'first', label: '1st App', defaultWidth: 92, minWidth: 70 },
+    { key: 'approvers', label: 'Approvers', defaultWidth: 86, minWidth: 60 },
+    { key: 'pipe', label: 'Pipe', defaultWidth: 42, minWidth: 34 },
     { key: 'commits', label: 'Commits', defaultWidth: 86, minWidth: 68 },
-    { key: 'changes', label: 'Changes', defaultWidth: 84, minWidth: 64 },
+    { key: 'changes', label: 'Changes', defaultWidth: 92, minWidth: 68 },
 ];
 
 // Frontend-only preference cookies. Unlike localStorage these travel with the
@@ -211,6 +220,9 @@ let leaderboardData = null;
 let busyMrIds = new Set();
 let sseErrorStreak = 0;
 let phase2Ui = null;
+let crViewer = null;
+let togglTimer = null;
+let pendingTogglAction = null;
 
 function defaultColumnConfig() {
     const cfg = { _order: TABLE_COLUMNS.map((c) => c.key) };
@@ -650,7 +662,7 @@ function applySidebarLayout() {
         resizer.hidden = collapsed;
     }
     if (toggle) {
-        toggle.textContent = collapsed ? 'Show sidebar' : 'Hide sidebar';
+        toggle.classList.toggle('is-active', !collapsed);
         toggle.setAttribute('aria-expanded', String(!collapsed));
     }
 
@@ -824,6 +836,13 @@ function renderKanban() {
         onClearApproved: () => clearStandupApproved(),
         onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
         onRequestChangesMr: (mr) => submitReviewAction(mr, 'request_changes'),
+        onOpenMr: (mr) => {
+            if (crViewer) {
+                crViewer.open(mr);
+            }
+        },
+        getMrTimerElapsed: (mrId) => (togglTimer ? togglTimer.getElapsed(mrId) : 0),
+        getMrSeenCount: (mrId) => (crViewer ? crViewer.getSeenCountForMr(mrId) : 0),
         renderPipeline,
         avatarImage,
     });
@@ -1413,10 +1432,26 @@ function renderMrCell(colKey, mr) {
         }
         case 'title': {
             const title = el('span', 'col-title');
+            if (mr.returned_after_changes === true) {
+                const tag = el('span', 'returned-inline-tag');
+                tag.textContent = 'Returned';
+                title.appendChild(tag);
+            }
             const titleLink = el('a');
             titleLink.href = mr.web_url;
             titleLink.target = '_blank';
+            titleLink.rel = 'noopener noreferrer';
             titleLink.textContent = titleWithoutTicket(mr);
+            titleLink.addEventListener('click', (e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1) {
+                    return;
+                }
+                if (crViewer) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    crViewer.open(mr);
+                }
+            });
             title.appendChild(titleLink);
             return title;
         }
@@ -1478,6 +1513,28 @@ function renderMrCell(colKey, mr) {
             }
             return stateCell;
         }
+        case 'behind': {
+            const behind = el('span', 'col-behind');
+            const count = mr.commits_behind_target;
+            if (typeof count === 'number' && Number.isFinite(count)) {
+                if (count <= 0) {
+                    const pill = el('span', 'status-pill pill-ok behind-pill');
+                    pill.textContent = 'On master';
+                    behind.appendChild(pill);
+                } else {
+                    const cls = count > 5 ? 'pill-fail' : 'pill-warn';
+                    const pill = el('span', `status-pill ${cls} behind-pill`);
+                    pill.textContent = `-${count} behind`;
+                    pill.title = `${count} commit${count === 1 ? '' : 's'} behind ${mr.target_branch || 'master'}`;
+                    behind.appendChild(pill);
+                }
+            } else {
+                const dash = el('span', 'muted-xs');
+                dash.textContent = '—';
+                behind.appendChild(dash);
+            }
+            return behind;
+        }
         case 'age': {
             const age = el('span', 'col-age');
             age.textContent = formatAge(mr.age_seconds);
@@ -1513,8 +1570,14 @@ function renderMrCell(colKey, mr) {
         case 'commits': {
             const commits = el('span', 'col-commits');
             const commitButton = el('button', 'commits-btn');
-            commitButton.textContent = `[${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}]`;
-            commitButton.addEventListener('click', () => {
+            commitButton.type = 'button';
+            commitButton.textContent = `${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}`;
+            commitButton.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (crViewer && !e.metaKey && !e.ctrlKey) {
+                    crViewer.open(mr);
+                    return;
+                }
                 for (const url of mr.commit_diff_urls) {
                     window.open(url, '_blank');
                 }
@@ -1560,6 +1623,15 @@ function renderMrRow(mr, dimmed) {
     for (const col of visibleCols) {
         row.appendChild(renderMrCell(col.key, mr));
     }
+
+    row.addEventListener('click', (e) => {
+        if (e.target.closest('a, button, .desc')) {
+            return;
+        }
+        if (crViewer) {
+            crViewer.open(mr);
+        }
+    });
 
     return row;
 }
@@ -1819,7 +1891,7 @@ function renderColumnPicker() {
 
         const grip = el('span', 'col-drag-grip');
         grip.title = 'Drag to reorder column';
-        grip.textContent = '⋮⋮';
+        grip.innerHTML = '<svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3" r="1.2"/><circle cx="8.5" cy="3" r="1.2"/><circle cx="3.5" cy="7" r="1.2"/><circle cx="8.5" cy="7" r="1.2"/><circle cx="3.5" cy="11" r="1.2"/><circle cx="8.5" cy="11" r="1.2"/></svg>';
         attachPickerRowDrag(grip, row, col.key, list, refreshKeepingOpen);
 
         const toggleLabel = el('label', 'col-picker-toggle');
@@ -1851,7 +1923,7 @@ function renderColumnPicker() {
         upBtn.title = `Move ${col.label} up`;
         upBtn.setAttribute('aria-label', `Move ${col.label} up`);
         upBtn.disabled = idx === 0;
-        upBtn.textContent = '↑';
+        upBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>';
         upBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             if (stepColumnOrder(col.key, -1)) {
@@ -1864,7 +1936,7 @@ function renderColumnPicker() {
         downBtn.title = `Move ${col.label} down`;
         downBtn.setAttribute('aria-label', `Move ${col.label} down`);
         downBtn.disabled = idx === orderedCols.length - 1;
-        downBtn.textContent = '↓';
+        downBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>';
         downBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             if (stepColumnOrder(col.key, 1)) {
@@ -1985,6 +2057,11 @@ function renderMrList(data) {
     const container = document.getElementById('mr-list');
     container.textContent = '';
     const mrs = data.mrs.filter((mr) => !isDraftHidden(mr));
+
+    const headingEl = document.getElementById('table-heading');
+    if (headingEl) {
+        headingEl.textContent = `Open Merge Requests (${mrs.length})`;
+    }
 
     const returnedSummary = document.getElementById('table-returned-summary');
     const returnedCount = mrs.filter((mr) => mr.returned_after_changes === true).length;
@@ -2441,7 +2518,7 @@ function createChart(wrap, key, meta, data) {
         scales: { x: { time: true } },
         axes: [
             { stroke: axisStroke, grid: { stroke: gridStroke }, size: 48, values: formatXAxisValues },
-            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 34, values: yAxisValues(meta.unit) },
+            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 42, values: yAxisValues(meta.unit) },
         ],
         series: [
             { label: 'date', stroke: axisStroke },
@@ -2672,6 +2749,80 @@ function renderUserFilter(data) {
     }
 }
 
+function openTogglLogModal(mr, action) {
+    pendingTogglAction = { mr, action };
+    const cfg = loadTogglConfig();
+    const elapsedSec = togglTimer ? togglTimer.getElapsed(mr.id) : 0;
+    const roundedMin = roundBillableMinutes(elapsedSec);
+    const modal = document.getElementById('toggl-modal');
+    const sub = document.getElementById('toggl-modal-subtitle');
+    const callout = document.getElementById('toggl-rounding-callout');
+    const tplSel = document.getElementById('toggl-tpl-select');
+    const projInput = document.getElementById('toggl-project-input');
+    const minInput = document.getElementById('toggl-minutes-input');
+    const descInput = document.getElementById('toggl-desc-input');
+    const tagsInput = document.getElementById('toggl-tags-input');
+    const submitBtn = document.getElementById('btn-toggl-submit');
+    const skipBtn = document.getElementById('btn-toggl-skip');
+    if (!modal || !tplSel || !projInput || !minInput || !descInput || !tagsInput) return;
+
+    const actionLabel = action === 'approve'
+        ? 'Approve MR & log time'
+        : action === 'request_changes'
+            ? 'Request changes & log time'
+            : 'Finish & log review round';
+    if (sub) sub.textContent = `${actionLabel} · !${mr.iid} ${mr.jira_ticket || ''}`;
+    if (submitBtn) {
+        submitBtn.textContent = action === 'approve'
+            ? 'Approve & Log to Toggl'
+            : action === 'request_changes'
+                ? 'Request Changes & Log'
+                : 'Log to Toggl';
+    }
+    if (skipBtn) {
+        skipBtn.textContent = action === 'log_only'
+            ? 'Cancel'
+            : `Skip Toggl & ${action === 'approve' ? 'Approve' : 'Request changes'}`;
+    }
+
+    if (callout) {
+        callout.textContent = '';
+        const line1 = el('div');
+        line1.innerHTML = `<strong>Elapsed round:</strong> <span class="mono-sm">${formatTimerClock(elapsedSec)}</span>`;
+        const line2 = el('div');
+        line2.innerHTML = `<strong>Toggl rounding rule:</strong> <code class="mono-inline">max(15 min, ceil(${(elapsedSec / 60).toFixed(1)}m))</code> → <strong>${roundedMin} min</strong>`;
+        callout.append(line1, line2);
+    }
+
+    tplSel.textContent = '';
+    for (const tpl of cfg.templates || []) {
+        const opt = document.createElement('option');
+        opt.value = tpl.id;
+        opt.textContent = `${tpl.name} (${tpl.project})`;
+        tplSel.appendChild(opt);
+    }
+
+    const applyTemplate = () => {
+        const tpl = (cfg.templates || []).find((t) => t.id === tplSel.value) || (cfg.templates || [])[0];
+        if (!tpl) return;
+        projInput.value = tpl.project;
+        descInput.value = renderTemplateDescription(tpl.description, mr, action === 'approve' ? 'approved' : 'feedback');
+        tagsInput.value = tpl.tags;
+    };
+
+    tplSel.onchange = applyTemplate;
+    minInput.value = String(roundedMin);
+    applyTemplate();
+
+    modal.hidden = false;
+}
+
+function closeTogglModal() {
+    const modal = document.getElementById('toggl-modal');
+    if (modal) modal.hidden = true;
+    pendingTogglAction = null;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     phase2Ui = new Phase2UiController({
         onThemeChanged: () => {
@@ -2684,6 +2835,11 @@ document.addEventListener('DOMContentLoaded', () => {
             lastRenderedFingerprint = null;
             loadData(state.bucket);
         },
+        onViewerPrefsChanged: () => {
+            if (crViewer) {
+                crViewer.refreshPrefs();
+            }
+        },
         getActiveUserName: () => {
             if (!state.userId) return '';
             const user = usersById.get(String(state.userId));
@@ -2691,6 +2847,124 @@ document.addEventListener('DOMContentLoaded', () => {
         },
     });
     phase2Ui.init();
+
+    togglTimer = new TogglTimerManager(() => {
+        if (crViewer && crViewer.isOpen()) {
+            crViewer.updateTimerDisplay();
+        }
+    });
+
+    const crOverlay = document.getElementById('cr-viewer-overlay');
+    if (crOverlay) {
+        crViewer = new CrViewerController({
+            root: crOverlay,
+            getPersonalPat: () => loadPersonalPat().trim(),
+            getActiveUser: () => (state.userId ? usersById.get(String(state.userId)) : null),
+            togglTimer,
+            onClose: () => {
+                if (state.view === VIEW_KANBAN && chartData) {
+                    renderKanban();
+                }
+            },
+            onReviewAction: (mr, action) => {
+                openTogglLogModal(mr, action);
+            },
+            onToast: showToast,
+            onVpnDown: (errMsg) => {
+                if (phase2Ui) {
+                    phase2Ui.handleHealthEvent({
+                        reachable: false,
+                        vpn_down: true,
+                        auth_error: false,
+                        status_code: 503,
+                        error: errMsg,
+                        checked_at: new Date().toISOString(),
+                    });
+                }
+            },
+            onOpenSettings: (tab) => {
+                if (phase2Ui) {
+                    phase2Ui.openSettingsModal(tab || 'gitlab', false);
+                }
+            },
+        });
+    }
+
+    const togglClose = document.getElementById('btn-toggl-close');
+    const togglSkip = document.getElementById('btn-toggl-skip');
+    const togglForm = document.getElementById('toggl-log-form');
+    if (togglClose) togglClose.addEventListener('click', closeTogglModal);
+    if (togglSkip) {
+        togglSkip.addEventListener('click', async () => {
+            const pending = pendingTogglAction;
+            closeTogglModal();
+            if (pending && pending.action !== 'log_only') {
+                await submitReviewAction(pending.mr, pending.action);
+                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
+                if (crViewer && crViewer.isOpen()) await crViewer.close();
+            }
+        });
+    }
+    if (togglForm) {
+        togglForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const pending = pendingTogglAction;
+            if (!pending) return;
+            const cfg = loadTogglConfig();
+            const minutes = Math.max(1, Number(document.getElementById('toggl-minutes-input')?.value) || 15);
+            const project = (document.getElementById('toggl-project-input')?.value || '').trim();
+            const description = (document.getElementById('toggl-desc-input')?.value || '').trim();
+            const tags = (document.getElementById('toggl-tags-input')?.value || '').trim();
+
+            const submitBtn = document.getElementById('btn-toggl-submit');
+            if (submitBtn) submitBtn.disabled = true;
+
+            try {
+                const token = (cfg.token || '').trim();
+                const wsNumeric = /^\d+$/.test(String(cfg.workspace || '').trim())
+                    ? Number(String(cfg.workspace).trim())
+                    : 1;
+                if (token) {
+                    const resp = await fetch('/api/toggl/time-entries', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-Toggl-Token': token,
+                        },
+                        body: JSON.stringify({
+                            workspace_id: wsNumeric,
+                            project_name: project,
+                            description,
+                            tags,
+                            duration_minutes: minutes,
+                            elapsed_seconds: togglTimer ? togglTimer.getElapsed(pending.mr.id) : minutes * 60,
+                        }),
+                    });
+                    const body = await resp.json().catch(() => ({}));
+                    if (!resp.ok || !body.ok) {
+                        showToast(body.error || `Toggl logging failed (HTTP ${resp.status})`, 'fail');
+                        return;
+                    }
+                    showToast(`Logged ${minutes}m to Toggl [${project}]: "${description}"`, 'ok');
+                } else {
+                    showToast('No Toggl API token configured in Settings — skipped Toggl POST.', 'warn');
+                }
+
+                closeTogglModal();
+                if (pending.action !== 'log_only') {
+                    await submitReviewAction(pending.mr, pending.action);
+                }
+                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
+                if (pending.action !== 'log_only' && crViewer && crViewer.isOpen()) {
+                    await crViewer.close();
+                } else if (crViewer && crViewer.isOpen()) {
+                    crViewer.updateTimerDisplay();
+                }
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
+    }
 
     renderMrHeader();
     applyWorkspaceView();

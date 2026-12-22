@@ -470,6 +470,11 @@ final class ApiBuilder
             'ready' => $ready,
             'labels' => $this->labelsFor($mr),
             'head_sha' => $headSha,
+            'target_branch' => ($mr['target_branch'] ?? null) === null ? null : (string) $mr['target_branch'],
+            'source_branch' => ($mr['source_branch'] ?? null) === null ? null : (string) $mr['source_branch'],
+            'commits_behind_target' => ($mr['commits_behind_target'] ?? null) === null
+                ? null
+                : (int) $mr['commits_behind_target'],
             'kanban_bucket' => $classification['bucket'] ?? null,
             'returned_after_changes' => $classification['returned_after_changes'] ?? false,
             'new_commits_since_review' => $classification['new_commits_since_review'] ?? 0,

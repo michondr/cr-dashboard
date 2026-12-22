@@ -37,4 +37,56 @@ interface GitLabReviewActionClientInterface
         string $personalToken,
         string $note = '',
     ): array;
+
+    /**
+     * Fetches MR discussions using either a caller personal PAT or the shared
+     * sync token when `$personalToken` is null/empty.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function fetchMergeRequestDiscussions(
+        int $projectId,
+        int $iid,
+        null|string $personalToken = null,
+    ): array;
+
+    /**
+     * Creates a new inline diff discussion thread on a merge request.
+     *
+     * @param array<string, mixed> $payload
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function createInlineDiscussion(
+        int $projectId,
+        int $iid,
+        string $personalToken,
+        array $payload,
+    ): array;
+
+    /**
+     * Replies to an existing inline discussion thread on a merge request.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function replyToDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        string $body,
+    ): array;
+
+    /**
+     * Resolves or unresolves a discussion thread on a merge request.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function resolveDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        bool $resolved,
+    ): array;
 }

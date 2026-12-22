@@ -17,6 +17,7 @@ import {
 } from './theme.js';
 import { describeCron } from './cron.js';
 import { loadTogglConfig, saveTogglConfig } from './toggl.js';
+import { loadViewerPrefs, saveViewerPrefs } from './viewer-prefs.js';
 
 const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
 const HEALTH_POLL_MS = 30_000;
@@ -60,14 +61,16 @@ export function showToast(message, tone = 'info') {
 }
 
 export class Phase2UiController {
-    constructor({ onThemeChanged, onTriggerRefresh, onSettingsSaved, getActiveUserName }) {
+    constructor({ onThemeChanged, onTriggerRefresh, onSettingsSaved, onViewerPrefsChanged, getActiveUserName }) {
         this.onThemeChanged = onThemeChanged || (() => {});
         this.onTriggerRefresh = onTriggerRefresh || (() => {});
         this.onSettingsSaved = onSettingsSaved || (() => {});
+        this.onViewerPrefsChanged = onViewerPrefsChanged || (() => {});
         this.getActiveUserName = getActiveUserName || (() => '');
 
         this.theme = loadThemeState();
         this.togglConfig = loadTogglConfig();
+        this.viewerPrefs = loadViewerPrefs();
         this.serverSettings = null;
         this.schedules = [];
         this.colRequests = [];
@@ -281,6 +284,8 @@ export class Phase2UiController {
             this.renderSettingsCron(content);
         } else if (this.settingsTab === 'theme') {
             this.renderSettingsTheme(content);
+        } else if (this.settingsTab === 'viewer') {
+            this.renderSettingsViewer(content);
         } else if (this.settingsTab === 'toggl') {
             this.renderSettingsToggl(content);
         }
@@ -811,6 +816,104 @@ export class Phase2UiController {
         wrap.appendChild(slidersGrid);
         container.appendChild(wrap);
         requestAnimationFrame(() => canvasDrawers.forEach((fn) => fn()));
+    }
+
+    // --- CR Viewer & Minimap Settings ---
+
+    renderSettingsViewer(container) {
+        this.viewerPrefs = loadViewerPrefs();
+        const wrap = el('div', 'settings-section');
+
+        wrap.appendChild(el('h3', 'settings-h3', 'Sublime-Style Minimap'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Minimap visualizes progressive diff caching toward 100% and stays interactive for click/drag navigation even after 100% load.',
+        ));
+
+        const posSeg = el('div', 'seg-control');
+        posSeg.id = 'set-minimap-pos';
+        for (const [val, label] of [['left', 'Left'], ['right', 'Right'], ['hidden', 'Hidden']]) {
+            const btn = el('button', `seg-option ${this.viewerPrefs.minimapPosition === val ? 'active' : ''}`, label);
+            btn.type = 'button';
+            btn.dataset.pos = val;
+            btn.addEventListener('click', () => {
+                this.viewerPrefs = saveViewerPrefs({ ...this.viewerPrefs, minimapPosition: val });
+                this.onViewerPrefsChanged(this.viewerPrefs);
+                this.renderSettingsModal();
+                showToast(`Minimap position set to ${val}`, 'info');
+            });
+            posSeg.appendChild(btn);
+        }
+        wrap.appendChild(posSeg);
+
+        const dmHead = el('h3', 'settings-h3', 'Default Diff Stream Mode');
+        dmHead.style.marginTop = '14px';
+        wrap.appendChild(dmHead);
+        const dmSeg = el('div', 'seg-control');
+        dmSeg.id = 'set-diff-mode';
+        for (const [val, label] of [['commits', 'Commit-by-commit (vertical)'], ['squashed', 'Squashed MR diff']]) {
+            const btn = el('button', `seg-option ${this.viewerPrefs.defaultDiffMode === val ? 'active' : ''}`, label);
+            btn.type = 'button';
+            btn.dataset.dm = val;
+            btn.addEventListener('click', () => {
+                this.viewerPrefs = saveViewerPrefs({ ...this.viewerPrefs, defaultDiffMode: val });
+                this.onViewerPrefsChanged(this.viewerPrefs);
+                this.renderSettingsModal();
+            });
+            dmSeg.appendChild(btn);
+        }
+        wrap.appendChild(dmSeg);
+
+        const dlHead = el('h3', 'settings-h3', 'Diff Layout (Unified vs. Side-by-side)');
+        dlHead.style.marginTop = '14px';
+        wrap.appendChild(dlHead);
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Choose single-column unified diffs or aligned two-column side-by-side diffs. Saved in localStorage and also switchable directly in the CR Viewer toolbar.',
+        ));
+        const dlSeg = el('div', 'seg-control');
+        dlSeg.id = 'set-diff-layout';
+        for (const [val, label] of [['unified', 'Unified'], ['split', 'Side-by-side']]) {
+            const btn = el('button', `seg-option ${this.viewerPrefs.diffLayout === val ? 'active' : ''}`, label);
+            btn.type = 'button';
+            btn.dataset.dl = val;
+            btn.addEventListener('click', () => {
+                this.viewerPrefs = saveViewerPrefs({ ...this.viewerPrefs, diffLayout: val });
+                this.onViewerPrefsChanged(this.viewerPrefs);
+                this.renderSettingsModal();
+                showToast(`CR Viewer diff layout set to ${val === 'split' ? 'Side-by-side' : 'Unified'}`, 'info');
+            });
+            dlSeg.appendChild(btn);
+        }
+        wrap.appendChild(dlSeg);
+
+        const patHead = el('h3', 'settings-h3', 'Test File Patterns');
+        patHead.style.marginTop = '14px';
+        wrap.appendChild(patHead);
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Files matching any pattern below are grouped after a distinct TESTS START separator within each commit and omit Cobertura coverage bars.',
+        ));
+        const patInput = this.buildField(
+            wrap,
+            'Comma-separated patterns',
+            'set-test-patterns',
+            'text',
+            (this.viewerPrefs.testPatterns || []).join(', '),
+            'tests/, *Test.*, *.spec.*, *.test.*',
+        );
+        patInput.classList.add('mono-sm');
+        patInput.addEventListener('change', () => {
+            const patterns = patInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+            this.viewerPrefs = saveViewerPrefs({ ...this.viewerPrefs, testPatterns: patterns });
+            this.onViewerPrefsChanged(this.viewerPrefs);
+            showToast('Updated CR Viewer test file patterns', 'info');
+        });
+
+        container.appendChild(wrap);
     }
 
     // --- Toggl & Templates (Browser-Local Prep for Phase 4) ---

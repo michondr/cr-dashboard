@@ -126,6 +126,9 @@ export function renderKanbanBoard(container, {
     onClearApproved,
     onApproveMr,
     onRequestChangesMr,
+    onOpenMr,
+    getMrTimerElapsed,
+    getMrSeenCount,
     renderPipeline,
     avatarImage,
 }) {
@@ -164,18 +167,18 @@ export function renderKanbanBoard(container, {
     const cols = prepareKanbanColumns(data && data.kanban, hideDrafts);
 
     // Sub-toolbar above the 3 columns
-    const toolbar = el('div', 'kanban-toolbar');
-    const left = el('div', 'kanban-toolbar-left');
+    const toolbar = el('div', 'surface-toolbar kanban-toolbar');
+    const left = el('div', 'toolbar-left kanban-toolbar-left');
     left.append(
         el('span', 'toolbar-heading', `${activeUser.name}'s Review Board`),
-        el('span', 'muted-xs', 'Rejected → Needs my review → Approved (Standup)'),
+        el('span', 'toolbar-hint', 'Click any MR card to open the smooth CR Viewer'),
     );
-    const right = el('div', 'kanban-toolbar-right');
+    const right = el('div', 'toolbar-right kanban-toolbar-right');
     if (cols.authored.length > 0) {
         const authBtn = el(
             'button',
-            `btn btn-ghost btn-xs ${showAuthoredStrip ? 'is-active' : ''}`,
-            `Authored by me (${cols.authored.length})`,
+            `btn btn-ghost btn-sm ${showAuthoredStrip ? 'is-active' : ''}`,
+            `My authored MRs (${cols.authored.length})`,
         );
         authBtn.type = 'button';
         authBtn.id = 'btn-kanban-authored-toggle';
@@ -185,20 +188,25 @@ export function renderKanbanBoard(container, {
     toolbar.append(left, right);
     container.appendChild(toolbar);
 
+    const cardOpts = (mr) => ({
+        jiraUrl,
+        busy: busyMrIds && busyMrIds.has(mr.id),
+        onApproveMr,
+        onRequestChangesMr,
+        onOpenMr,
+        elapsedSec: getMrTimerElapsed ? getMrTimerElapsed(mr.id) : 0,
+        seenCount: getMrSeenCount ? getMrSeenCount(mr.id) : 0,
+        renderPipeline,
+        avatarImage,
+    });
+
     // Optional collapsible Authored-by-me strip
     if (showAuthoredStrip && cols.authored.length > 0) {
         const strip = el('div', 'authored-strip');
         strip.appendChild(el('div', 'authored-strip-label', `Authored by ${activeUser.name} (${cols.authored.length})`));
         const list = el('div', 'authored-strip-cards');
         for (const mr of cols.authored) {
-            list.appendChild(buildKanbanCard(mr, 'authored', {
-                jiraUrl,
-                busy: busyMrIds && busyMrIds.has(mr.id),
-                onApproveMr,
-                onRequestChangesMr,
-                renderPipeline,
-                avatarImage,
-            }));
+            list.appendChild(buildKanbanCard(mr, 'authored', cardOpts(mr)));
         }
         strip.appendChild(list);
         container.appendChild(strip);
@@ -215,10 +223,10 @@ export function renderKanbanBoard(container, {
     const rejTitleWrap = el('div', 'kanban-col-title-wrap');
     rejTitleWrap.append(
         el('span', 'col-dot dot-fail'),
-        el('h2', 'kanban-col-title', 'Rejected'),
+        el('h2', 'kanban-col-title', 'Rejected (waiting for fixes)'),
         el('span', 'col-count', String(cols.rejected.length)),
     );
-    rejHead.append(rejTitleWrap, el('span', 'muted-xs', 'Waiting for fixes'));
+    rejHead.append(rejTitleWrap);
     colRejected.appendChild(rejHead);
 
     const rejBody = el('div', 'kanban-col-body');
@@ -226,14 +234,7 @@ export function renderKanbanBoard(container, {
         rejBody.appendChild(el('div', 'kanban-col-empty', 'No MRs currently waiting on author fixes.'));
     } else {
         for (const mr of cols.rejected) {
-            rejBody.appendChild(buildKanbanCard(mr, 'rejected', {
-                jiraUrl,
-                busy: busyMrIds && busyMrIds.has(mr.id),
-                onApproveMr,
-                onRequestChangesMr,
-                renderPipeline,
-                avatarImage,
-            }));
+            rejBody.appendChild(buildKanbanCard(mr, 'rejected', cardOpts(mr)));
         }
     }
     colRejected.appendChild(rejBody);
@@ -266,29 +267,15 @@ export function renderKanbanBoard(container, {
             `Returned after changes (${cols.needsReturned.length}) · pinned`,
         ));
         for (const mr of cols.needsReturned) {
-            needsBody.appendChild(buildKanbanCard(mr, 'returned', {
-                jiraUrl,
-                busy: busyMrIds && busyMrIds.has(mr.id),
-                onApproveMr,
-                onRequestChangesMr,
-                renderPipeline,
-                avatarImage,
-            }));
+            needsBody.appendChild(buildKanbanCard(mr, 'returned', cardOpts(mr)));
         }
     }
     if (cols.needsUntouched.length > 0) {
         if (cols.needsReturned.length > 0) {
-            needsBody.appendChild(el('div', 'kanban-subhead', `Untouched (${cols.needsUntouched.length})`));
+            needsBody.appendChild(el('div', 'kanban-subhead', `New / untouched (${cols.needsUntouched.length})`));
         }
         for (const mr of cols.needsUntouched) {
-            needsBody.appendChild(buildKanbanCard(mr, 'new', {
-                jiraUrl,
-                busy: busyMrIds && busyMrIds.has(mr.id),
-                onApproveMr,
-                onRequestChangesMr,
-                renderPipeline,
-                avatarImage,
-            }));
+            needsBody.appendChild(buildKanbanCard(mr, 'new', cardOpts(mr)));
         }
     }
     if (cols.needsReturned.length === 0 && cols.needsUntouched.length === 0) {
@@ -321,18 +308,11 @@ export function renderKanbanBoard(container, {
         appBody.appendChild(el(
             'div',
             'kanban-col-empty',
-            'Standup shelf cleared. MRs you approve appear here (even after merge) until you click Clear approved.',
+            'Standup shelf cleared. MRs you approve appear here (even after merge) until cleared.',
         ));
     } else {
         for (const mr of cols.approved) {
-            appBody.appendChild(buildKanbanCard(mr, 'approved', {
-                jiraUrl,
-                busy: busyMrIds && busyMrIds.has(mr.id),
-                onApproveMr,
-                onRequestChangesMr,
-                renderPipeline,
-                avatarImage,
-            }));
+            appBody.appendChild(buildKanbanCard(mr, 'approved', cardOpts(mr)));
         }
     }
     colApproved.appendChild(appBody);
@@ -342,11 +322,21 @@ export function renderKanbanBoard(container, {
     container.appendChild(board);
 }
 
+function formatClockMini(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 function buildKanbanCard(mr, variant, {
     jiraUrl,
     busy,
     onApproveMr,
     onRequestChangesMr,
+    onOpenMr,
+    elapsedSec,
+    seenCount,
     renderPipeline,
     avatarImage,
 }) {
@@ -356,6 +346,20 @@ function buildKanbanCard(mr, variant, {
     );
     card.dataset.mrId = String(mr.id);
     card.dataset.variant = variant;
+    card.tabIndex = 0;
+
+    if (onOpenMr) {
+        card.addEventListener('click', (e) => {
+            if (e.target.closest('button, a')) return;
+            onOpenMr(mr);
+        });
+        card.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpenMr(mr);
+            }
+        });
+    }
 
     // Top row: project avatar + Jira + !iid + pipeline
     const top = el('div', 'k-card-top');
@@ -367,16 +371,16 @@ function buildKanbanCard(mr, variant, {
     }
     if (mr.jira_ticket) {
         if (jiraUrl) {
-            const jLink = el('a', 'k-jira-link mono-xs', mr.jira_ticket);
+            const jLink = el('a', 'k-jira-link mono-key', mr.jira_ticket);
             jLink.href = jiraUrl + mr.jira_ticket;
             jLink.target = '_blank';
             jLink.rel = 'noopener noreferrer';
             ids.appendChild(jLink);
         } else {
-            ids.appendChild(el('span', 'k-jira-link mono-xs', mr.jira_ticket));
+            ids.appendChild(el('span', 'k-jira-link mono-key', mr.jira_ticket));
         }
     }
-    ids.appendChild(el('span', 'muted-xs mono-xs', `!${mr.iid}`));
+    ids.appendChild(el('span', 'muted-xs mono-sm', `!${mr.iid}`));
 
     const topRight = el('div', 'k-card-right');
     if (mr.pipeline) {
@@ -384,12 +388,20 @@ function buildKanbanCard(mr, variant, {
     }
     top.append(ids, topRight);
 
-    // Title linking to GitLab MR
+    // Title opens Smooth CR Viewer on normal click (Ctrl/Cmd/middle-click opens GitLab)
     const titleWrap = el('h3', 'k-card-title');
     const titleLink = el('a', 'k-card-title-link', stripJiraPrefix(mr.title, mr.jira_ticket));
     titleLink.href = mr.web_url || '#';
     titleLink.target = '_blank';
     titleLink.rel = 'noopener noreferrer';
+    if (onOpenMr) {
+        titleLink.addEventListener('click', (e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenMr(mr);
+        });
+    }
     titleWrap.appendChild(titleLink);
 
     // Status pills
@@ -404,6 +416,10 @@ function buildKanbanCard(mr, variant, {
     }
     if (mr.state === 'merged') {
         badges.appendChild(el('span', 'status-pill pill-merged', 'Merged'));
+    }
+    if (typeof mr.commits_behind_target === 'number' && mr.commits_behind_target > 0) {
+        const cls = mr.commits_behind_target > 5 ? 'pill-fail' : 'pill-warn';
+        badges.appendChild(el('span', `status-pill ${cls} pill-behind`, `-${mr.commits_behind_target} behind`));
     }
     if (mr.draft) {
         badges.appendChild(el('span', 'status-pill pill-dim', 'Draft'));
@@ -424,20 +440,26 @@ function buildKanbanCard(mr, variant, {
         badges.appendChild(el('span', 'status-pill pill-ok', 'Ready'));
     }
 
-    // Footer: author + changes + age
+    // Footer: author + seen/timer pills + changes + age
     const foot = el('div', 'k-card-foot');
     const authorWrap = el('div', 'k-card-author');
     if (mr.author) {
-        authorWrap.append(avatarImage(mr.author, 'avatar'), el('span', 'muted-xs', mr.author.name));
+        authorWrap.append(avatarImage(mr.author, 'avatar'), el('span', 'muted-sm', mr.author.name));
     }
     const stats = el('div', 'k-card-stats');
+    if (seenCount > 0) {
+        stats.appendChild(el('span', 'pill-seen-progress mono-sm', `${seenCount} seen`));
+    }
+    if (elapsedSec > 0) {
+        stats.appendChild(el('span', 'pill-timer mono-sm', `⏸ ${formatClockMini(elapsedSec)}`));
+    }
     if (mr.additions != null || mr.deletions != null) {
         stats.append(
-            el('span', 'changes-add mono-xs', `+${mr.additions ?? 0}`),
-            el('span', 'changes-del mono-xs', `-${mr.deletions ?? 0}`),
+            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
         );
     }
-    stats.appendChild(el('span', 'muted-xs mono-xs', formatCompactDuration(mr.age_seconds)));
+    stats.appendChild(el('span', 'muted-xs mono-sm', formatCompactDuration(mr.age_seconds)));
     foot.append(authorWrap, stats);
 
     card.append(top, titleWrap);

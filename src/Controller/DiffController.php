@@ -1,0 +1,128 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\ReadModel\DatasetRepository;
+use App\ReadModel\KanbanClassifier;
+use App\Review\Domain\MergeRequest\MergeRequestRepository;
+use App\Review\Infrastructure\Git\GitDiffParser;
+use App\Review\Infrastructure\Git\GitMirrorService;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Routing\Attribute\Route;
+use Throwable;
+
+use function array_filter;
+use function array_map;
+use function array_values;
+use function explode;
+use function is_string;
+use function max;
+use function trim;
+
+/**
+ * Local bare-Git mirror diff endpoint for the Smooth CR Viewer.
+ *
+ * `GET /api/mrs/{id}/diff?mode=commits|squashed&offset=0&limit=3&test_patterns=...`
+ */
+final class DiffController
+{
+    public function __construct(
+        private readonly MergeRequestRepository $mergeRequests,
+        private readonly DatasetRepository $datasetRepository,
+        private readonly GitMirrorService $gitMirror,
+        private readonly KanbanClassifier $kanbanClassifier = new KanbanClassifier(),
+    ) {
+    }
+
+    #[Route('/api/mrs/{id}/diff', name: 'api_mr_diff', methods: ['GET'], requirements: ['id' => '\d+'])]
+    public function diff(int $id, Request $request): JsonResponse
+    {
+        $mr = $this->mergeRequests->findById($id);
+        if ($mr === null) {
+            return new JsonResponse(['error' => 'Merge request not found.'], 404);
+        }
+
+        $projectId = (int) $mr['project_id'];
+        $projects = $this->datasetRepository->projectInfos();
+        $project = $projects[$projectId] ?? null;
+        $projectPath = $project !== null ? $project['path_with_namespace'] : '';
+
+        $dataset = $this->datasetRepository->load();
+        $headSha = $this->kanbanClassifier->headShaFor($mr, $dataset);
+        if ($headSha === null || $headSha === '') {
+            return new JsonResponse(['error' => 'Merge request head commit SHA is not cached yet.'], 422);
+        }
+
+        $targetBranch = is_string($mr['target_branch'] ?? null) && trim($mr['target_branch']) !== ''
+            ? trim($mr['target_branch'])
+            : 'master';
+
+        $mode = $request->query->get('mode') === 'squashed' ? 'squashed' : 'commits';
+        $offset = max(0, (int) $request->query->get('offset', '0'));
+        $limit = max(0, (int) $request->query->get('limit', '0'));
+        $refresh = $request->query->get('refresh') === '1';
+
+        $patternsParam = $request->query->get('test_patterns');
+        $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS;
+        if (is_string($patternsParam) && trim($patternsParam) !== '') {
+            $parsed = array_values(array_filter(
+                array_map(static fn (string $p): string => trim($p), explode(',', $patternsParam)),
+                static fn (string $p): bool => $p !== '',
+            ));
+            if ($parsed !== []) {
+                $testPatterns = $parsed;
+            }
+        }
+
+        try {
+            if (!$this->gitMirror->hasMirror($projectId) || $refresh) {
+                if ($projectPath === '') {
+                    return new JsonResponse(['error' => 'Project path unavailable for Git mirror clone.'], 422);
+                }
+                $this->gitMirror->ensureMirrored($projectId, $projectPath, true);
+            }
+
+            try {
+                $diff = $this->gitMirror->extractDiff(
+                    $projectId,
+                    $headSha,
+                    $targetBranch,
+                    $mode,
+                    $offset,
+                    $limit,
+                    $testPatterns,
+                );
+            } catch (Throwable) {
+                // Commit might be newer than the mirror; fetch once and retry.
+                if ($projectPath !== '') {
+                    $this->gitMirror->ensureMirrored($projectId, $projectPath, true);
+                }
+                $diff = $this->gitMirror->extractDiff(
+                    $projectId,
+                    $headSha,
+                    $targetBranch,
+                    $mode,
+                    $offset,
+                    $limit,
+                    $testPatterns,
+                );
+            }
+        } catch (Throwable $e) {
+            return new JsonResponse([
+                'error' => GitMirrorService::redactSecrets($e->getMessage()),
+            ], 502);
+        }
+
+        $commitsBehind = $this->gitMirror->commitsBehindTarget($projectId, $headSha, $targetBranch);
+
+        return new JsonResponse([
+            'mr_id' => $id,
+            'project_id' => $projectId,
+            'commits_behind_target' => $commitsBehind,
+            ...$diff,
+        ]);
+    }
+}

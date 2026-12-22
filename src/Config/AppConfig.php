@@ -29,6 +29,12 @@ final readonly class AppConfig
         public string $slackChannel,
         public string $appUrl,
         public string $projectRoot,
+        public string $gitReposDir = '/var/lib/cr-dashboard/repos',
     ) {
+    }
+
+    public function gitReposDir(): string
+    {
+        return $this->gitReposDir !== '' ? $this->gitReposDir : '/var/lib/cr-dashboard/repos';
     }
 }

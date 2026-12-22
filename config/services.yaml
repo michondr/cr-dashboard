@@ -42,6 +42,10 @@ services:
 
     App\Review\Application\Schedule\ScheduledJobRunnerInterface: '@App\Review\Application\Schedule\SymfonyScheduledJobRunner'
 
+    App\Review\Infrastructure\Git\GitCommandRunnerInterface: '@App\Review\Infrastructure\Git\ProcessGitCommandRunner'
+
+    App\Review\Infrastructure\Toggl\TogglClientInterface: '@App\Review\Infrastructure\Toggl\HttpTogglClient'
+
     App\Config\SecretCipher:
         arguments:
             $appSecret: '%env(APP_SECRET)%'
@@ -61,3 +65,4 @@ services:
             $slackChannel: '%env(SLACK_CHANNEL)%'
             $appUrl: '%env(APP_URL)%'
             $projectRoot: '%kernel.project_dir%'
+            $gitReposDir: '%env(default::GIT_REPOS_DIR)%'

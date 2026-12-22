@@ -28,8 +28,9 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url,
-                merge_status, has_conflicts, labels, head_sha
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                merge_status, has_conflicts, labels, head_sha,
+                target_branch, source_branch, commits_behind_target
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 iid = excluded.iid, project_id = excluded.project_id,
                 title = excluded.title, description = excluded.description,
@@ -39,7 +40,13 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 updated_at = excluded.updated_at, web_url = excluded.web_url,
                 merge_status = excluded.merge_status,
                 has_conflicts = excluded.has_conflicts, labels = excluded.labels,
-                head_sha = COALESCE(excluded.head_sha, merge_requests.head_sha)',
+                head_sha = COALESCE(excluded.head_sha, merge_requests.head_sha),
+                target_branch = COALESCE(excluded.target_branch, merge_requests.target_branch),
+                source_branch = COALESCE(excluded.source_branch, merge_requests.source_branch),
+                commits_behind_target = COALESCE(
+                    excluded.commits_behind_target,
+                    merge_requests.commits_behind_target
+                )',
             [
                 (int) ($mr['id'] ?? 0),
                 (int) ($mr['iid'] ?? 0),
@@ -58,6 +65,9 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 (int) ($mr['has_conflicts'] ?? 0),
                 (string) ($mr['labels'] ?? '[]'),
                 $mr['head_sha'] ?? null,
+                $mr['target_branch'] ?? null,
+                $mr['source_branch'] ?? null,
+                ($mr['commits_behind_target'] ?? null) === null ? null : (int) $mr['commits_behind_target'],
             ],
         );
     }

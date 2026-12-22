@@ -181,6 +181,43 @@ final class Phase3ApiTest extends TestCase
             ): array {
                 return $this->requestChangesResponse;
             }
+
+            public function fetchMergeRequestDiscussions(
+                int $projectId,
+                int $iid,
+                null|string $personalToken = null,
+            ): array {
+                return ['status' => 200, 'body' => '[]', 'seconds' => 0.01];
+            }
+
+            public function createInlineDiscussion(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                array $payload,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function replyToDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function resolveDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                bool $resolved,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
         };
 
         $controller = $this->createReviewActionController($fakeActionClient);

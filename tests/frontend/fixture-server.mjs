@@ -53,6 +53,9 @@ const PHASE3_EXTRA_MRS = [
         ready: false,
         labels: ['security'],
         head_sha: 'sha211_v1',
+        target_branch: 'master',
+        source_branch: 'feat/webhook-hmac',
+        commits_behind_target: 4,
     },
     {
         id: 212,
@@ -83,6 +86,9 @@ const PHASE3_EXTRA_MRS = [
         ready: false,
         labels: ['wip'],
         head_sha: 'sha212_v1',
+        target_branch: 'master',
+        source_branch: 'wip/async-exports',
+        commits_behind_target: 0,
     },
     {
         id: 213,
@@ -116,6 +122,9 @@ const PHASE3_EXTRA_MRS = [
         ready: true,
         labels: ['infra'],
         head_sha: 'sha213_final',
+        target_branch: 'master',
+        source_branch: 'infra/pgbouncer',
+        commits_behind_target: 0,
     },
 ];
 
@@ -124,13 +133,206 @@ let fixture = null;
 let reviewSignals = new Map();
 // Per-user standup clear state: userId -> { cleared_at, cleared_mr_ids: Set<number> }
 let standupClears = new Map();
+// Phase 4 interactive fixture state (discussions, checkpoints, coverage overrides, toggl entries)
+let mrDiscussions = new Map();
+let mrCheckpoints = new Map();
+let coverageOverrides = new Map();
+let loggedTogglEntries = [];
+
+function buildFixtureCommitsForMr(mr) {
+    const id = mr.id;
+    const sha1 = `c${id}a1100`;
+    const sha2 = mr.head_sha || `c${id}b2200`;
+    return [
+        {
+            index: 0,
+            sha: sha1,
+            short_sha: sha1.slice(0, 7),
+            title: `feat(${mr.jira_ticket || `!${mr.iid}`}): implement core service handler`,
+            author_name: mr.author?.name || 'Author',
+            author_email: 'dev@example.test',
+            committed_at: '2026-11-24T10:15:00+00:00',
+            additions: 14,
+            deletions: 3,
+            files: [
+                {
+                    path: 'src/Service/ReviewHandler.php',
+                    old_path: 'src/Service/ReviewHandler.php',
+                    status: 'modified',
+                    blob_sha: `blob_${id}_handler_v1`,
+                    is_test: false,
+                    additions: 9,
+                    deletions: 3,
+                    binary: false,
+                    hunks: [
+                        {
+                            header: '@@ -18,7 +18,13 @@ final class ReviewHandler',
+                            old_start: 18,
+                            new_start: 18,
+                            lines: [
+                                { type: 'ctx', old_no: 18, new_no: 18, text: '    public function handle(array $payload): array' },
+                                { type: 'ctx', old_no: 19, new_no: 19, text: '    {' },
+                                { type: 'del', old_no: 20, new_no: null, text: '        $retries = 1;' },
+                                { type: 'del', old_no: 21, new_no: null, text: '        return $this->dispatch($payload, $retries);' },
+                                { type: 'add', old_no: null, new_no: 20, text: '        $retries = max(1, (int) ($payload[\'retries\'] ?? 3));' },
+                                { type: 'add', old_no: null, new_no: 21, text: '        if ($retries > 10) {' },
+                                { type: 'add', old_no: null, new_no: 22, text: '            throw new \\InvalidArgumentException(\'Too many retries\');' },
+                                { type: 'add', old_no: null, new_no: 23, text: '        }' },
+                                { type: 'add', old_no: null, new_no: 24, text: '        return $this->dispatch($payload, $retries);' },
+                                { type: 'ctx', old_no: 22, new_no: 25, text: '    }' },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    path: 'tests/Unit/ReviewHandlerTest.php',
+                    old_path: 'tests/Unit/ReviewHandlerTest.php',
+                    status: 'modified',
+                    blob_sha: `blob_${id}_test_v1`,
+                    is_test: true,
+                    additions: 5,
+                    deletions: 0,
+                    binary: false,
+                    hunks: [
+                        {
+                            header: '@@ -10,4 +10,9 @@ final class ReviewHandlerTest extends TestCase',
+                            old_start: 10,
+                            new_start: 10,
+                            lines: [
+                                { type: 'ctx', old_no: 10, new_no: 10, text: '    public function testRetryBounds(): void' },
+                                { type: 'add', old_no: null, new_no: 11, text: '    {' },
+                                { type: 'add', old_no: null, new_no: 12, text: '        $res = $this->handler->handle([\'retries\' => 3]);' },
+                                { type: 'add', old_no: null, new_no: 13, text: '        self::assertTrue($res[\'ok\']);' },
+                                { type: 'add', old_no: null, new_no: 14, text: '    }' },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+        {
+            index: 1,
+            sha: sha2,
+            short_sha: sha2.slice(0, 7),
+            title: 'fix: handle edge-case timeout & add regression test',
+            author_name: mr.author?.name || 'Author',
+            author_email: 'dev@example.test',
+            committed_at: '2026-11-24T12:40:00+00:00',
+            additions: 8,
+            deletions: 1,
+            files: [
+                {
+                    path: 'src/Service/TimeoutGuard.php',
+                    old_path: null,
+                    status: 'added',
+                    blob_sha: `blob_${id}_guard_v2`,
+                    is_test: false,
+                    additions: 5,
+                    deletions: 0,
+                    binary: false,
+                    hunks: [
+                        {
+                            header: '@@ -0,0 +1,5 @@',
+                            old_start: 0,
+                            new_start: 1,
+                            lines: [
+                                { type: 'add', old_no: null, new_no: 1, text: '<?php' },
+                                { type: 'add', old_no: null, new_no: 2, text: 'final class TimeoutGuard {' },
+                                { type: 'add', old_no: null, new_no: 3, text: '    public static function clamp(int $ms): int { return max(50, min(30000, $ms)); }' },
+                                { type: 'add', old_no: null, new_no: 4, text: '}' },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    path: 'tests/Unit/TimeoutGuardTest.php',
+                    old_path: null,
+                    status: 'added',
+                    blob_sha: `blob_${id}_guardtest_v2`,
+                    is_test: true,
+                    additions: 3,
+                    deletions: 0,
+                    binary: false,
+                    hunks: [
+                        {
+                            header: '@@ -0,0 +1,3 @@',
+                            old_start: 0,
+                            new_start: 1,
+                            lines: [
+                                { type: 'add', old_no: null, new_no: 1, text: '// Verify timeout bounds' },
+                                { type: 'add', old_no: null, new_no: 2, text: 'self::assertSame(50, TimeoutGuard::clamp(1));' },
+                                { type: 'add', old_no: null, new_no: 3, text: 'self::assertSame(30000, TimeoutGuard::clamp(999999));' },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    ];
+}
+
+function resetPhase4State() {
+    mrDiscussions = new Map();
+    mrCheckpoints = new Map();
+    coverageOverrides = new Map();
+    loggedTogglEntries = [];
+
+    // Pre-seed one realistic inline discussion on MR 201 and MR 207
+    for (const mrId of [201, 204, 207]) {
+        mrDiscussions.set(mrId, [
+            {
+                id: `disc_${mrId}_1`,
+                file_path: 'src/Service/ReviewHandler.php',
+                old_path: 'src/Service/ReviewHandler.php',
+                old_line: null,
+                new_line: 21,
+                line_no: 21,
+                head_sha: `c${mrId}a1100`,
+                base_sha: 'base0000',
+                start_sha: 'base0000',
+                resolvable: true,
+                resolved: false,
+                notes: [
+                    {
+                        id: `note_${mrId}_1`,
+                        body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
+                        created_at: '2026-11-24T13:10:00+00:00',
+                        author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                    },
+                ],
+            },
+        ]);
+    }
+}
 
 function resetPhase3State() {
     fixture = clone(baseFixture);
-    // Keep open + merged MRs in allMrs, with head_sha filled
+    // Keep open + merged MRs in allMrs, with head_sha & commits_behind_target filled
+    const behindDefaults = {
+        201: 0,
+        202: 2,
+        203: 0,
+        204: 3,
+        205: null,
+        206: 1,
+        207: 8,
+        208: 0,
+        209: 5,
+    };
     for (const mr of fixture.mrs) {
         if (!mr.head_sha) {
             mr.head_sha = `sha${mr.id}_v1`;
+        }
+        if (!mr.target_branch) {
+            mr.target_branch = 'master';
+        }
+        if (!mr.source_branch) {
+            mr.source_branch = `feat/mr-${mr.id}`;
+        }
+        if (mr.commits_behind_target === undefined) {
+            mr.commits_behind_target = Object.prototype.hasOwnProperty.call(behindDefaults, mr.id)
+                ? behindDefaults[mr.id]
+                : 0;
         }
     }
     for (const extra of PHASE3_EXTRA_MRS) {
@@ -138,23 +340,13 @@ function resetPhase3State() {
     }
 
     reviewSignals = new Map();
-    // User 2 (John Roe):
-    // - MR 207: Returned after changes (+2 commits after request changes)
-    // - MR 211: Rejected (waiting for author fixes)
-    // - MR 204: Approved by John Roe with 1 open discussion -> Approved (Standup) wins!
-    // - MR 213: Merged MR approved by John Roe -> retained in Approved (Standup) until Clear!
-    // - MR 205: Untouched open MR
-    // - MR 212: Untouched Draft MR (tests Show/Hide Drafts toggle)
     reviewSignals.set('207:2', { requestedChanges: true, returned: true, newCommits: 2 });
     reviewSignals.set('211:2', { requestedChanges: true, returned: false, newCommits: 0 });
-    // User 1 (Jane Doe):
-    // - MR 207: Returned after changes (+1 commit)
-    // - MR 208: Rejected (waiting for fixes)
-    // - MR 204: Approved with open discussion -> Approved (Standup)
     reviewSignals.set('207:1', { requestedChanges: true, returned: true, newCommits: 1 });
     reviewSignals.set('208:1', { requestedChanges: true, returned: false, newCommits: 0 });
 
     standupClears = new Map();
+    resetPhase4State();
 }
 
 resetPhase3State();
@@ -557,6 +749,338 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    const diffMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/diff$/);
+    if (diffMatch && req.method === 'GET') {
+        const mrId = Number(diffMatch[1]);
+        const mr = fixture.mrs.find((m) => m.id === mrId);
+        if (!mr) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'MR not found' }));
+            return;
+        }
+        const mode = url.searchParams.get('mode') === 'squashed' ? 'squashed' : 'commits';
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || '0'));
+        const limit = Math.max(0, Number(url.searchParams.get('limit') || '0'));
+        const commits = buildFixtureCommitsForMr(mr);
+
+        if (mode === 'squashed') {
+            const allFiles = [];
+            for (const c of commits) {
+                for (const f of c.files) allFiles.push(f);
+            }
+            const prod = allFiles.filter((f) => !f.is_test);
+            const tests = allFiles.filter((f) => f.is_test);
+            const ordered = [...prod, ...tests];
+            const effLimit = limit > 0 ? limit : ordered.length;
+            const sliced = limit > 0 ? ordered.slice(offset, offset + effLimit) : ordered;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                mr_id: mrId,
+                project_id: mr.project?.id || 1,
+                commits_behind_target: mr.commits_behind_target ?? 0,
+                mode: 'squashed',
+                head_sha: mr.head_sha,
+                base_sha: 'base0000',
+                target_branch: mr.target_branch || 'master',
+                total_blocks: ordered.length,
+                offset,
+                limit: effLimit,
+                has_more: offset + sliced.length < ordered.length,
+                commits: [],
+                files: sliced,
+            }));
+            return;
+        }
+
+        const effLimit = limit > 0 ? limit : commits.length;
+        const sliced = limit > 0 ? commits.slice(offset, offset + effLimit) : commits;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            mr_id: mrId,
+            project_id: mr.project?.id || 1,
+            commits_behind_target: mr.commits_behind_target ?? 0,
+            mode: 'commits',
+            head_sha: mr.head_sha,
+            base_sha: 'base0000',
+            target_branch: mr.target_branch || 'master',
+            total_blocks: commits.length,
+            offset,
+            limit: effLimit,
+            has_more: offset + sliced.length < commits.length,
+            commits: sliced,
+            files: [],
+        }));
+        return;
+    }
+
+    const coverageMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/coverage$/);
+    if (coverageMatch && req.method === 'GET') {
+        const mrId = Number(coverageMatch[1]);
+        const mr = fixture.mrs.find((m) => m.id === mrId);
+        if (!mr) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'MR not found' }));
+            return;
+        }
+        if (coverageOverrides.has(mrId)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(coverageOverrides.get(mrId)));
+            return;
+        }
+        // MR 204 intentionally lacks Cobertura artifact to showcase the mandatory warning banner
+        if (mrId === 204) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                available: false,
+                commit_sha: mr.head_sha,
+                pipeline_id: 98412,
+                reason: 'No Cobertura XML artifact was found in the latest pipeline (#98412).',
+                files: {},
+                cached: false,
+                vpn_down: false,
+            }));
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            available: true,
+            commit_sha: mr.head_sha,
+            pipeline_id: 98410,
+            reason: null,
+            files: {
+                'src/Service/ReviewHandler.php': {
+                    lines: { 20: 4, 21: 4, 22: 0, 24: 4 },
+                    covered: 3,
+                    uncovered: 1,
+                },
+                'src/Service/TimeoutGuard.php': {
+                    lines: { 3: 6 },
+                    covered: 1,
+                    uncovered: 0,
+                },
+            },
+            cached: false,
+            vpn_down: false,
+        }));
+        return;
+    }
+
+    const discListMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/discussions$/);
+    if (discListMatch && req.method === 'GET') {
+        const mrId = Number(discListMatch[1]);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            mr_id: mrId,
+            discussions: mrDiscussions.get(mrId) || [],
+        }));
+        return;
+    }
+
+    if (discListMatch && req.method === 'POST') {
+        const mrId = Number(discListMatch[1]);
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        if (!pat) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, auth_error: true, error: 'Personal GitLab PAT required.' }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const created = {
+                id: `disc_${mrId}_${Date.now()}`,
+                file_path: input.file_path || null,
+                old_path: input.old_path || input.file_path || null,
+                old_line: input.old_line ?? null,
+                new_line: input.new_line ?? input.line_no ?? null,
+                line_no: input.new_line ?? input.old_line ?? input.line_no ?? null,
+                head_sha: input.head_sha || null,
+                base_sha: input.base_sha || null,
+                start_sha: input.start_sha || null,
+                resolvable: true,
+                resolved: false,
+                notes: [
+                    {
+                        id: `note_${Date.now()}`,
+                        body: input.body || '',
+                        created_at: new Date().toISOString(),
+                        author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                    },
+                ],
+            };
+            const list = mrDiscussions.get(mrId) || [];
+            list.push(created);
+            mrDiscussions.set(mrId, list);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, discussion: created }));
+        });
+        return;
+    }
+
+    const discReplyMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/discussions\/([A-Za-z0-9_-]+)\/notes$/);
+    if (discReplyMatch && req.method === 'POST') {
+        const mrId = Number(discReplyMatch[1]);
+        const discId = discReplyMatch[2];
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        if (!pat) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, auth_error: true, error: 'Personal GitLab PAT required.' }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const list = mrDiscussions.get(mrId) || [];
+            const disc = list.find((d) => d.id === discId);
+            if (!disc) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'Discussion not found' }));
+                return;
+            }
+            const note = {
+                id: `note_${Date.now()}`,
+                body: input.body || '',
+                created_at: new Date().toISOString(),
+                author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+            };
+            disc.notes.push(note);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, discussion_id: discId, note }));
+        });
+        return;
+    }
+
+    const discResolveMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/discussions\/([A-Za-z0-9_-]+)$/);
+    if (discResolveMatch && req.method === 'PATCH') {
+        const mrId = Number(discResolveMatch[1]);
+        const discId = discResolveMatch[2];
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        if (!pat) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, auth_error: true, error: 'Personal GitLab PAT required.' }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const list = mrDiscussions.get(mrId) || [];
+            const disc = list.find((d) => d.id === discId);
+            if (!disc) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'Discussion not found' }));
+                return;
+            }
+            disc.resolved = Boolean(input.resolved);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, id: discId, resolved: disc.resolved }));
+        });
+        return;
+    }
+
+    const cpMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/checkpoint$/);
+    if (cpMatch && (req.method === 'GET' || req.method === 'PUT')) {
+        const mrId = Number(cpMatch[1]);
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        if (!pat) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: false,
+                fallback: 'localStorage',
+                auth_error: true,
+                error: 'Personal GitLab PAT not configured — review checkpoints will fall back to localStorage.',
+            }));
+            return;
+        }
+        const uid = pat.toLowerCase().includes('jane') ? 1 : 2;
+        const cpKey = `${uid}:${mrId}`;
+        if (req.method === 'GET') {
+            const saved = mrCheckpoints.get(cpKey) || null;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: true,
+                exists: Boolean(saved),
+                checkpoint: saved || {
+                    mr_id: mrId,
+                    gitlab_user_id: uid,
+                    head_sha: null,
+                    last_commit_sha: null,
+                    last_file_path: null,
+                    scroll_offset: 0,
+                    seen_files: {},
+                    invalidated_files: [],
+                    updated_at: null,
+                },
+            }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const prev = mrCheckpoints.get(cpKey) || {};
+            const next = {
+                mr_id: mrId,
+                gitlab_user_id: uid,
+                head_sha: input.head_sha ?? prev.head_sha ?? null,
+                last_commit_sha: input.last_commit_sha ?? prev.last_commit_sha ?? null,
+                last_file_path: input.last_file_path ?? prev.last_file_path ?? null,
+                scroll_offset: Number(input.scroll_offset ?? prev.scroll_offset ?? 0),
+                seen_files: input.seen_files ?? prev.seen_files ?? {},
+                invalidated_files: [],
+                updated_at: new Date().toISOString(),
+            };
+            mrCheckpoints.set(cpKey, next);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, checkpoint: next }));
+        });
+        return;
+    }
+
+    if (url.pathname === '/api/toggl/workspaces' && req.method === 'GET') {
+        const token = String(req.headers['x-toggl-token'] || '').trim();
+        if (!token) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Toggl API token required.' }));
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, workspaces: [{ id: 1, name: 'Engineering Workspace' }] }));
+        return;
+    }
+
+    if (url.pathname === '/api/toggl/time-entries' && req.method === 'POST') {
+        const token = String(req.headers['x-toggl-token'] || '').trim();
+        if (!token) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Toggl API token required via X-Toggl-Token header.' }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const mins = input.duration_minutes > 0
+                ? Number(input.duration_minutes)
+                : Math.max(15, Math.ceil(Math.max(1, Number(input.elapsed_seconds) || 0) / 60));
+            const entry = {
+                id: 9000 + loggedTogglEntries.length + 1,
+                workspace_id: Number(input.workspace_id || 1),
+                description: input.description || '',
+                project_name: input.project_name || '',
+                duration: mins * 60,
+                tags: input.tags || [],
+            };
+            loggedTogglEntries.push(entry);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: true,
+                duration_minutes: mins,
+                duration_seconds: mins * 60,
+                entry,
+            }));
+        });
+        return;
+    }
+
+    if (url.pathname === '/__test/toggl' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ entries: loggedTogglEntries }));
+        return;
+    }
+
     const mrMatch = url.pathname.match(/^\/api\/mr\/(\d+)$/);
     if (mrMatch && req.method === 'GET') {
         let mr = fixture.mrs.find((candidate) => String(candidate.id) === mrMatch[1] && candidate.state === 'opened') || null;
@@ -769,6 +1293,10 @@ const server = http.createServer((req, res) => {
             if (patch.health) healthState = { ...healthState, ...patch.health };
             if (patch.resetColRequests) colRequests = [];
             if (patch.resetPhase3) resetPhase3State();
+            if (patch.resetPhase4) resetPhase4State();
+            if (patch.coverageOverride) {
+                coverageOverrides.set(Number(patch.coverageOverride.mrId), patch.coverageOverride.payload);
+            }
             res.writeHead(204);
             res.end();
         });

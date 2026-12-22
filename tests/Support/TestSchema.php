@@ -13,6 +13,7 @@ use DoctrineMigrations\Version20260820000001;
 use DoctrineMigrations\Version20260820000002;
 use DoctrineMigrations\Version20261222000001;
 use DoctrineMigrations\Version20261222000002;
+use DoctrineMigrations\Version20261222000003;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -45,6 +46,10 @@ final class TestSchema
         $phase3 = new Version20261222000002($connection, new NullLogger());
         $phase3->up(new Schema());
         self::executeQueries($connection, $phase3);
+
+        $phase4 = new Version20261222000003($connection, new NullLogger());
+        $phase4->up(new Schema());
+        self::executeQueries($connection, $phase4);
 
         $connection->close();
     }

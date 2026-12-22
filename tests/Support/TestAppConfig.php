@@ -30,7 +30,8 @@ final class TestAppConfig
          *   slackToken: string,
          *   slackChannel: string,
          *   appUrl: string,
-         *   projectRoot: string
+         *   projectRoot: string,
+         *   gitReposDir: string
          * } $arguments
          */
 
@@ -59,6 +60,7 @@ final class TestAppConfig
                 'slackChannel' => '',
                 'appUrl' => '',
                 'projectRoot' => dirname(__DIR__, 2),
+                'gitReposDir' => '/tmp/cr-dashboard-test-repos',
             ],
             $overrides,
         );

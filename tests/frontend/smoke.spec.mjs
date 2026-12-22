@@ -915,7 +915,8 @@ test('Phase 3: Collapsible & pointer-resizable right sidebar persists and keeps 
     };
 
     await expect(sidebar).toBeVisible();
-    await expect(toggle).toHaveText('Hide sidebar');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(toggle).toHaveClass(/is-active/);
     await assertTableSnaps100();
 
     // Pointer-drag resizer left to widen sidebar from ~390px to ~520px
@@ -941,7 +942,7 @@ test('Phase 3: Collapsible & pointer-resizable right sidebar persists and keeps 
     // Collapsing hides sidebar & snaps MR table to full 100% viewport width
     await toggle.click();
     await expect(sidebar).toBeHidden();
-    await expect(toggle).toHaveText('Show sidebar');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     const fullTableW = await page.locator('#table-surface').evaluate((el) => el.getBoundingClientRect().width);
     expect(fullTableW).toBeGreaterThan(1400);
     await assertTableSnaps100();
@@ -950,12 +951,12 @@ test('Phase 3: Collapsible & pointer-resizable right sidebar persists and keeps 
     await page.reload();
     await page.waitForSelector('#mr-list > .mr-row');
     await expect(sidebar).toBeHidden();
-    await expect(toggle).toHaveText('Show sidebar');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
 
     // Re-expanding restores sidebar and keeps table snapped to 100%
     await toggle.click();
     await expect(sidebar).toBeVisible();
-    await expect(toggle).toHaveText('Hide sidebar');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await assertTableSnaps100();
 });
 
@@ -1232,4 +1233,171 @@ test('Phase 2: Setup Wizard auto-opens only when unconfigured, and VPN-down popu
     await expect(page.locator('#vpn-modal')).toBeHidden();
     await expect(page.locator('#system-banner-slot')).toBeVisible();
     await expect(page.locator('#system-banner-slot')).toContainText('HTTP 401');
+});
+
+test('Phase 4: Commits-behind-master column renders On master, -N behind, and unknown states in Table & Kanban', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    await expect(page.locator('#mr-header .col-behind')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="201"] .col-behind .pill-ok')).toHaveText('On master');
+    await expect(page.locator('.mr-row[data-mr-id="204"] .col-behind .pill-warn')).toHaveText('-3 behind');
+    await expect(page.locator('.mr-row[data-mr-id="207"] .col-behind .pill-fail')).toHaveText('-8 behind');
+    await expect(page.locator('.mr-row[data-mr-id="205"] .col-behind')).toContainText('—');
+
+    // Kanban cards show compact -N behind pill when > 0
+    await page.goto('/?user=2');
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('.k-card[data-mr-id="211"] .pill-behind')).toHaveText('-4 behind');
+    await expect(page.locator('.k-card[data-mr-id="207"] .pill-behind')).toHaveText('-8 behind');
+});
+
+test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage warning, minimap, vim, discussions, checkpoints & Toggl)', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    // 1. Click MR 201 to open Smooth CR Viewer (no PAT set -> explicit localStorage fallback banner!)
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    const overlay = page.locator('#cr-viewer-overlay');
+    await expect(overlay).toBeVisible();
+
+    // Generous 18px right padding on Back to board button
+    const backPadRight = await page.locator('#btn-cr-back').evaluate((el) => getComputedStyle(el).paddingRight);
+    expect(backPadRight).toBe('18px');
+
+    // Progressive diff streaming reaches 100% cached, with commit boundaries & TESTS START separators
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached');
+    expect(await page.locator('.cr-commit-boundary').count()).toBe(2);
+    expect(await page.locator('.cr-test-separator').count()).toBe(2);
+
+    // Production file has Cobertura coverage gutter; no missing-coverage warning on MR 201
+    await expect(page.locator('#cr-coverage-warning')).toHaveCount(0);
+    expect(await page.locator('.diff-cov.cov-covered').count()).toBeGreaterThanOrEqual(1);
+    expect(await page.locator('.diff-cov.cov-uncovered').count()).toBeGreaterThanOrEqual(1);
+
+    // Explicit localStorage fallback banner visible when no personal PAT is configured
+    await expect(page.locator('#cr-checkpoint-fallback-banner')).toBeVisible();
+    await expect(page.locator('#cr-cp-status')).toContainText('Saved to localStorage');
+
+    // Auto-save Seen flag on first file -> persists across close & reopen
+    const firstSeenCb = page.locator('.cr-file-card').first().locator('.seen-checkbox-input');
+    await firstSeenCb.check();
+    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
+
+    // Switch Unified -> Side-by-side & verify aligned split rows
+    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    expect(await page.locator('.diff-split-row').count()).toBeGreaterThan(0);
+
+    // Switch Commit-by-commit -> Squashed -> back to Commit-by-commit
+    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
+    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await expect(page.locator('.cr-commit-boundary')).toHaveCount(2);
+
+    // Sublime minimap: Right -> Left -> Hidden -> Right (stays interactive after 100% cache!)
+    await expect(page.locator('#cr-minimap')).toHaveClass(/is-right/);
+    await page.locator('#cr-minimap-select').selectOption('left');
+    await expect(page.locator('#cr-minimap')).toHaveClass(/is-left/);
+    await page.locator('#cr-minimap-select').selectOption('hidden');
+    await expect(page.locator('#cr-minimap')).toHaveCount(0);
+    await page.locator('#cr-minimap-select').selectOption('right');
+    await expect(page.locator('#cr-minimap')).toBeVisible();
+
+    // Vim shortcuts: '?' toggles help overlay, 'j' scrolls, 'Escape' closes help
+    await page.keyboard.press('?');
+    await expect(page.locator('#vim-help-popover')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#vim-help-popover')).toBeHidden();
+
+    // Wait until Toggl timer ticks above 00:00 on MR 201, then close & open MR 204
+    await expect(page.locator('#cr-toggl-clock')).not.toHaveText('00:00', { timeout: 3000 });
+    await page.locator('#btn-cr-back').click();
+    await expect(overlay).toBeHidden();
+
+    // 2. Open MR 204 -> verifies mandatory non-blocking missing-coverage warning banner!
+    await page.locator('.mr-row[data-mr-id="204"] .col-title a').click();
+    await expect(overlay).toBeVisible();
+    await expect(page.locator('#cr-coverage-warning')).toBeVisible();
+    await expect(page.locator('#cr-coverage-warning')).toContainText('No Cobertura XML artifact');
+    await page.locator('#btn-cr-back').click();
+
+    // 3. Configure personal PAT + Toggl token, reopen MR 201 -> verifies Seen persisted,
+    //    Toggl auto-resumed, server checkpoint syncs (no fallback banner), inline discussions work,
+    //    and Approve opens editable Toggl template modal with 15-min minimum rounding!
+    await page.evaluate(() => {
+        window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
+        window.localStorage.setItem('cr-dashboard-toggl-v2', JSON.stringify({
+            token: 'tgl-test-token',
+            workspace: '1',
+            defaultProject: 'cr',
+            defaultTags: 'code-review',
+            templates: [
+                { id: 'tpl-cr', name: 'CR — Issue ID only', project: 'cr', description: '{jira}', tags: 'code-review' },
+                { id: 'tpl-feature', name: 'Feature — Detailed', project: 'feature', description: '{jira} — {mr_title}', tags: 'feature' },
+            ],
+        }));
+    });
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(overlay).toBeVisible();
+    await expect(page.locator('#cr-checkpoint-fallback-banner')).toHaveCount(0);
+    // Side-by-side persisted from earlier toggle!
+    await expect(page.locator('#cr-diff-layout-switch [data-layout="split"]')).toHaveClass(/active/);
+    // First file remained Seen!
+    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
+    // Uncheck first file so we can interact with its inline discussion
+    await page.locator('.cr-file-card').first().locator('.seen-checkbox-input').uncheck();
+    await expect(page.locator('.inline-disc')).toHaveCount(1);
+
+    // Reply to inline discussion & resolve it
+    await page.locator('.inline-reply-form input').fill('Great catch — extracted to RuntimeConfig.');
+    await page.locator('.inline-reply-form button[type="submit"]').click();
+    await expect(page.locator('.inline-note-body', { hasText: 'extracted to RuntimeConfig' })).toBeVisible();
+
+    await page.locator('.disc-resolve-btn').click();
+    await expect(page.locator('.inline-disc')).toHaveClass(/is-resolved/);
+
+    // Start a brand-new inline discussion thread on a diff line in Side-by-side layout
+    const firstCommentBtn = page.locator('.diff-split-right .diff-comment-trigger').first();
+    await firstCommentBtn.click({ force: true });
+    await expect(page.locator('.inline-composer')).toBeVisible();
+    await page.locator('.inline-composer textarea').fill('New inline note from side-by-side view');
+    await page.locator('.inline-composer button[type="submit"]').click();
+    await expect(page.locator('.inline-note-body', { hasText: 'New inline note from side-by-side view' })).toBeVisible();
+
+    // Click Approve -> opens editable pre-filled Toggl log modal with 15 min minimum rounding
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await expect(page.locator('#toggl-minutes-input')).toHaveValue('15');
+    await expect(page.locator('#toggl-desc-input')).toHaveValue('REC-200');
+
+    // Switch template to Feature — Detailed and submit
+    await page.locator('#toggl-tpl-select').selectOption('tpl-feature');
+    await expect(page.locator('#toggl-project-input')).toHaveValue('feature');
+
+    const [togglReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/toggl/time-entries') && req.method() === 'POST'),
+        page.locator('#btn-toggl-submit').click(),
+    ]);
+    expect(togglReq.headers()['x-toggl-token']).toBe('tgl-test-token');
+    await expect(page.locator('#toggl-modal')).toBeHidden();
+    await expect(overlay).toBeHidden();
+
+    // Verify Settings has the 5th CR Viewer & Minimap tab
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await expect(page.locator('#set-minimap-pos')).toBeVisible();
+    await expect(page.locator('#set-diff-layout')).toBeVisible();
+    await page.locator('#btn-settings-done').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
 });

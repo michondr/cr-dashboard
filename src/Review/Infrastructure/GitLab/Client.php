@@ -82,7 +82,10 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
      */
     public function mergeRequest(int $projectId, int $iid): array
     {
-        return $this->getMap('projects/' . $projectId . '/merge_requests/' . $iid);
+        return $this->getMap(
+            'projects/' . $projectId . '/merge_requests/' . $iid,
+            ['include_diverged_commits_count' => 'true'],
+        );
     }
 
     /**
@@ -291,6 +294,70 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
             'projects/' . $projectId . '/merge_requests/' . $iid . '/notes',
             $personalToken,
             ['body' => $bodyText],
+        );
+    }
+
+    public function fetchMergeRequestDiscussions(
+        int $projectId,
+        int $iid,
+        null|string $personalToken = null,
+    ): array {
+        $token = $personalToken !== null && trim($personalToken) !== ''
+            ? trim($personalToken)
+            : $this->gitlabToken();
+
+        return $this->probeWithCredentials(
+            $this->gitlabUrl(),
+            $token,
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions',
+            ['per_page' => 100],
+            15,
+        );
+    }
+
+    public function createInlineDiscussion(
+        int $projectId,
+        int $iid,
+        string $personalToken,
+        array $payload,
+    ): array {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions',
+            $personalToken,
+            $payload,
+        );
+    }
+
+    public function replyToDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        string $body,
+    ): array {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId) . '/notes',
+            $personalToken,
+            ['body' => $body],
+        );
+    }
+
+    public function resolveDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        bool $resolved,
+    ): array {
+        return $this->executePersonalWrite(
+            'PUT',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId),
+            $personalToken,
+            ['resolved' => $resolved],
         );
     }
 

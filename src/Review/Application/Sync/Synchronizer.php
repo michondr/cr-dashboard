@@ -13,6 +13,7 @@ use App\Review\Domain\MergeRequest\MergeRequestRepository;
 use App\Review\Domain\Pipeline\PipelineRepository;
 use App\Review\Domain\Project\ProjectRepository;
 use App\Review\Domain\User\UserRepository;
+use App\Review\Infrastructure\Git\GitMirrorService;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use App\Review\Infrastructure\GitLab\GitLabException;
 use App\Review\Infrastructure\Persistence\UserReviewStateStore;
@@ -64,6 +65,7 @@ final class Synchronizer
         private readonly AppConfig $config,
         private readonly null|RuntimeConfig $runtimeConfig = null,
         private readonly null|UserReviewStateStore $reviewStates = null,
+        private readonly null|GitMirrorService $gitMirror = null,
     ) {
     }
 
@@ -498,11 +500,15 @@ final class Synchronizer
         $state = $state === 'locked' ? 'closed' : $state;
         $headSha = $this->extractHeadSha($mr);
         $mrId = $this->intValue($mr, 'id');
+        $projectId = $this->intValue($mr, 'project_id');
+        $targetBranch = $this->nullableStringValue($mr, 'target_branch');
+        $sourceBranch = $this->nullableStringValue($mr, 'source_branch');
+        $commitsBehind = $this->resolveCommitsBehindTarget($projectId, $headSha, $targetBranch, $mr);
 
         $this->mergeRequests->upsert([
             'id' => $mrId,
             'iid' => $this->intValue($mr, 'iid'),
-            'project_id' => $this->intValue($mr, 'project_id'),
+            'project_id' => $projectId,
             'title' => $this->stringValue($mr, 'title'),
             'description' => $this->nullableStringValue($mr, 'description'),
             'author_id' => $authorId,
@@ -517,6 +523,9 @@ final class Synchronizer
             'has_conflicts' => $this->boolValue($mr, 'has_conflicts') ? 1 : 0,
             'labels' => $this->labelsJson($mr),
             'head_sha' => $headSha,
+            'target_branch' => $targetBranch,
+            'source_branch' => $sourceBranch,
+            'commits_behind_target' => $commitsBehind,
         ]);
 
         if (is_array($mr['reviewers'] ?? null)) {
@@ -599,6 +608,36 @@ final class Synchronizer
     public function markLastSync(int $now): void
     {
         $this->syncState->set('last_sync', (string) $now);
+    }
+
+    /**
+     * Prefers exact count from the local bare Git mirror when cloned, falling
+     * back to GitLab's `diverged_commits_count` API field.
+     *
+     * @param array<array-key, mixed> $mr
+     */
+    private function resolveCommitsBehindTarget(
+        int $projectId,
+        null|string $headSha,
+        null|string $targetBranch,
+        array $mr,
+    ): null|int {
+        if (
+            $this->gitMirror !== null
+            && $projectId > 0
+            && $headSha !== null
+            && $headSha !== ''
+            && $targetBranch !== null
+            && $targetBranch !== ''
+            && $this->gitMirror->hasMirror($projectId)
+        ) {
+            $mirrorCount = $this->gitMirror->commitsBehindTarget($projectId, $headSha, $targetBranch);
+            if ($mirrorCount !== null) {
+                return $mirrorCount;
+            }
+        }
+
+        return $this->nullableIntValue($mr, 'diverged_commits_count');
     }
 
     /**

@@ -1,0 +1,645 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Review\Infrastructure\Git;
+
+use App\Config\AppConfig;
+use App\Config\RuntimeConfig;
+use RuntimeException;
+
+use function array_merge;
+use function array_slice;
+use function array_values;
+use function count;
+use function ctype_digit;
+use function explode;
+use function fclose;
+use function file_exists;
+use function flock;
+use function fopen;
+use function is_dir;
+use function is_resource;
+use function ltrim;
+use function max;
+use function mkdir;
+use function preg_replace;
+use function rtrim;
+use function sprintf;
+use function str_replace;
+use function substr;
+use function trim;
+
+use const LOCK_EX;
+use const LOCK_UN;
+
+/**
+ * Server-side bare Git mirror manager for fast local diff extraction, exact
+ * commits-behind-target calculation, and changed-file checkpoint invalidation.
+ *
+ * Security: never stores credentials in `.git/config` or remote URLs; passes
+ * the shared GitLab sync token ephemerally via `http.extraHeader` and strips
+ * any token or credential substrings from all error messages.
+ */
+final class GitMirrorService
+{
+    public function __construct(
+        private readonly AppConfig $config,
+        private readonly null|RuntimeConfig $runtimeConfig = null,
+        private readonly GitCommandRunnerInterface $runner = new ProcessGitCommandRunner(),
+    ) {
+    }
+
+    /**
+     * Strips the configured secret token and any embedded HTTPS basic auth or
+     * Authorization headers from a string before logging or raising errors.
+     */
+    public static function redactSecrets(string $text, string $secretToken = ''): string
+    {
+        $sanitized = $text;
+        if ($secretToken !== '') {
+            $sanitized = str_replace($secretToken, '[REDACTED]', $sanitized);
+        }
+
+        $sanitized = (string) preg_replace(
+            '/(Authorization:\s*(?:Bearer|Basic)\s+)[^\s"\']+/i',
+            '$1[REDACTED]',
+            $sanitized,
+        );
+        $sanitized = (string) preg_replace(
+            '/(PRIVATE-TOKEN:\s*)[^\s"\']+/i',
+            '$1[REDACTED]',
+            $sanitized,
+        );
+        $sanitized = (string) preg_replace(
+            '/(https?:\/\/)([^:@\/\s]+):([^@\/\s]+)@/i',
+            '$1$2:[REDACTED]@',
+            $sanitized,
+        );
+
+        return $sanitized;
+    }
+
+    public function reposDir(): string
+    {
+        return rtrim($this->config->gitReposDir(), '/');
+    }
+
+    public function repoPath(int $projectId): string
+    {
+        return sprintf('%s/%d.git', $this->reposDir(), $projectId);
+    }
+
+    public function hasMirror(int $projectId): bool
+    {
+        $path = $this->repoPath($projectId);
+
+        return is_dir($path) && file_exists($path . '/HEAD');
+    }
+
+    /**
+     * Lazily clones a bare mirror for `$projectId` (or fetches updates if
+     * already cloned) using the shared GitLab sync token over HTTPS.
+     * Serialized per-project with an advisory `flock`.
+     */
+    public function ensureMirrored(
+        int $projectId,
+        string $projectPathWithNamespace,
+        bool $fetch = true,
+    ): string {
+        $reposDir = $this->reposDir();
+        if (!is_dir($reposDir) && !@mkdir($reposDir, 0775, true) && !is_dir($reposDir)) {
+            throw new RuntimeException(sprintf('Unable to create git mirror directory "%s".', $reposDir));
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $lockPath = sprintf('%s/.lock-%d', $reposDir, $projectId);
+        $lockHandle = @fopen($lockPath, 'c+');
+        if (is_resource($lockHandle)) {
+            flock($lockHandle, LOCK_EX);
+        }
+
+        try {
+            $token = $this->gitlabToken();
+            $remoteUrl = $this->remoteHttpsUrl($projectPathWithNamespace);
+
+            if (!$this->hasMirror($projectId)) {
+                $args = $this->authConfigArgs($token);
+                $args[] = 'clone';
+                $args[] = '--bare';
+                $args[] = '--no-tags';
+                $args[] = $remoteUrl;
+                $args[] = $repoPath;
+
+                $result = $this->runner->run($args, null, [], 180);
+                if (!$result->isSuccess()) {
+                    throw new RuntimeException(sprintf(
+                        'Git mirror clone failed for project %d: %s',
+                        $projectId,
+                        self::redactSecrets(trim($result->stderr !== '' ? $result->stderr : $result->stdout), $token),
+                    ));
+                }
+
+                // Configure refspec to also fetch GitLab MR head refs
+                $this->runner->run([
+                    '--git-dir=' . $repoPath,
+                    'config',
+                    '--add',
+                    'remote.origin.fetch',
+                    '+refs/merge-requests/*/head:refs/merge-requests/*/head',
+                ]);
+            }
+
+            if ($fetch) {
+                $this->fetchMirror($projectId, $repoPath, $remoteUrl, $token);
+            }
+
+            return $repoPath;
+        } finally {
+            if (is_resource($lockHandle)) {
+                flock($lockHandle, LOCK_UN);
+                fclose($lockHandle);
+            }
+        }
+    }
+
+    /**
+     * Exact commits-behind-target count using `git rev-list --count <head>..<targetRef>`.
+     * Returns null when the bare mirror is not yet cloned or either ref cannot be resolved.
+     */
+    public function commitsBehindTarget(int $projectId, string $headSha, string $targetBranch): null|int
+    {
+        if (!$this->hasMirror($projectId) || trim($headSha) === '' || trim($targetBranch) === '') {
+            return null;
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $targetRef = $this->resolveTargetRef($repoPath, $targetBranch);
+        if ($targetRef === null) {
+            return null;
+        }
+
+        $result = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'rev-list',
+            '--count',
+            sprintf('%s..%s', trim($headSha), $targetRef),
+        ]);
+        if (!$result->isSuccess()) {
+            return null;
+        }
+
+        $count = trim($result->stdout);
+        if ($count === '' || !ctype_digit($count)) {
+            return null;
+        }
+
+        return (int) $count;
+    }
+
+    /**
+     * Returns repository-relative file paths modified between `$fromSha` and `$toSha`.
+     * Used for selective checkpoint invalidation when new commits arrive on an MR.
+     *
+     * @return list<string>
+     */
+    public function changedFilesBetween(int $projectId, string $fromSha, string $toSha): array
+    {
+        if (!$this->hasMirror($projectId) || trim($fromSha) === '' || trim($toSha) === '') {
+            return [];
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $result = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'diff',
+            '--name-only',
+            sprintf('%s..%s', trim($fromSha), trim($toSha)),
+        ]);
+        if (!$result->isSuccess()) {
+            return [];
+        }
+
+        $files = [];
+        foreach (explode("\n", str_replace("\r\n", "\n", $result->stdout)) as $line) {
+            $trimmed = trim($line);
+            if ($trimmed !== '') {
+                $files[] = $trimmed;
+            }
+        }
+
+        return $files;
+    }
+
+    /**
+     * Returns a map of `filePath => blobSha` for all files changed in an MR
+     * relative to its target branch (used to verify checkpoint file hashes).
+     *
+     * @return array<string, string>
+     */
+    public function currentFileBlobShas(int $projectId, string $headSha, string $targetBranch): array
+    {
+        if (!$this->hasMirror($projectId) || trim($headSha) === '') {
+            return [];
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $baseSha = $this->resolveMergeBase($repoPath, $headSha, $targetBranch);
+        if ($baseSha === null) {
+            return [];
+        }
+
+        $raw = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'diff',
+            '--raw',
+            '--find-renames',
+            sprintf('%s..%s', $baseSha, trim($headSha)),
+        ]);
+        if (!$raw->isSuccess()) {
+            return [];
+        }
+
+        $parsed = GitDiffParser::parseRawTree($raw->stdout);
+        $out = [];
+        foreach ($parsed as $path => $meta) {
+            $out[$path] = $meta['blob_sha'];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Extracts structured commit-by-commit or squashed diff from the local bare
+     * mirror with production-before-test file ordering and optional chunked
+     * block slicing (`offset` / `limit`) for progressive minimap preloading.
+     *
+     * @param list<string> $testPatterns
+     *
+     * @return array{
+     *   mode: string,
+     *   head_sha: string,
+     *   base_sha: null|string,
+     *   target_branch: string,
+     *   total_blocks: int,
+     *   offset: int,
+     *   limit: int,
+     *   has_more: bool,
+     *   commits: list<array<string, mixed>>,
+     *   files: list<array<string, mixed>>
+     * }
+     */
+    public function extractDiff(
+        int $projectId,
+        string $headSha,
+        string $targetBranch = 'master',
+        string $mode = 'commits',
+        int $offset = 0,
+        int $limit = 0,
+        array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
+    ): array {
+        if (!$this->hasMirror($projectId)) {
+            throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
+        }
+
+        $repoPath = $this->repoPath($projectId);
+        $cleanHead = trim($headSha);
+        $resolvedHead = $this->resolveCommitRef($repoPath, $cleanHead);
+        if ($resolvedHead === null) {
+            throw new RuntimeException(sprintf(
+                'Commit "%s" is not present in local mirror for project %d.',
+                $cleanHead,
+                $projectId,
+            ));
+        }
+
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
+        $safeOffset = max(0, $offset);
+
+        if ($normalizedMode === 'squashed') {
+            return $this->extractSquashedDiff(
+                $repoPath,
+                $resolvedHead,
+                $baseSha,
+                $targetBranch,
+                $safeOffset,
+                $limit,
+                $testPatterns,
+            );
+        }
+
+        return $this->extractCommitByCommitDiff(
+            $repoPath,
+            $resolvedHead,
+            $baseSha,
+            $targetBranch,
+            $safeOffset,
+            $limit,
+            $testPatterns,
+        );
+    }
+
+    /**
+     * @param list<string> $testPatterns
+     *
+     * @return array{
+     *   mode: string,
+     *   head_sha: string,
+     *   base_sha: null|string,
+     *   target_branch: string,
+     *   total_blocks: int,
+     *   offset: int,
+     *   limit: int,
+     *   has_more: bool,
+     *   commits: list<array<string, mixed>>,
+     *   files: list<array<string, mixed>>
+     * }
+     */
+    private function extractSquashedDiff(
+        string $repoPath,
+        string $headSha,
+        null|string $baseSha,
+        string $targetBranch,
+        int $offset,
+        int $limit,
+        array $testPatterns,
+    ): array {
+        $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $headSha) : $headSha;
+
+        $rawRes = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'diff',
+            '--raw',
+            '--find-renames',
+            $range,
+        ]);
+        $rawMeta = $rawRes->isSuccess() ? GitDiffParser::parseRawTree($rawRes->stdout) : [];
+
+        $patchRes = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'diff',
+            '--patch',
+            '--find-renames',
+            '--unified=3',
+            $range,
+        ]);
+        if (!$patchRes->isSuccess()) {
+            $errMsg = self::redactSecrets(trim($patchRes->stderr), $this->gitlabToken());
+            throw new RuntimeException('Failed to extract squashed diff: ' . $errMsg);
+        }
+
+        $allFiles = GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns);
+        $total = count($allFiles);
+        $effectiveLimit = $limit > 0 ? $limit : max(1, $total);
+        $sliced = $limit > 0 ? array_values(array_slice($allFiles, $offset, $effectiveLimit)) : $allFiles;
+        $hasMore = ($offset + count($sliced)) < $total;
+
+        return [
+            'mode' => 'squashed',
+            'head_sha' => $headSha,
+            'base_sha' => $baseSha,
+            'target_branch' => $targetBranch,
+            'total_blocks' => $total,
+            'offset' => $offset,
+            'limit' => $effectiveLimit,
+            'has_more' => $hasMore,
+            'commits' => [],
+            'files' => $sliced,
+        ];
+    }
+
+    /**
+     * @param list<string> $testPatterns
+     *
+     * @return array{
+     *   mode: string,
+     *   head_sha: string,
+     *   base_sha: null|string,
+     *   target_branch: string,
+     *   total_blocks: int,
+     *   offset: int,
+     *   limit: int,
+     *   has_more: bool,
+     *   commits: list<array<string, mixed>>,
+     *   files: list<array<string, mixed>>
+     * }
+     */
+    private function extractCommitByCommitDiff(
+        string $repoPath,
+        string $headSha,
+        null|string $baseSha,
+        string $targetBranch,
+        int $offset,
+        int $limit,
+        array $testPatterns,
+    ): array {
+        $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $headSha) : $headSha;
+        $logRes = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'log',
+            '--reverse',
+            '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI',
+            $range,
+        ]);
+        if (!$logRes->isSuccess()) {
+            throw new RuntimeException(
+                'Failed to list commits for diff: ' . self::redactSecrets(trim($logRes->stderr), $this->gitlabToken()),
+            );
+        }
+
+        $commitHeaders = [];
+        foreach (explode("\n", str_replace("\r\n", "\n", $logRes->stdout)) as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '') {
+                continue;
+            }
+            $parts = explode("\x1f", $trimmed);
+            if (count($parts) < 6) {
+                continue;
+            }
+            $commitHeaders[] = [
+                'sha' => $parts[0],
+                'short_sha' => $parts[1],
+                'title' => $parts[2],
+                'author_name' => $parts[3],
+                'author_email' => $parts[4],
+                'committed_at' => $parts[5],
+            ];
+        }
+
+        $total = count($commitHeaders);
+        $effectiveLimit = $limit > 0 ? $limit : max(1, $total);
+        $slice = $limit > 0 ? array_values(array_slice($commitHeaders, $offset, $effectiveLimit)) : $commitHeaders;
+
+        $commits = [];
+        foreach ($slice as $idx => $meta) {
+            $sha = $meta['sha'];
+            $rawRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'diff-tree',
+                '--no-commit-id',
+                '-r',
+                '--raw',
+                '--root',
+                '--find-renames',
+                $sha,
+            ]);
+            $rawMeta = $rawRes->isSuccess() ? GitDiffParser::parseRawTree($rawRes->stdout) : [];
+
+            $patchRes = $this->runner->run([
+                '--git-dir=' . $repoPath,
+                'show',
+                '--format=',
+                '--patch',
+                '--find-renames',
+                '--unified=3',
+                $sha,
+            ]);
+            $files = $patchRes->isSuccess()
+                ? GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns)
+                : [];
+
+            $additions = 0;
+            $deletions = 0;
+            foreach ($files as $file) {
+                $additions += $file['additions'];
+                $deletions += $file['deletions'];
+            }
+
+            $commits[] = [
+                'index' => $offset + $idx,
+                'sha' => $sha,
+                'short_sha' => $meta['short_sha'],
+                'title' => $meta['title'],
+                'author_name' => $meta['author_name'],
+                'author_email' => $meta['author_email'],
+                'committed_at' => $meta['committed_at'],
+                'additions' => $additions,
+                'deletions' => $deletions,
+                'files' => $files,
+            ];
+        }
+
+        return [
+            'mode' => 'commits',
+            'head_sha' => $headSha,
+            'base_sha' => $baseSha,
+            'target_branch' => $targetBranch,
+            'total_blocks' => $total,
+            'offset' => $offset,
+            'limit' => $effectiveLimit,
+            'has_more' => ($offset + count($commits)) < $total,
+            'commits' => $commits,
+            'files' => [],
+        ];
+    }
+
+    private function fetchMirror(int $projectId, string $repoPath, string $remoteUrl, string $token): void
+    {
+        $args = array_merge(
+            $this->authConfigArgs($token),
+            [
+                '--git-dir=' . $repoPath,
+                'fetch',
+                '--prune',
+                $remoteUrl,
+                '+refs/heads/*:refs/heads/*',
+                '+refs/merge-requests/*/head:refs/merge-requests/*/head',
+            ],
+        );
+
+        $result = $this->runner->run($args, null, [], 120);
+        if (!$result->isSuccess()) {
+            throw new RuntimeException(sprintf(
+                'Git mirror fetch failed for project %d: %s',
+                $projectId,
+                self::redactSecrets(trim($result->stderr !== '' ? $result->stderr : $result->stdout), $token),
+            ));
+        }
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function authConfigArgs(string $token): array
+    {
+        if ($token === '') {
+            return [];
+        }
+
+        return [
+            '-c',
+            'http.extraHeader=Authorization: Bearer ' . $token,
+        ];
+    }
+
+    private function remoteHttpsUrl(string $projectPathWithNamespace): string
+    {
+        $base = rtrim($this->gitlabUrl(), '/');
+        $cleanPath = ltrim(trim($projectPathWithNamespace), '/');
+        if (substr($cleanPath, -4) !== '.git') {
+            $cleanPath .= '.git';
+        }
+
+        return $base . '/' . $cleanPath;
+    }
+
+    private function resolveTargetRef(string $repoPath, string $targetBranch): null|string
+    {
+        $candidates = [
+            'refs/heads/' . $targetBranch,
+            'refs/remotes/origin/' . $targetBranch,
+            $targetBranch,
+        ];
+        foreach ($candidates as $ref) {
+            $res = $this->runner->run(['--git-dir=' . $repoPath, 'rev-parse', '--verify', $ref . '^{commit}']);
+            if ($res->isSuccess()) {
+                return $ref;
+            }
+        }
+
+        return null;
+    }
+
+    private function resolveCommitRef(string $repoPath, string $ref): null|string
+    {
+        if ($ref === '') {
+            return null;
+        }
+        $res = $this->runner->run(['--git-dir=' . $repoPath, 'rev-parse', '--verify', $ref . '^{commit}']);
+        if (!$res->isSuccess()) {
+            return null;
+        }
+
+        $sha = trim($res->stdout);
+
+        return $sha !== '' ? $sha : null;
+    }
+
+    private function resolveMergeBase(string $repoPath, string $headSha, string $targetBranch): null|string
+    {
+        $targetRef = $this->resolveTargetRef($repoPath, $targetBranch);
+        if ($targetRef === null) {
+            return null;
+        }
+        $res = $this->runner->run(['--git-dir=' . $repoPath, 'merge-base', $targetRef, $headSha]);
+        if (!$res->isSuccess()) {
+            return null;
+        }
+
+        $sha = trim($res->stdout);
+
+        return $sha !== '' ? $sha : null;
+    }
+
+    private function gitlabUrl(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabUrl() : $this->config->gitlabUrl;
+    }
+
+    private function gitlabToken(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabToken() : $this->config->gitlabToken;
+    }
+}

@@ -40,7 +40,7 @@ To keep Phase 2–5 implementation grounded in the actual repository, v2 builds 
 - **Existing 10 metrics** (all computed over trailing/rolling windows in `MetricCalculator.php`):
   - **7 directional metrics:** `coverage` (higher ↑), `time_to_review` (lower ↓, mean/median), `stale_count` (lower ↓), `time_to_first_approve` (lower ↓, mean/median), `time_to_merge` (lower ↓, mean/median), `first_response_time` (lower ↓, mean/median), `merged_count` (higher ↑).
   - **3 neutral metrics:** `approvals_given`, `discussions_started`, `mr_size` (mean/median).
-- **Existing 12 MR table columns:** `Project`, `Jira`, `Title`, `Description`, `Author`, `Status`, `Age`, `1st App`, `Approvers`, `Pipe`, `Commits`, `Changes`.
+- **Existing 13 MR table columns:** `Project`, `Jira`, `Title`, `Description`, `Author`, `Status`, `Behind`, `Age`, `1st App`, `Approvers`, `Pipe`, `Commits`, `Changes`.
 
 ---
 
@@ -184,6 +184,7 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 
 ### 5.3 Table View Enhancements
 - Preserves v1's 12 columns and dense scannability, adding:
+  - **Behind master (`commits_behind_target`)** column: configurable, reorderable column showing how many commits the MR is behind its target branch (green `On master` pill when `0`, amber/red `-N behind` pill when `> 0`, `—` when unknown). Computed preferably from the local bare Git mirror (`git rev-list --count <head_sha>..<target_ref>`) with fallback to GitLab's `diverged_commits_count` API field. Also rendered as a compact pill on Kanban cards when `> 0`.
   - Resizable, reorderable & show/hide columns that always snap proportionally to 100% of the available main-pane width (§4.5).
   - **Returned after changes** visual emphasis: subtle highlight tint + distinct `Returned` badge on rows where the selected reviewer previously requested changes or left an unresolved discussion and a newer commit SHA arrived afterward.
   - Clicking an MR title or row opens the **CR Viewer** (Phase 4); an external icon links directly to GitLab in a new tab.
