@@ -6,6 +6,7 @@ namespace App\Review\Infrastructure\GitLab;
 
 use App\Config\AppConfig;
 use App\Config\RuntimeConfig;
+use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
 use RuntimeException;
 
 use function count;
@@ -50,6 +51,7 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
     public function __construct(
         private readonly AppConfig $config,
         private readonly null|RuntimeConfig $runtimeConfig = null,
+        private readonly null|ApiCallActivityPublisher $activityPublisher = null,
     ) {
     }
 
@@ -431,6 +433,7 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
             return strlen($header);
         });
 
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_GITLAB, $method);
         $body = curl_exec($handle);
         if (!is_string($body)) {
             throw GitLabException::transportError('GitLab request failed: ' . curl_error($handle));
@@ -550,6 +553,7 @@ final class Client implements GitLabClientInterface, GitLabReviewActionClientInt
             return strlen($header);
         });
 
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_GITLAB, 'GET');
         $body = curl_exec($handle);
         if (!is_string($body)) {
             throw GitLabException::transportError('GitLab request failed: ' . curl_error($handle));

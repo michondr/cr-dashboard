@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
 use App\Review\Infrastructure\Toggl\TogglClientInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -32,8 +33,10 @@ use const DATE_ATOM;
  */
 final class TogglController
 {
-    public function __construct(private readonly TogglClientInterface $togglClient)
-    {
+    public function __construct(
+        private readonly TogglClientInterface $togglClient,
+        private readonly null|ApiCallActivityPublisher $activityPublisher = null,
+    ) {
     }
 
     /**
@@ -57,6 +60,7 @@ final class TogglController
             ], 401);
         }
 
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_TOGGL, 'workspaces');
         $response = $this->togglClient->fetchWorkspaces($token);
         if ($response['status'] < 200 || $response['status'] >= 300) {
             return new JsonResponse([
@@ -144,6 +148,7 @@ final class TogglController
             $togglPayload['project_id'] = (int) $input['project_id'];
         }
 
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_TOGGL, 'time_entries');
         $response = $this->togglClient->createTimeEntry($token, $workspaceId, $togglPayload);
         if ($response['status'] < 200 || $response['status'] >= 300) {
             return new JsonResponse([

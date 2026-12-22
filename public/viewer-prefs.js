@@ -6,6 +6,7 @@ export const DEFAULT_VIEWER_PREFS = {
     minimapPosition: 'right', // 'left' | 'right' | 'hidden'
     defaultDiffMode: 'commits', // 'commits' | 'squashed'
     diffLayout: 'unified', // 'unified' | 'split'
+    testPlacement: 'end', // 'end' | 'start'
     testPatterns: ['tests/', '*Test.*', '*.spec.*', '*.test.*'],
 };
 
@@ -29,6 +30,7 @@ export function loadViewerPrefs(storage = getLocalStorage()) {
                 : DEFAULT_VIEWER_PREFS.minimapPosition,
             defaultDiffMode: parsed.defaultDiffMode === 'squashed' ? 'squashed' : 'commits',
             diffLayout: parsed.diffLayout === 'split' ? 'split' : 'unified',
+            testPlacement: parsed.testPlacement === 'start' ? 'start' : 'end',
             testPatterns: Array.isArray(parsed.testPatterns) && parsed.testPatterns.length > 0
                 ? parsed.testPatterns.filter((p) => typeof p === 'string' && p.trim() !== '')
                 : [...DEFAULT_VIEWER_PREFS.testPatterns],
@@ -45,6 +47,7 @@ export function saveViewerPrefs(prefs, storage = getLocalStorage()) {
             : DEFAULT_VIEWER_PREFS.minimapPosition,
         defaultDiffMode: prefs.defaultDiffMode === 'squashed' ? 'squashed' : 'commits',
         diffLayout: prefs.diffLayout === 'split' ? 'split' : 'unified',
+        testPlacement: prefs.testPlacement === 'start' ? 'start' : 'end',
         testPatterns: Array.isArray(prefs.testPatterns) && prefs.testPatterns.length > 0
             ? prefs.testPatterns.filter((p) => typeof p === 'string' && p.trim() !== '')
             : [...DEFAULT_VIEWER_PREFS.testPatterns],
@@ -126,4 +129,46 @@ export function isTestFilePath(filePath, patterns = DEFAULT_VIEWER_PREFS.testPat
         }
     }
     return false;
+}
+
+/**
+ * Splits commit/MR files into ordered primary & secondary groups according to
+ * `testPlacement` ('end' = production -> TESTS START -> tests;
+ * 'start' = tests -> TESTS END · PRODUCTION CODE -> production).
+ */
+export function orderCommitFiles(files, testPatterns, testPlacement = 'end', commitTag = '') {
+    const allFiles = Array.isArray(files) ? files : [];
+    const prodFiles = allFiles.filter((f) => !(f.is_test ?? isTestFilePath(f.path, testPatterns)));
+    const testFiles = allFiles.filter((f) => Boolean(f.is_test ?? isTestFilePath(f.path, testPatterns)));
+    const suffix = commitTag ? ` in ${commitTag}` : '';
+
+    if (testPlacement === 'start') {
+        const showSeparator = testFiles.length > 0 && prodFiles.length > 0;
+        const separatorLabel = showSeparator
+            ? `TESTS END · PRODUCTION CODE · ${prodFiles.length} ${prodFiles.length === 1 ? 'file' : 'files'}${suffix}`
+            : null;
+        return {
+            first: testFiles,
+            firstIsTest: true,
+            second: prodFiles,
+            secondIsTest: false,
+            separatorLabel,
+            prodFiles,
+            testFiles,
+        };
+    }
+
+    const showSeparator = testFiles.length > 0;
+    const separatorLabel = showSeparator
+        ? `TESTS START · ${testFiles.length} test ${testFiles.length === 1 ? 'file' : 'files'}${suffix}`
+        : null;
+    return {
+        first: prodFiles,
+        firstIsTest: false,
+        second: testFiles,
+        secondIsTest: true,
+        separatorLabel,
+        prodFiles,
+        testFiles,
+    };
 }

@@ -1,4 +1,4 @@
-/* CR Dashboard v2 — Production Styles (Strict Phase 1 Visual Parity)
+/* CR Dashboard — Production Styles
    Darcula default tokens + dynamic derived tokens updated live by theme.js Gaussian sliders. */
 
 :root {
@@ -36,6 +36,13 @@
 
 [hidden] {
     display: none !important;
+}
+
+html[data-theme-mode="dark"] {
+    color-scheme: dark;
+}
+html[data-theme-mode="light"] {
+    color-scheme: light;
 }
 
 html,
@@ -230,15 +237,15 @@ body {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-dim);
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 .icon-btn:hover,
 .icon-btn.is-active {
@@ -249,28 +256,36 @@ body {
 
 .seg-control {
     display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    max-width: 100%;
+    flex: 0 0 auto;
+    padding: 2px;
+    gap: 2px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
+    border-radius: calc(var(--radius-sm) + 1px);
     background: var(--bg);
 }
 .seg-option {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    white-space: nowrap;
     background: transparent;
     color: var(--text-dim);
     border: none;
-    padding: 5px 11px;
-    min-height: 28px;
+    border-radius: calc(var(--radius-sm) - 1px);
+    padding: 0 10px;
+    height: 24px;
     font: 500 12px/1 var(--font-sans);
     cursor: pointer;
-    transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+    transition: background 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
 }
 .seg-compact .seg-option {
-    padding: 4px 7px;
-    min-height: 26px;
-    font-size: 11px;
-}
-.seg-option + .seg-option {
-    border-left: 1px solid var(--border-subtle);
+    padding: 0 8px;
+    height: 24px;
+    font-size: 11.5px;
 }
 .seg-option:hover:not(.active) {
     color: var(--text);
@@ -279,6 +294,7 @@ body {
 .seg-option.active {
     background: var(--accent);
     color: var(--accent-contrast);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
 .compact-select,
@@ -288,14 +304,78 @@ body {
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    padding: 5px 9px;
-    font: 12.5px/1.4 var(--font-sans);
+    padding: 5px 10px;
+    font: 12.5px/1.35 var(--font-sans);
+    transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
 }
-.compact-select { min-height: 30px; cursor: pointer; }
+.compact-select:hover,
+.text-input:hover,
+.text-area:hover {
+    border-color: color-mix(in srgb, var(--text) 30%, var(--border));
+}
+.compact-select:focus-visible,
+.text-input:focus-visible,
+.text-area:focus-visible {
+    border-color: var(--accent);
+}
+select.compact-select,
+select.text-input {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 28px;
+    cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238c99a6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 12px 12px;
+}
+select.compact-select option,
+select.text-input option {
+    background-color: var(--panel);
+    color: var(--text);
+}
+.compact-select {
+    height: 30px;
+    line-height: 1;
+}
 .text-input { min-height: 34px; width: 100%; }
+select.text-input { height: 34px; }
 .text-area { width: 100%; resize: vertical; }
 
-/* ---------- Topbar (Strict Phase 1 Layout) ---------- */
+/* Custom themed checkboxes across topbar, settings, columns picker, and CR viewer */
+input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    margin: 0;
+    border-radius: 4px;
+    border: 1.5px solid var(--border);
+    background: var(--bg);
+    display: inline-grid;
+    place-content: center;
+    cursor: pointer;
+    vertical-align: middle;
+    transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+input[type="checkbox"]:hover:not(:disabled) {
+    border-color: var(--accent);
+}
+input[type="checkbox"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 12 12' fill='none' stroke='%23ffffff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.2 6.2l2.6 2.6 5-5.4'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 10px 10px;
+}
+input[type="checkbox"]:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+/* ---------- Topbar ---------- */
 
 .topbar {
     display: flex;
@@ -370,10 +450,11 @@ body {
 
 .refresh-countdown {
     color: var(--text-dim);
-    border-color: var(--border-subtle);
+    border-color: var(--border);
     background: var(--bg);
-    min-height: 28px;
-    padding: 3px 8px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 9px;
 }
 .refresh-countdown.is-refreshing {
     color: var(--accent);
@@ -431,13 +512,15 @@ body {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 9px;
+    height: 30px;
+    padding: 0 9px;
     border-radius: 99px;
     background: var(--bg);
     border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-dim);
     white-space: nowrap;
+    flex-shrink: 0;
     cursor: default;
 }
 .presence-dot {
@@ -446,6 +529,117 @@ body {
     border-radius: 50%;
     background: var(--ok);
     display: inline-block;
+}
+
+/* Stable-width activity tray right next to "N online": fills flex space so
+   live pull and transient shot bubbles never shift left or right header items. */
+.topbar-activity-slot {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+}
+
+.pull-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    max-width: 0;
+    padding: 0;
+    margin-right: -6px;
+    overflow: hidden;
+    border-radius: 99px;
+    border: 0 solid color-mix(in srgb, var(--accent) 48%, var(--border));
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+    color: var(--accent);
+    font: 600 11.5px/1 var(--font-sans);
+    white-space: nowrap;
+    flex-shrink: 0;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(1px) scale(0.96);
+    pointer-events: none;
+    transition: max-width 200ms var(--ease-out), padding 200ms var(--ease-out), margin-right 200ms var(--ease-out), opacity 180ms var(--ease-out), transform 180ms var(--ease-out), visibility 180ms;
+}
+.pull-indicator[data-active="true"] {
+    max-width: 170px;
+    padding: 0 9px;
+    margin-right: 0;
+    border-width: 1px;
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+}
+.pull-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 65%, transparent);
+    animation: pull-pulse 1.3s ease-in-out infinite;
+}
+@keyframes pull-pulse {
+    0% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); }
+    65% { opacity: 0.65; box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent); }
+    100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+
+.api-shot-slots {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.api-shot {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 99px;
+    font: 600 11px/1 var(--font-sans);
+    white-space: nowrap;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    user-select: none;
+    will-change: opacity, transform;
+}
+.api-shot-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+.api-shot-gitlab {
+    color: var(--warn);
+    border: 1px solid color-mix(in srgb, var(--warn) 52%, var(--border));
+    background: color-mix(in srgb, var(--warn) 15%, var(--bg));
+}
+.api-shot-gitlab .api-shot-dot {
+    background: var(--warn);
+}
+.api-shot-toggl {
+    color: var(--purple);
+    border: 1px solid color-mix(in srgb, var(--purple) 52%, var(--border));
+    background: color-mix(in srgb, var(--purple) 15%, var(--bg));
+}
+.api-shot-toggl .api-shot-dot {
+    background: var(--purple);
+}
+.api-shot.is-firing {
+    visibility: visible;
+    animation: api-shot-pop-fade 1600ms var(--ease-out) forwards;
+}
+@keyframes api-shot-pop-fade {
+    0% { opacity: 0; transform: translateY(3px) scale(0.9); }
+    10% { opacity: 1; transform: translateY(0) scale(1); }
+    48% { opacity: 0.96; transform: translateY(0) scale(1); }
+    100% { opacity: 0; transform: translateY(-2px) scale(0.97); }
 }
 
 .col-req-wrap,
@@ -489,24 +683,41 @@ body {
     align-items: center;
     gap: 8px;
 }
-.user-select { max-width: 195px; }
+.user-select {
+    min-width: 116px;
+    max-width: 205px;
+}
 
 .drafts-toggle,
 .mini-check {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
     font-size: 12px;
     color: var(--text-dim);
     cursor: pointer;
     white-space: nowrap;
     user-select: none;
+    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
-.drafts-toggle input,
-.mini-check input {
-    accent-color: var(--accent);
-    margin: 0;
-    cursor: pointer;
+.drafts-toggle:hover,
+.mini-check:hover {
+    background: var(--panel-2);
+    border-color: var(--border-subtle);
+    color: var(--text);
+}
+.kanban-drafts-toggle {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg);
+    color: var(--text-dim);
+}
+.kanban-drafts-toggle:hover {
+    border-color: var(--border);
+    color: var(--text);
 }
 
 /* ---------- System Alert Banner (Cron VPN Failure / Auth Error) ---------- */
@@ -1021,7 +1232,7 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .pipe.spinner.tint-fail { border-color: var(--fail); border-top-color: transparent; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---------- Table View (Strict Phase 1 Styling) ---------- */
+/* ---------- Table View ---------- */
 
 .table-surface,
 .mr-panel {
@@ -1596,10 +1807,12 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .cell-header .seg-control {
     margin-left: auto;
     flex: 0 0 auto;
+    padding: 2px;
+    gap: 2px;
 }
 .cell-header .seg-option {
-    padding: 3px 7px;
-    min-height: 22px;
+    padding: 0 7px;
+    height: 20px;
     font-size: 11px;
 }
 .chart-wrap {
@@ -1683,7 +1896,7 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .tip-name { flex: 1; color: var(--text-dim); white-space: nowrap; }
 .tip-val { font-family: var(--font-mono); font-weight: 600; color: var(--text); }
 
-/* ---------- Full-Workspace Smooth CR Viewer (Strict Phase 1 Design) ---------- */
+/* ---------- Full-Workspace Smooth CR Viewer ---------- */
 
 .cr-viewer-overlay {
     position: fixed;
@@ -1807,6 +2020,14 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
     font-weight: 650;
 }
 
+.cr-header-right .seg-option {
+    height: 26px;
+}
+.cr-tools-bar .compact-select {
+    height: 26px;
+    font-size: 11.5px;
+    padding: 0 26px 0 8px;
+}
 .cr-cache-pill {
     padding: 2px 7px;
     border-radius: 4px;
@@ -1980,16 +2201,25 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .seen-checkbox-label {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 3px 8px;
-    border-radius: 4px;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
     background: var(--bg);
-    border: 1px solid var(--border-subtle);
+    border: 1px solid var(--border);
     font-size: 11.5px;
+    color: var(--text);
     cursor: pointer;
     user-select: none;
+    transition: border-color 140ms var(--ease-out);
 }
-.seen-checkbox-label input { accent-color: var(--ok); margin: 0; }
+.seen-checkbox-label:hover {
+    border-color: var(--ok);
+}
+.seen-checkbox-label input[type="checkbox"]:checked {
+    background-color: var(--ok);
+    border-color: var(--ok);
+}
 
 .diff-hunk-header {
     padding: 4px 12px;
@@ -2299,7 +2529,22 @@ kbd {
     font-size: 12px;
     color: var(--text-dim);
 }
+.field-span-2 { grid-column: 1 / -1; }
 .field > span { font-weight: 500; color: var(--text); }
+.field-hint {
+    font-size: 11.5px;
+    line-height: 1.42;
+    color: var(--text-dim);
+    font-weight: 400;
+}
+.settings-group-label {
+    font-size: 11px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-dim);
+    margin-top: 4px;
+}
 
 /* Settings Shell */
 .settings-shell {
@@ -2340,6 +2585,7 @@ kbd {
     padding: 16px 20px 24px;
 }
 .settings-section { display: flex; flex-direction: column; gap: 12px; }
+.settings-section .seg-control { align-self: flex-start; }
 .settings-h3 { margin: 4px 0 0; font-size: 14px; font-weight: 650; }
 .settings-divider { border: none; border-top: 1px solid var(--border-subtle); margin: 8px 0; }
 .settings-inline-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

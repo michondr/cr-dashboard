@@ -1,4 +1,4 @@
-// Phase 4 Smooth CR Viewer (strict Phase 1 UX parity + real Phase 4 backend wiring):
+// Smooth CR Viewer:
 // - Commit-by-commit (default) | Squashed diff streaming with progressive block loading
 //   into in-memory + IndexedDB cache (visualized live on the Sublime minimap toward 100%)
 // - Unified | Side-by-side diff layout toggle (persisted in localStorage)
@@ -21,7 +21,9 @@ import {
     saveViewerPrefs,
     buildSplitHunkPairs,
     isTestFilePath,
+    orderCommitFiles,
 } from './viewer-prefs.js';
+import { triggerApiShot } from './activity.js';
 
 const LOCAL_CHECKPOINT_KEY = 'cr-dashboard-checkpoints-v4';
 const IDB_NAME = 'cr-dashboard-diff-cache-v1';
@@ -384,6 +386,7 @@ export class CrViewerController {
 
     async loadCoverage(mr, token) {
         try {
+            triggerApiShot('gitlab');
             const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/coverage`);
             const body = await resp.json().catch(() => null);
             if (token !== this.openToken) return;
@@ -423,6 +426,7 @@ export class CrViewerController {
         if (pat) headers['X-GitLab-Token'] = pat;
 
         try {
+            triggerApiShot('gitlab');
             const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/discussions`, { headers });
             const body = await resp.json().catch(() => null);
             if (token !== this.openToken) return;
@@ -669,7 +673,7 @@ export class CrViewerController {
 
         this.root.textContent = '';
 
-        // 1. Sticky CR Viewer Header (Exact Phase 1 Structure + 18px right padding on Back button)
+        // 1. Sticky CR Viewer Header
         const header = el('header', 'cr-header');
         const left = el('div', 'cr-header-left');
 
@@ -1011,28 +1015,28 @@ export class CrViewerController {
             boundary.appendChild(card);
             scroller.appendChild(boundary);
 
-            const allFiles = commit.files || [];
-            const prodFiles = allFiles.filter((f) => !(f.is_test ?? isTestFilePath(f.path, testPatterns)));
-            const testFiles = allFiles.filter((f) => (f.is_test ?? isTestFilePath(f.path, testPatterns)));
+            const shortSha = commit.short_sha || String(commit.sha || '').slice(0, 8);
+            const placement = this.prefs.testPlacement || 'end';
+            const ordered = orderCommitFiles(commit.files || [], testPatterns, placement, shortSha);
 
-            for (const file of prodFiles) {
-                scroller.appendChild(this.buildFileCard(commit.sha, file, false, showCoverage));
+            for (const file of ordered.first) {
+                scroller.appendChild(
+                    this.buildFileCard(commit.sha, file, ordered.firstIsTest, ordered.firstIsTest ? false : showCoverage),
+                );
             }
-            if (testFiles.length > 0) {
+            if (ordered.separatorLabel) {
                 const sep = el('div', 'cr-test-separator');
                 sep.append(
                     el('span', 'cr-test-sep-line'),
-                    el(
-                        'span',
-                        'cr-test-sep-pill',
-                        `TESTS START · ${testFiles.length} test ${testFiles.length === 1 ? 'file' : 'files'} in ${commit.short_sha || String(commit.sha || '').slice(0, 8)}`,
-                    ),
+                    el('span', 'cr-test-sep-pill', ordered.separatorLabel),
                     el('span', 'cr-test-sep-line'),
                 );
                 scroller.appendChild(sep);
-                for (const file of testFiles) {
-                    scroller.appendChild(this.buildFileCard(commit.sha, file, true, false));
-                }
+            }
+            for (const file of ordered.second) {
+                scroller.appendChild(
+                    this.buildFileCard(commit.sha, file, ordered.secondIsTest, ordered.secondIsTest ? false : showCoverage),
+                );
             }
         });
     }
@@ -1055,23 +1059,27 @@ export class CrViewerController {
             return;
         }
 
-        const prodFiles = files.filter((f) => !(f.is_test ?? isTestFilePath(f.path, testPatterns)));
-        const testFiles = files.filter((f) => (f.is_test ?? isTestFilePath(f.path, testPatterns)));
+        const placement = this.prefs.testPlacement || 'end';
+        const ordered = orderCommitFiles(files, testPatterns, placement);
 
-        for (const file of prodFiles) {
-            scroller.appendChild(this.buildFileCard('squashed', file, false, showCoverage));
+        for (const file of ordered.first) {
+            scroller.appendChild(
+                this.buildFileCard('squashed', file, ordered.firstIsTest, ordered.firstIsTest ? false : showCoverage),
+            );
         }
-        if (testFiles.length > 0) {
+        if (ordered.separatorLabel) {
             const sep = el('div', 'cr-test-separator');
             sep.append(
                 el('span', 'cr-test-sep-line'),
-                el('span', 'cr-test-sep-pill', `TESTS START · ${testFiles.length} test ${testFiles.length === 1 ? 'file' : 'files'}`),
+                el('span', 'cr-test-sep-pill', ordered.separatorLabel),
                 el('span', 'cr-test-sep-line'),
             );
             scroller.appendChild(sep);
-            for (const file of testFiles) {
-                scroller.appendChild(this.buildFileCard('squashed', file, true, false));
-            }
+        }
+        for (const file of ordered.second) {
+            scroller.appendChild(
+                this.buildFileCard('squashed', file, ordered.secondIsTest, ordered.secondIsTest ? false : showCoverage),
+            );
         }
     }
 
@@ -1334,6 +1342,7 @@ export class CrViewerController {
             resolveBtn.disabled = true;
             try {
                 const nextResolved = !disc.resolved;
+                triggerApiShot('gitlab');
                 const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}`, {
                     method: 'PATCH',
                     headers: {
@@ -1398,6 +1407,7 @@ export class CrViewerController {
                 }
                 sendBtn.disabled = true;
                 try {
+                    triggerApiShot('gitlab');
                     const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}/notes`, {
                         method: 'POST',
                         headers: {
@@ -1470,6 +1480,7 @@ export class CrViewerController {
             }
             submitBtn.disabled = true;
             try {
+                triggerApiShot('gitlab');
                 const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions`, {
                     method: 'POST',
                     headers: {

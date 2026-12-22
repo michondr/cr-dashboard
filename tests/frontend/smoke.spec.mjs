@@ -1189,6 +1189,29 @@ test('Phase 2: Setup Wizard auto-opens only when unconfigured, and VPN-down popu
     await page.goto('/');
     await expect(page.locator('#settings-modal')).toBeVisible();
     await expect(page.locator('#settings-modal-title')).toHaveText('First-Run Setup Wizard');
+    // Setup Wizard copy is clean user-facing product copy with clear token storage hints
+    const wizardText = (await page.locator('#settings-modal').innerText()).toLowerCase();
+    expect(wizardText).not.toContain('phase ');
+    await expect(page.locator('#settings-gitlab-form button[type="submit"]')).toHaveText('Save connection settings');
+    await expect(page.locator('#settings-content')).toContainText('AES-256-GCM');
+    await expect(page.locator('#settings-content')).toContainText('app_settings');
+    await expect(page.locator('#settings-content')).toContainText('localStorage');
+    // Toggl tab also has zero internal phase copy
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    expect((await page.locator('#settings-modal').innerText()).toLowerCase()).not.toContain('phase ');
+    // CR Viewer & Minimap tab segmented controls hug their buttons (do not stretch full-width)
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    for (const sel of ['#set-minimap-pos', '#set-diff-mode', '#set-diff-layout', '#set-test-placement']) {
+        const dims = await page.locator(sel).evaluate((el) => {
+            const buttonsWidth = [...el.querySelectorAll('.seg-option')].reduce(
+                (sum, btn) => sum + btn.getBoundingClientRect().width,
+                0,
+            );
+            return { container: el.getBoundingClientRect().width, buttons: buttonsWidth };
+        });
+        expect(dims.container - dims.buttons).toBeLessThanOrEqual(16);
+    }
+    await page.locator('#settings-nav [data-stab="gitlab"]').click();
 
     // Restore configured state and reload: modal must stay closed
     await request.post('/__test/state', { data: { settings: { configured: true } } });
@@ -1391,13 +1414,102 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(page.locator('#toggl-modal')).toBeHidden();
     await expect(overlay).toBeHidden();
 
-    // Verify Settings has the 5th CR Viewer & Minimap tab
+    // Verify Settings has the CR Viewer & Minimap tab with Test File Placement toggle
     await page.locator('#btn-settings').click();
     await page.locator('#settings-nav [data-stab="viewer"]').click();
     await expect(page.locator('#set-minimap-pos')).toBeVisible();
     await expect(page.locator('#set-diff-layout')).toBeVisible();
+    await expect(page.locator('#set-test-placement')).toBeVisible();
+
+    // Switch Test File Placement to "Start of each commit" and verify CR Viewer puts tests first
+    await page.locator('#set-test-placement [data-tp="start"]').click();
     await page.locator('#btn-settings-done').click();
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').first().click();
+    await expect(overlay).toBeVisible();
+    await page.waitForSelector('.cr-file-card');
+    const startOrder = await page.locator('.cr-file-card').evaluateAll((cards) =>
+        cards.map((c) => ({ path: c.dataset.filePath, isTest: c.classList.contains('is-test-file') })),
+    );
+    expect(startOrder[0].isTest).toBe(true);
+    expect(startOrder[1].isTest).toBe(false);
+    await expect(page.locator('.cr-test-sep-pill').first()).toContainText('TESTS END · PRODUCTION CODE');
+    await page.locator('#btn-cr-back').click();
+
+    // Restore default "End of each commit" and verify production files return first
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await page.locator('#set-test-placement [data-tp="end"]').click();
+    await page.locator('#btn-settings-done').click();
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').first().click();
+    await page.waitForSelector('.cr-file-card');
+    const endOrder = await page.locator('.cr-file-card').evaluateAll((cards) =>
+        cards.map((c) => ({ path: c.dataset.filePath, isTest: c.classList.contains('is-test-file') })),
+    );
+    expect(endOrder[0].isTest).toBe(false);
+    expect(endOrder[1].isTest).toBe(true);
+    await expect(page.locator('.cr-test-sep-pill').first()).toContainText('TESTS START');
+    await page.locator('#btn-cr-back').click();
 
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
+});
+
+test('Live pull indicator and independent GitLab/Toggl shot bubbles animate next to online counter without shifting header controls', async ({ page, request }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(300);
+
+    // Capture horizontal positions of left (#presence) and right (#user-filter-select, #btn-settings) controls
+    const beforePos = await page.evaluate(() => ({
+        presenceLeft: document.getElementById('presence').getBoundingClientRect().left,
+        userSelectLeft: document.getElementById('user-filter-select').getBoundingClientRect().left,
+        settingsLeft: document.getElementById('btn-settings').getBoundingClientRect().left,
+    }));
+
+    // Idle initially
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'false');
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'false');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'false');
+
+    // Start a refresh cycle -> pull indicator becomes active and GitLab shot fires
+    await request.post('/__test/sse', {
+        data: { type: 'cycle_started', total: 4, mr_ids: [201, 202, 204, 205], mode: 'incremental' },
+    });
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'true');
+    await expect(page.locator('#pull-indicator-label')).toHaveText('Syncing 0/4');
+    await expect(page.locator('#shot-gitlab')).toHaveClass(/is-firing/);
+
+    // Fire an independent Toggl api_call event while GitLab shot & pull indicator are active
+    await request.post('/__test/sse', {
+        data: { type: 'api_call', service: 'toggl', operation: 'time_entries' },
+    });
+    await expect(page.locator('#shot-toggl')).toHaveClass(/is-firing/);
+    // Both bubbles are active simultaneously!
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'true');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'true');
+
+    // Progress increments pull indicator counter
+    await request.post('/__test/sse', { data: { type: 'done', mr_id: 201 } });
+    await expect(page.locator('#pull-indicator-label')).toHaveText('Syncing 1/4');
+
+    // Header controls to the left and right must not shift by even 1px
+    const duringPos = await page.evaluate(() => ({
+        presenceLeft: document.getElementById('presence').getBoundingClientRect().left,
+        userSelectLeft: document.getElementById('user-filter-select').getBoundingClientRect().left,
+        settingsLeft: document.getElementById('btn-settings').getBoundingClientRect().left,
+    }));
+    expect(Math.abs(duringPos.presenceLeft - beforePos.presenceLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(duringPos.userSelectLeft - beforePos.userSelectLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(duringPos.settingsLeft - beforePos.settingsLeft)).toBeLessThanOrEqual(1);
+
+    // Cycle completion hides pull indicator smoothly
+    await request.post('/__test/sse', { data: { type: 'cycle_done', total: 4, done: 4 } });
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'false');
+
+    // Both shot bubbles fade back to inactive automatically after ~1.6s
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
 });

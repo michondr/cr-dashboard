@@ -11,7 +11,13 @@ import {
     saveViewerPrefs,
     buildSplitHunkPairs,
     isTestFilePath,
+    orderCommitFiles,
 } from '../../public/viewer-prefs.js';
+import {
+    formatPullLabel,
+    triggerApiShot,
+    resetActivityStateForTest,
+} from '../../public/activity.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -88,17 +94,19 @@ test('TogglTimerManager auto-starts, auto-pauses on MR switch/leave, and auto-re
     }
 });
 
-test('Viewer preferences persist minimap position, diff mode, diff layout, and test patterns', () => {
+test('Viewer preferences persist minimap position, diff mode, diff layout, test placement, and test patterns', () => {
     const store = memoryStorage();
     const def = loadViewerPrefs(store);
     assert.equal(def.minimapPosition, 'right');
     assert.equal(def.defaultDiffMode, 'commits');
     assert.equal(def.diffLayout, 'unified');
+    assert.equal(def.testPlacement, 'end');
 
     saveViewerPrefs({
         minimapPosition: 'left',
         defaultDiffMode: 'squashed',
         diffLayout: 'split',
+        testPlacement: 'start',
         testPatterns: ['tests/', '*.spec.ts'],
     }, store);
 
@@ -107,8 +115,32 @@ test('Viewer preferences persist minimap position, diff mode, diff layout, and t
         minimapPosition: 'left',
         defaultDiffMode: 'squashed',
         diffLayout: 'split',
+        testPlacement: 'start',
         testPatterns: ['tests/', '*.spec.ts'],
     });
+});
+
+test('orderCommitFiles places test files at end (default) or start of each commit with matching separators', () => {
+    const files = [
+        { path: 'src/Service/Handler.php' },
+        { path: 'tests/Unit/HandlerTest.php' },
+        { path: 'src/Service/Helper.php' },
+    ];
+    const patterns = ['tests/', '*Test.*'];
+
+    const atEnd = orderCommitFiles(files, patterns, 'end', 'c201a11');
+    assert.deepEqual(atEnd.first.map((f) => f.path), ['src/Service/Handler.php', 'src/Service/Helper.php']);
+    assert.equal(atEnd.firstIsTest, false);
+    assert.deepEqual(atEnd.second.map((f) => f.path), ['tests/Unit/HandlerTest.php']);
+    assert.equal(atEnd.secondIsTest, true);
+    assert.match(atEnd.separatorLabel, /TESTS START · 1 test file in c201a11/);
+
+    const atStart = orderCommitFiles(files, patterns, 'start', 'c201a11');
+    assert.deepEqual(atStart.first.map((f) => f.path), ['tests/Unit/HandlerTest.php']);
+    assert.equal(atStart.firstIsTest, true);
+    assert.deepEqual(atStart.second.map((f) => f.path), ['src/Service/Handler.php', 'src/Service/Helper.php']);
+    assert.equal(atStart.secondIsTest, false);
+    assert.match(atStart.separatorLabel, /TESTS END · PRODUCTION CODE · 2 files in c201a11/);
 });
 
 test('buildSplitHunkPairs aligns deletions and additions side by side and isTestFilePath matches patterns', () => {
@@ -129,4 +161,23 @@ test('buildSplitHunkPairs aligns deletions and additions side by side and isTest
     assert.equal(isTestFilePath('tests/Unit/HandlerTest.php'), true);
     assert.equal(isTestFilePath('src/foo.spec.ts'), true);
     assert.equal(isTestFilePath('src/Service/Handler.php'), false);
+});
+
+test('formatPullLabel formats live sync progress and triggerApiShot coalesces independently per service', () => {
+    assert.equal(formatPullLabel({ active: true, total: 0, done: 0, mode: 'incremental' }), 'Syncing…');
+    assert.equal(formatPullLabel({ active: true, total: 8, done: 3, mode: 'incremental' }), 'Syncing 3/8');
+    assert.equal(formatPullLabel({ active: true, total: 12, done: 4, mode: 'full' }), 'Full sync 4/12');
+    assert.equal(formatPullLabel({ active: true, total: 0, done: 0, mode: 'full' }), 'Full sync…');
+
+    resetActivityStateForTest();
+    assert.equal(triggerApiShot('gitlab', { nowMs: 1000 }), true);
+    // Burst within 180ms for same service coalesced
+    assert.equal(triggerApiShot('gitlab', { nowMs: 1050 }), false);
+    // Simultaneous Toggl shot fires independently without waiting for GitLab
+    assert.equal(triggerApiShot('toggl', { nowMs: 1050 }), true);
+    assert.equal(triggerApiShot('toggl', { nowMs: 1100 }), false);
+    // After coalesce window, both fire again
+    assert.equal(triggerApiShot('gitlab', { nowMs: 1250 }), true);
+    assert.equal(triggerApiShot('toggl', { nowMs: 1250 }), true);
+    resetActivityStateForTest();
 });

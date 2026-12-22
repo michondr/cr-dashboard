@@ -86,7 +86,7 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
   1. **GitLab & Auth:** Shared GitLab URL, group, optional project filter, `GITLAB_RPS`, `REQUIRED_APPROVALS`, `JIRA_URL`, Slack webhook/token, shared sync token (with live "Test connection" button calling existing probe logic), plus browser-local Personal GitLab PAT input & verification (`GET /api/v4/user`).
   2. **Schedules (Cron):** Live cron configuration (see §4.3).
   3. **Theme & Colors:** Darcula default, presets, Gaussian lightness sliders (see §4.4).
-  4. **CR Viewer & Minimap:** Minimap position (`Left | Right | Hidden`), test file glob/regex patterns, default diff mode (`Commit-by-commit | Squashed`), and diff layout (`Unified | Side-by-side`).
+  4. **CR Viewer & Minimap:** Minimap position (`Left | Right | Hidden`), test file placement (`End of each commit (default) | Start of each commit`), test file glob/regex patterns, default diff mode (`Commit-by-commit | Squashed`), and diff layout (`Unified | Side-by-side`).
   5. **Toggl & Templates:** Browser-local Toggl API token, default workspace/project/tags, and reusable entry templates (see §6.7).
 
 ### 4.3 Live Cron Schedules (PostgreSQL-Backed, Zero Restart)
@@ -135,7 +135,9 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
   - **Incremental refresh** (default click): `POST /api/refresh?mode=incremental&user=<id>` — updates MRs changed since `last_sync - 60s` plus cached open MR sub-resources.
   - **Full refresh:** `POST /api/refresh?mode=full&user=<id>` — enqueues a full backfill/reconciliation through `app:refresh-worker` (projects, open MRs, merged MRs within `RETENTION_DAYS`, sub-resources, and stale pruning).
 - Both modes execute exclusively inside `app:refresh-worker` so `GITLAB_RPS` throttling is strictly honored and live progress streams to all connected clients via Mercure `refresh` / `data` topics.
-- **Online Users Counter:** Preserve existing `● N online` indicator powered by `/api/presence` and Mercure subscriptions.
+- **Online Users Counter & Live Activity Indicators:** Preserve existing `● N online` indicator powered by `/api/presence` and Mercure subscriptions. Immediately beside it in a stable-width flex slot (never shifting left or right header buttons):
+  - **Live Pull Indicator:** Subtle pulsing pill (`Syncing…` / `Syncing X/Y` / `Full sync X/Y`) shown while a background refresh cycle is active and hidden smoothly when idle.
+  - **Independent Transient API Shot Bubbles:** Two completely independent pop-and-fade bubbles (~1.6s) — **`GitLab called`** (warm accent) and **`Toggl called`** (purple accent) — driven by throttled backend Mercure `api_call` events (~300ms per-service coalescing) and user-triggered API actions so both can appear and fade simultaneously without clobbering each other.
 
 ---
 
@@ -244,11 +246,16 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
   - **Commit-by-commit (default):** One continuous vertical stream from the oldest MR commit to the newest commit — zero clicking between commit pages.
   - **Squashed MR diff:** Single click toggles to the combined `base_sha..head_sha` diff.
   - **Unified | Side-by-side layout toggle:** Switchable directly in the CR Viewer toolbar and mirrored in Settings → CR Viewer (`localStorage`-persisted). In **Side-by-side** mode, deletions and additions pair into aligned two-column rows (old line # + code left, new line # + Cobertura coverage gutter + code right) while keeping commit/test separator bars, full-width inline discussions (reply, resolve, add new comment), vim navigation, and the Sublime minimap fully functional.
-- **Within-Commit File Ordering & Visual Separators:**
-  1. **Production files** (sorted by path).
-  2. **Distinct Test Start Separator Line** — clearly labeled horizontal divider (e.g., `TESTS · 2 files`) when a commit includes both production and test files.
-  3. **Test files** — matched by configurable patterns in Settings (default: `tests/`, `*Test.*`, `*.spec.*`, `*.test.*`).
-  4. **Distinct Commit Boundary Separator Line** — full-width structural divider showing commit index (`Commit 2 of 3`), short SHA, commit title/message, author, timestamp, and `+add / -del` stats.
+- **Within-Commit File Ordering & Visual Separators (configurable placement):**
+  - **End of each commit (default):**
+    1. **Production files** (sorted by path).
+    2. **Distinct Test Start Separator Line** — clearly labeled horizontal divider (e.g., `TESTS START · 2 test files`) when a commit includes test files.
+    3. **Test files** — matched by configurable patterns in Settings (default: `tests/`, `*Test.*`, `*.spec.*`, `*.test.*`).
+  - **Start of each commit (optional setting):**
+    1. **Test files** first.
+    2. **Distinct Tests End / Production Code Separator Line** (`TESTS END · PRODUCTION CODE · N files`) separating test files from production files.
+    3. **Production files** below.
+  - **Distinct Commit Boundary Separator Line** — full-width structural divider showing commit index (`Commit 2 of 3`), short SHA, commit title/message, author, timestamp, and `+add / -del` stats.
 - **Navigation & Ergonomics:**
   - Smooth native mouse wheel & laptop touchscreen scrolling (`touch-action: pan-y`, inertial scroll).
   - **Vim keyboard shortcuts** (active whenever no text input is focused):

@@ -38,6 +38,11 @@ final class RefreshWorkerCommand extends Command
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
+        $output->writeln('[refresh-worker] started and polling refresh queue');
+        $this->worker->setLogCallback(static function (string $message) use ($output): void {
+            $output->writeln($message);
+        });
+
         while ($this->running) {
             // The worker must survive anything a tick throws (transient DB
             // lock, unreachable hub, unexpected GitLab payload): log and keep

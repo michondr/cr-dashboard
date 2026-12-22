@@ -22,6 +22,7 @@ use function is_array;
 use function is_int;
 use function is_string;
 use function json_encode;
+use function sprintf;
 
 use const DATE_ATOM;
 
@@ -51,6 +52,9 @@ final class RefreshWorker
     /** @var null|array<int, true> Set of fetched MR ids for a full cycle, reconciled at cycle end. */
     private null|array $cycleFullFetchedIds = null;
 
+    /** @var null|(callable(string): void) */
+    private $logCallback = null;
+
     public function __construct(
         private readonly RefreshQueueStore $queue,
         private readonly GitLabClientInterface $client,
@@ -61,6 +65,14 @@ final class RefreshWorker
         private readonly null|RuntimeConfig $runtimeConfig = null,
         private readonly null|GitLabHealthService $healthService = null,
     ) {
+    }
+
+    /**
+     * @param callable(string): void $callback
+     */
+    public function setLogCallback(callable $callback): void
+    {
+        $this->logCallback = $callback;
     }
 
     public function tick(int $now): bool
@@ -81,6 +93,20 @@ final class RefreshWorker
         $userId = $this->queue->pendingUserId();
         $mode = $this->queue->pendingMode();
         $this->queue->clearPending();
+
+        // On a brand-new empty database (never synced, zero projects, zero open MRs),
+        // promote an incremental request to a full backfill so projects and all open
+        // + recent merged MRs are fetched immediately.
+        if (
+            $mode === RefreshQueueStore::MODE_INCREMENTAL
+            && $this->synchronizer->lastSync() === null
+            && $this->synchronizer->cachedProjectIds() === []
+            && $this->synchronizer->openMergeRequestRefs($now) === []
+        ) {
+            $mode = RefreshQueueStore::MODE_FULL;
+            $this->log('[refresh-worker] empty database detected; promoting incremental refresh to full backfill');
+        }
+
         $this->queue->beginCycle($now, $userId, $mode);
 
         $this->cyclePayloads = [];
@@ -95,6 +121,7 @@ final class RefreshWorker
             }
             $this->healthService?->reportSuccess($now);
         } catch (GitLabException $e) {
+            $this->log('[refresh-worker] cycle seed failed (' . $mode . '): ' . $e->getMessage());
             $this->healthService?->reportFailure($e, $now, 'refresh_worker');
             $this->queue->endCycle($now);
             $this->publish('refresh', [
@@ -108,10 +135,12 @@ final class RefreshWorker
             return true;
         }
 
+        $total = $this->queue->totalCount();
+        $this->log(sprintf('[refresh-worker] cycle_started mode=%s total=%d', $mode, $total));
         $this->publish('refresh', [
             'type' => 'cycle_started',
             'mode' => $mode,
-            'total' => $this->queue->totalCount(),
+            'total' => $total,
             'mr_ids' => $this->queue->orderedQueuedMrIds($userId),
         ]);
 
@@ -193,11 +222,8 @@ final class RefreshWorker
         ]);
 
         $fetchedIds = [];
-        foreach ([$opened, $merged] as $list) {
+        foreach ([[$opened, true], [$merged, false]] as [$list, $isOpenList]) {
             foreach ($list as $mr) {
-                if (!is_array($mr)) {
-                    continue;
-                }
                 $id = $this->intValue($mr, 'id');
                 $projectId = $this->intValue($mr, 'project_id');
                 if ($id === 0) {
@@ -211,9 +237,11 @@ final class RefreshWorker
                 }
                 $fetchedIds[$id] = true;
 
-                $isNew = !$this->synchronizer->isMergeRequestCached($id);
+                // Prioritize open MRs ahead of historical merged MRs so the
+                // live dashboard table & Kanban populate first during backfill.
+                $isNew = $isOpenList && !$this->synchronizer->isMergeRequestCached($id);
                 $this->cyclePayloads[$id] = $mr;
-                $this->queue->enqueue($id, $isNew, $now);
+                $this->queue->enqueue($id, $isNew, $isOpenList ? $now + 10_000 : $now);
             }
         }
 
@@ -230,6 +258,12 @@ final class RefreshWorker
                 $this->synchronizer->markLastSync($now);
             }
             $this->queue->endCycle($now);
+            $this->log(sprintf(
+                '[refresh-worker] cycle_done mode=%s done=%d/%d',
+                $status['mode'],
+                $status['done'],
+                $status['total'],
+            ));
             $this->publish('refresh', [
                 'type' => 'cycle_done',
                 'mode' => $status['mode'],
@@ -279,6 +313,7 @@ final class RefreshWorker
                 $this->slackNotifier->notifyNewMr($mrId);
             }
         } catch (GitLabException $e) {
+            $this->log(sprintf('[refresh-worker] mr=%d failed: %s', $mrId, $e->getMessage()));
             $this->queue->markFailed($mrId);
             $this->healthService?->reportFailure($e, $now, 'refresh_worker');
         }
@@ -312,6 +347,13 @@ final class RefreshWorker
         }
 
         $this->synchronizer->syncMergeRequestForRefresh($fresh, $onProgress);
+    }
+
+    private function log(string $message): void
+    {
+        if ($this->logCallback !== null) {
+            ($this->logCallback)($message);
+        }
     }
 
     /**

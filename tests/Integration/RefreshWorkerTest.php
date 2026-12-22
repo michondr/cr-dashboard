@@ -358,6 +358,33 @@ final class RefreshWorkerTest extends TestCase
         self::assertSame(RefreshQueueStore::MODE_FULL, $started[0]['data']['mode']);
     }
 
+    public function testIncrementalOnEmptyDbAutoPromotesToFullAndPrioritizesOpenMrsFirst(): void
+    {
+        $this->client->mergeRequests['opened'] = [
+            $this->mr(401, '2026-08-05T09:00:00+00:00'),
+        ];
+        $merged = $this->mr(402, '2026-08-04T09:00:00+00:00');
+        $merged['state'] = 'merged';
+        $merged['merged_at'] = '2026-08-04T12:00:00+00:00';
+        $this->client->mergeRequests['merged'] = [$merged];
+
+        // Request incremental on a completely empty DB (no last_sync, no projects, no MRs).
+        $this->queue->requestCycle(3000, null, RefreshQueueStore::MODE_INCREMENTAL);
+        self::assertTrue($this->worker->tick(3000));
+        self::assertSame(RefreshQueueStore::MODE_FULL, $this->queue->activeMode());
+        self::assertSame(1, $this->client->groupProjectsCalls);
+        // Open MR 401 is popped before historical merged MR 402.
+        self::assertSame([401, 402], $this->queue->orderedQueuedMrIds(null));
+
+        while ($this->queue->isActive()) {
+            $this->worker->tick(3001);
+        }
+
+        self::assertSame(1, $this->rowCount('SELECT COUNT(*) FROM projects'));
+        self::assertSame(2, $this->rowCount('SELECT COUNT(*) FROM merge_requests'));
+        self::assertSame('3001', $this->value("SELECT value FROM sync_state WHERE key = 'last_sync'"));
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();

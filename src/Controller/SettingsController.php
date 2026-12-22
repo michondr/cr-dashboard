@@ -7,6 +7,8 @@ namespace App\Controller;
 use App\Config\RuntimeConfig;
 use App\Review\Infrastructure\GitLab\Client;
 use App\Review\Infrastructure\GitLab\GitLabConnectivityClassifier;
+use App\Review\Infrastructure\Persistence\RefreshQueueStore;
+use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
@@ -17,6 +19,7 @@ use function json_decode;
 use function rawurlencode;
 use function rtrim;
 use function sprintf;
+use function time;
 use function trim;
 
 /**
@@ -28,6 +31,8 @@ final class SettingsController
     public function __construct(
         private readonly RuntimeConfig $runtimeConfig,
         private readonly Client $gitlabClient,
+        private readonly null|RefreshQueueStore $refreshQueue = null,
+        private readonly null|SyncStateStore $syncState = null,
     ) {
     }
 
@@ -45,9 +50,23 @@ final class SettingsController
             return new JsonResponse(['error' => 'Invalid JSON payload.'], 400);
         }
 
+        $wasConfigured = $this->runtimeConfig->isConfigured();
         $this->runtimeConfig->saveFromInput($payload);
 
-        return new JsonResponse($this->runtimeConfig->toPublicArray());
+        $initialSyncQueued = false;
+        if (
+            $this->runtimeConfig->isConfigured()
+            && $this->refreshQueue !== null
+            && !$this->refreshQueue->isActive()
+            && (!$wasConfigured || $this->syncState?->get('last_sync') === null)
+        ) {
+            $this->refreshQueue->requestCycle(time(), null, RefreshQueueStore::MODE_FULL);
+            $initialSyncQueued = true;
+        }
+
+        return new JsonResponse($this->runtimeConfig->toPublicArray() + [
+            'initial_sync_queued' => $initialSyncQueued,
+        ]);
     }
 
     #[Route('/api/settings/test-gitlab', name: 'api_settings_test_gitlab', methods: ['POST'])]

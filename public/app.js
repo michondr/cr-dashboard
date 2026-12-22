@@ -24,6 +24,7 @@ import {
     TogglTimerManager,
 } from './toggl.js';
 import { CrViewerController } from './cr-viewer.js';
+import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
 
 const REFRESH_MS = 60_000;
 
@@ -454,6 +455,12 @@ function handleRefreshEvent(payload) {
         return;
     }
 
+    if (payload.type === 'api_call') {
+        triggerApiShot(payload.service);
+
+        return;
+    }
+
     if (payload.type === 'cycle_started') {
         // Follow-up F1: mark every row the worker just queued so the queue
         // order is visible before the first progress event for it arrives.
@@ -461,6 +468,13 @@ function handleRefreshEvent(payload) {
         for (const row of document.querySelectorAll('.mr-row')) {
             row.classList.toggle('refresh-queued', queuedIds.has(row.dataset.mrId));
         }
+        setPullActivity({
+            active: true,
+            total: typeof payload.total === 'number' ? payload.total : queuedIds.size,
+            done: 0,
+            mode: payload.mode || 'incremental',
+        });
+        triggerApiShot('gitlab');
 
         return;
     }
@@ -470,6 +484,7 @@ function handleRefreshEvent(payload) {
             row.classList.remove('refresh-queued', 'refresh-fetching');
             row.style.removeProperty('--refresh-progress');
         }
+        setPullActivity({ active: false });
         // Rows were already patched in place per `done` event; the charts and
         // header are refreshed once per cycle here rather than once per row.
         refreshChartsAndMeta();
@@ -486,6 +501,8 @@ function handleRefreshEvent(payload) {
             const ratio = expected > 0 ? payload.requests_done / expected : 0;
             row.style.setProperty('--refresh-progress', String(Math.min(1, Math.max(0, ratio))));
         }
+        setPullActivity({ active: true });
+        triggerApiShot('gitlab');
 
         return;
     }
@@ -496,6 +513,7 @@ function handleRefreshEvent(payload) {
             row.classList.remove('refresh-fetching', 'refresh-queued');
             row.style.removeProperty('--refresh-progress');
         }
+        bumpPullDone();
 
         return;
     }
@@ -878,7 +896,7 @@ async function clearStandupApproved() {
 async function submitReviewAction(mr, action) {
     const pat = loadPersonalPat().trim();
     if (!pat) {
-        showToast('Personal GitLab PAT required — add it in Settings → GitLab & Auth.', 'warn');
+        showToast('Personal GitLab PAT required — add it in Settings → Connections & Auth.', 'warn');
         if (phase2Ui) {
             phase2Ui.openSettingsModal('gitlab', false);
         }
@@ -893,6 +911,7 @@ async function submitReviewAction(mr, action) {
         : `/api/mrs/${encodeURIComponent(String(mr.id))}/request-changes`;
 
     try {
+        triggerApiShot('gitlab');
         const response = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -998,6 +1017,8 @@ function formatCountdown(seconds) {
 
 async function triggerRefresh(mode = 'incremental') {
     const normalizedMode = mode === 'full' ? 'full' : 'incremental';
+    setPullActivity({ active: true, total: 0, done: 0, mode: normalizedMode });
+    triggerApiShot('gitlab');
     try {
         const params = new URLSearchParams({ mode: normalizedMode });
         if (state.userId) {
@@ -1006,8 +1027,8 @@ async function triggerRefresh(mode = 'incremental') {
         await fetch(`/api/refresh?${params.toString()}`, { method: 'POST' });
         showToast(
             normalizedMode === 'full'
-                ? 'Queued full refresh via app:refresh-worker'
-                : 'Queued incremental refresh via app:refresh-worker',
+                ? 'Started full refresh'
+                : 'Started incremental refresh',
             'info',
         );
     } catch {
@@ -1027,6 +1048,12 @@ async function pollRefreshStatus() {
         state.refreshCycleActive = Boolean(status.active);
         state.refreshCycleTotal = status.total || 0;
         state.refreshCycleDone = status.done || 0;
+        setPullActivity({
+            active: state.refreshCycleActive,
+            total: state.refreshCycleTotal,
+            done: state.refreshCycleDone,
+            mode: status.mode || 'incremental',
+        });
         if (state.refreshCycleActive) {
             setTimeout(pollRefreshStatus, 1000);
         } else if (state.refreshCycleTotal > 0 && !state.sseConnected) {
@@ -1037,6 +1064,7 @@ async function pollRefreshStatus() {
         }
     } catch {
         state.refreshCycleActive = false;
+        setPullActivity({ active: false });
     }
 }
 
@@ -2925,6 +2953,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? Number(String(cfg.workspace).trim())
                     : 1;
                 if (token) {
+                    triggerApiShot('toggl');
                     const resp = await fetch('/api/toggl/time-entries', {
                         method: 'POST',
                         headers: {
@@ -3166,6 +3195,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadLeaderboard();
     connectRefreshStream();
     pollPresence();
+    pollRefreshStatus();
     setInterval(pollPresence, PRESENCE_POLL_MS);
     // While SSE is connected, `data`-topic events drive targeted refetches
     // instead of this poll; it only resumes as a fallback once the stream

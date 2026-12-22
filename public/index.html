@@ -3,13 +3,13 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>CR Dashboard v2</title>
+    <title>CR Dashboard</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="stylesheet" href="vendor/uplot.min.css">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <!-- Top Application Bar (Strict Phase 1 Layout & Controls) -->
+    <!-- Top Application Bar -->
     <header class="topbar">
         <div class="topbar-brand">
             <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -19,7 +19,7 @@
                 <circle cx="13.5" cy="10" r="1.8" fill="var(--ok)"/>
                 <path d="M6.5 8.3v3.4M8.3 6.5h2.2a3 3 0 0 1 3 3v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
-            <h1 class="brand-title">CR Dashboard <span class="brand-v2">v2</span></h1>
+            <h1 class="brand-title">CR Dashboard</h1>
         </div>
 
         <!-- Primary View Switch: Kanban | Table -->
@@ -48,7 +48,7 @@
                     type="button"
                     class="btn btn-secondary btn-sm split-main"
                     id="refresh-now"
-                    title="Queue an incremental refresh cycle via app:refresh-worker"
+                    title="Run an incremental refresh of changed and open merge requests"
                 >
                     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
                     <span id="refresh-btn-label">Refresh</span>
@@ -71,7 +71,7 @@
                     </button>
                     <button type="button" class="dropdown-item" data-refresh-mode="full" role="menuitem">
                         <span class="di-title">Full refresh</span>
-                        <span class="di-desc">Full group backfill &amp; reconciliation via refresh worker</span>
+                        <span class="di-desc">Full group backfill &amp; reconciliation</span>
                     </button>
                 </div>
             </div>
@@ -88,6 +88,31 @@
             <span id="presence-count">0</span> online
         </div>
 
+        <!-- Live Pull Indicator & Independent Transient API Shot Bubbles (stable flex slot; never shifts header controls) -->
+        <div class="topbar-activity-slot" id="topbar-activity-slot">
+            <div
+                class="pull-indicator"
+                id="pull-indicator"
+                data-active="false"
+                aria-hidden="true"
+                aria-live="polite"
+                title="Active background GitLab sync / refresh pull"
+            >
+                <span class="pull-dot" aria-hidden="true"></span>
+                <span id="pull-indicator-label">Syncing…</span>
+            </div>
+            <div class="api-shot-slots" aria-live="polite">
+                <span class="api-shot api-shot-gitlab" id="shot-gitlab" data-active="false">
+                    <span class="api-shot-dot" aria-hidden="true"></span>
+                    GitLab called
+                </span>
+                <span class="api-shot api-shot-toggl" id="shot-toggl" data-active="false">
+                    <span class="api-shot-dot" aria-hidden="true"></span>
+                    Toggl called
+                </span>
+            </div>
+        </div>
+
         <!-- Persistent Shared Column Request Notification Badge -->
         <div class="col-req-wrap" id="col-req-badge-wrap" hidden>
             <button
@@ -101,8 +126,6 @@
             </button>
             <div class="popover-panel col-req-popover" id="col-req-popover" hidden></div>
         </div>
-
-        <div class="topbar-spacer"></div>
 
         <!-- Active Reviewer Filter ("My view") + Drafts Toggle -->
         <div class="user-controls">
@@ -225,7 +248,7 @@
                 <div>
                     <h2 class="modal-title" id="settings-modal-title">Settings</h2>
                     <p class="modal-subtitle" id="settings-modal-subtitle">
-                        Configure GitLab tokens, live cron schedules, Darcula theme sliders, CR viewer &amp; Toggl.
+                        Configure connections, scheduled syncs, theme colors, CR viewer, and Toggl.
                     </p>
                 </div>
                 <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">
@@ -234,7 +257,7 @@
             </div>
             <div class="settings-shell">
                 <nav class="settings-nav" id="settings-nav" aria-label="Settings sections">
-                    <button type="button" class="settings-tab active" data-stab="gitlab">GitLab &amp; Auth</button>
+                    <button type="button" class="settings-tab active" data-stab="gitlab">Connections &amp; Auth</button>
                     <button type="button" class="settings-tab" data-stab="cron">Schedules (Cron)</button>
                     <button type="button" class="settings-tab" data-stab="theme">Theme &amp; Colors</button>
                     <button type="button" class="settings-tab" data-stab="viewer">CR Viewer &amp; Minimap</button>

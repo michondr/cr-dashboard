@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Review\Infrastructure\Toggl;
 
+use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
+
 use function base64_encode;
 use function curl_error;
 use function curl_exec;
@@ -26,6 +28,10 @@ final class HttpTogglClient implements TogglClientInterface
 {
     private const API_BASE = 'https://api.track.toggl.com/api/v9';
     private const TIMEOUT_SECONDS = 15;
+
+    public function __construct(private readonly null|ApiCallActivityPublisher $activityPublisher = null)
+    {
+    }
 
     public function createTimeEntry(string $apiToken, int $workspaceId, array $payload): array
     {
@@ -75,6 +81,8 @@ final class HttpTogglClient implements TogglClientInterface
             curl_setopt($handle, CURLOPT_POSTFIELDS, $encoded === false ? '{}' : $encoded);
         }
         curl_setopt($handle, CURLOPT_HTTPHEADER, $headers);
+
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_TOGGL, $method);
 
         $body = curl_exec($handle);
         if (!is_string($body)) {

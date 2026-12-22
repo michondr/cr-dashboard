@@ -1,4 +1,4 @@
-// Phase 3: Collapsible, pointer-resizable Right Sidebar state persistence
+// Collapsible, pointer-resizable Right Sidebar state persistence
 // and 30-day Leaderboard renderer (7 directional + 3 separated neutral metrics).
 
 export const SIDEBAR_STORAGE_KEY = 'cr-dashboard-sidebar-v3';

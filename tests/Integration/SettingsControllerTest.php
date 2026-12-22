@@ -116,6 +116,17 @@ final class SettingsControllerTest extends TestCase
         self::assertSame(200, $putResponse->getStatusCode());
         $putContent = (string) $putResponse->getContent();
         self::assertStringNotContainsString($secret, $putContent);
+        $putDecoded = json_decode($putContent, true);
+        self::assertIsArray($putDecoded);
+        self::assertTrue($putDecoded['initial_sync_queued']);
+        self::assertSame(
+            '1',
+            $this->connection->fetchOne("SELECT value FROM sync_state WHERE key = 'refresh_requested'"),
+        );
+        self::assertSame(
+            'full',
+            $this->connection->fetchOne("SELECT value FROM sync_state WHERE key = 'refresh_requested_mode'"),
+        );
 
         $getRequest = Request::create('/api/settings', 'GET');
         $getResponse = $kernel->handle($getRequest);

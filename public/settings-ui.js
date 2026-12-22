@@ -1,6 +1,6 @@
-// Phase 2 Operations UI: Setup Wizard & Settings Modal (GitLab & Auth, Cron Schedules,
-// Theme + Gaussian Lightness Sliders, Toggl & Templates), Shared Column Requests badge
-// & modal, VPN-down modal & health polling, and Cron failure banner.
+// Operations & Settings UI: Setup Wizard & Settings Modal (Connections & Auth,
+// Cron Schedules, Theme + Gaussian Lightness Sliders, CR Viewer & Minimap, Toggl),
+// Shared Column Requests badge & modal, VPN-down modal & health polling, and Cron failure banner.
 
 import {
     TOKEN_META,
@@ -18,6 +18,7 @@ import {
 import { describeCron } from './cron.js';
 import { loadTogglConfig, saveTogglConfig } from './toggl.js';
 import { loadViewerPrefs, saveViewerPrefs } from './viewer-prefs.js';
+import { setPullActivity, triggerApiShot } from './activity.js';
 
 const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
 const HEALTH_POLL_MS = 30_000;
@@ -251,8 +252,8 @@ export class Phase2UiController {
         }
         if (sub) {
             sub.textContent = wizardMode
-                ? 'Configure your GitLab instance, group, and shared sync token to begin syncing.'
-                : 'Configure GitLab auth, live DB cron schedules, Darcula Gaussian sliders & Toggl.';
+                ? 'Connect your GitLab instance and optional integrations to start syncing merge requests.'
+                : 'Configure connections, scheduled syncs, theme colors, CR viewer, and Toggl.';
         }
         if (modal) {
             modal.hidden = false;
@@ -312,50 +313,119 @@ export class Phase2UiController {
             wrap.appendChild(el(
                 'div',
                 'info-callout',
-                'Welcome! Connect your GitLab instance using a shared read_api sync token. Once saved, settings take effect immediately without restarting the container.',
+                'Welcome! Enter your GitLab connection details and shared sync token below to start syncing. Changes apply immediately without restarting the container.',
             ));
         }
 
-        wrap.appendChild(el('h3', 'settings-h3', 'Shared GitLab Sync Connection (Server-Side)'));
+        wrap.appendChild(el('h3', 'settings-h3', 'Shared Server Connections'));
         wrap.appendChild(el(
             'p',
             'muted-sm',
-            'Stored on the server (encrypted at rest; never exposed back to browsers). Used by background syncs and app:refresh-worker.',
+            'Shared across all users on this instance. Used by background syncs, local Git mirrors, and issue links.',
         ));
 
         const form = el('form', 'form-stack');
         form.id = 'settings-gitlab-form';
 
-        const grid = el('div', 'form-grid-2');
-        const urlInput = this.buildField(grid, 'GitLab Base URL', 'set-gl-url', 'url', s.gitlab_url || '', 'https://gitlab.company.internal');
-        const groupInput = this.buildField(grid, 'GitLab Group Path / ID', 'set-gl-group', 'text', s.gitlab_group || '', 'engineering/platform');
+        form.appendChild(el('div', 'settings-group-label', 'GitLab (Required)'));
+        const gitlabGrid = el('div', 'form-grid-2');
+        const urlInput = this.buildField(
+            gitlabGrid,
+            'GitLab Base URL',
+            'set-gl-url',
+            'url',
+            s.gitlab_url || '',
+            'https://gitlab.example.com',
+        );
+        const groupInput = this.buildField(
+            gitlabGrid,
+            'GitLab Group Path / ID',
+            'set-gl-group',
+            'text',
+            s.gitlab_group || '',
+            'my-org/backend',
+        );
 
+        const tokenLabel = s.has_sync_token
+            ? 'Shared Sync Token (leave blank to keep current)'
+            : 'Shared Sync Token';
         const tokenPlaceholder = s.has_sync_token
             ? `Configured (${s.sync_token_preview || '••••'} via ${s.token_source}) — leave blank to keep`
-            : 'glpat-... (read_api scope)';
-        const tokenInput = this.buildField(grid, 'Shared Sync Token (optional override)', 'set-gl-token', 'password', '', tokenPlaceholder);
+            : 'glpat-... (read_api + read_repository scopes)';
+        const tokenInput = this.buildField(
+            gitlabGrid,
+            tokenLabel,
+            'set-gl-token',
+            'password',
+            '',
+            tokenPlaceholder,
+            {
+                span2: true,
+                hint: 'Stored encrypted (AES-256-GCM) in the server\'s PostgreSQL database (app_settings) for background sync and Git mirrors — never sent back to browsers.',
+            },
+        );
         tokenInput.classList.add('mono-sm');
 
-        const rpsInput = this.buildField(grid, 'Rate Limit (GITLAB_RPS)', 'set-gl-rps', 'number', String(s.gitlab_rps ?? 8), '8');
+        const rpsInput = this.buildField(
+            gitlabGrid,
+            'Rate Limit (requests/sec)',
+            'set-gl-rps',
+            'number',
+            String(s.gitlab_rps ?? 8),
+            '8',
+        );
         rpsInput.min = '0.5';
         rpsInput.max = '50';
         rpsInput.step = '0.5';
         rpsInput.classList.add('mono-sm');
 
-        const jiraInput = this.buildField(grid, 'Jira Browse URL', 'set-jira-url', 'url', s.jira_url || '', 'https://jira.company.internal/browse/');
-        const reqAppInput = this.buildField(grid, 'Required Approvals', 'set-req-app', 'number', String(s.required_approvals ?? 2), '2');
+        const reqAppInput = this.buildField(
+            gitlabGrid,
+            'Required Approvals',
+            'set-req-app',
+            'number',
+            String(s.required_approvals ?? 2),
+            '2',
+        );
         reqAppInput.min = '1';
         reqAppInput.max = '10';
         reqAppInput.classList.add('mono-sm');
 
-        const projectsInput = this.buildField(grid, 'Project Filter (comma-separated, optional)', 'set-gl-projects', 'text', s.gitlab_projects || '', 'group/app, group/lib');
-        const appUrlInput = this.buildField(grid, 'Dashboard Public URL (optional)', 'set-app-url', 'url', s.app_url || '', 'https://cr.company.internal');
-        form.appendChild(grid);
+        const projectsInput = this.buildField(
+            gitlabGrid,
+            'Project Filter (optional, comma-separated)',
+            'set-gl-projects',
+            'text',
+            s.gitlab_projects || '',
+            'my-org/app, my-org/lib',
+            { span2: true },
+        );
+        form.appendChild(gitlabGrid);
+
+        form.appendChild(el('div', 'settings-group-label', 'Integrations & Links (Optional)'));
+        const integrationsGrid = el('div', 'form-grid-2');
+        const jiraInput = this.buildField(
+            integrationsGrid,
+            'Jira Browse URL (optional)',
+            'set-jira-url',
+            'url',
+            s.jira_url || '',
+            'https://jira.example.com/browse/',
+        );
+        const appUrlInput = this.buildField(
+            integrationsGrid,
+            'Dashboard Public URL (optional)',
+            'set-app-url',
+            'url',
+            s.app_url || '',
+            'https://cr.example.com',
+        );
+        form.appendChild(integrationsGrid);
 
         const actions = el('div', 'settings-inline-actions');
-        const saveBtn = el('button', 'btn btn-primary btn-sm', 'Save GitLab settings');
+        const saveBtn = el('button', 'btn btn-primary btn-sm', 'Save connection settings');
         saveBtn.type = 'submit';
-        const testBtn = el('button', 'btn btn-secondary btn-sm', 'Test shared connection');
+        const testBtn = el('button', 'btn btn-secondary btn-sm', 'Test GitLab connection');
         testBtn.type = 'button';
         testBtn.id = 'btn-test-shared';
         const out = el('span', 'muted-sm', '');
@@ -390,7 +460,17 @@ export class Phase2UiController {
                 }
                 this.serverSettings = await resp.json();
                 tokenInput.value = '';
-                showToast('Saved shared GitLab settings', 'ok');
+                const syncStarted = Boolean(this.serverSettings.initial_sync_queued);
+                if (syncStarted) {
+                    setPullActivity({ active: true, total: 0, done: 0, mode: 'full' });
+                    triggerApiShot('gitlab');
+                }
+                showToast(
+                    syncStarted
+                        ? 'Saved connection settings — initial full sync started'
+                        : 'Saved connection settings',
+                    'ok',
+                );
                 this.onSettingsSaved(this.serverSettings);
                 if (this.wizardMode && this.serverSettings.configured) {
                     this.wizardMode = false;
@@ -398,7 +478,9 @@ export class Phase2UiController {
                 this.renderSettingsModal();
                 const freshOut = document.getElementById('test-shared-out');
                 if (freshOut) {
-                    freshOut.textContent = 'Saved live to server settings.';
+                    freshOut.textContent = syncStarted
+                        ? 'Saved live — initial full sync queued.'
+                        : 'Saved live to server settings.';
                     freshOut.className = 'status-text-ok';
                 }
                 this.checkHealth(true);
@@ -414,6 +496,7 @@ export class Phase2UiController {
             testBtn.disabled = true;
             out.textContent = 'Testing GitLab connection…';
             out.className = 'muted-sm';
+            triggerApiShot('gitlab');
             try {
                 const payload = {
                     gitlab_url: urlInput.value.trim(),
@@ -442,21 +525,22 @@ export class Phase2UiController {
         wrap.appendChild(el('hr', 'settings-divider'));
 
         // Personal GitLab PAT (browser-local ONLY)
-        wrap.appendChild(el('h3', 'settings-h3', 'Personal GitLab PAT (Browser-Only)'));
+        wrap.appendChild(el('h3', 'settings-h3', 'Personal GitLab PAT (This Browser Only)'));
         wrap.appendChild(el(
             'p',
             'muted-sm',
-            'Stored exclusively in this browser\'s localStorage — NEVER saved in shared server database tables. Prepared for reviewer write actions (Approve, Request changes, comments) in Phase 4.',
+            'Stored only in this browser\'s localStorage — never saved in PostgreSQL or shared with other users. Used for your personal Approve, Request changes, inline comments, and review checkpoints.',
         ));
 
         const patGrid = el('div', 'form-grid-2');
         const patInput = this.buildField(
             patGrid,
-            'Personal Access Token (browser-only, api scope)',
+            'Personal Access Token (api scope)',
             'set-personal-pat',
             'password',
             loadPersonalPat(),
             'glpat-... (kept only in this browser)',
+            { hint: 'Forwarded per write request via X-GitLab-Token; never stored on the server.' },
         );
         patInput.classList.add('mono-sm');
 
@@ -503,6 +587,7 @@ export class Phase2UiController {
             verifyPatBtn.disabled = true;
             patOut.textContent = 'Verifying PAT against GitLab /api/v4/user…';
             patOut.className = 'muted-sm';
+            triggerApiShot('gitlab');
             try {
                 const resp = await fetch('/api/settings/verify-pat', {
                     method: 'POST',
@@ -889,14 +974,41 @@ export class Phase2UiController {
         }
         wrap.appendChild(dlSeg);
 
-        const patHead = el('h3', 'settings-h3', 'Test File Patterns');
+        const patHead = el('h3', 'settings-h3', 'Test File Patterns & Placement');
         patHead.style.marginTop = '14px';
         wrap.appendChild(patHead);
         wrap.appendChild(el(
             'p',
             'muted-sm',
-            'Files matching any pattern below are grouped after a distinct TESTS START separator within each commit and omit Cobertura coverage bars.',
+            'Files matching any pattern below are separated from production code within each commit and omit Cobertura coverage bars.',
         ));
+
+        const tpLabel = el('div', 'settings-group-label', 'Test File Placement');
+        wrap.appendChild(tpLabel);
+        const tpSeg = el('div', 'seg-control');
+        tpSeg.id = 'set-test-placement';
+        for (const [val, label] of [
+            ['end', 'End of each commit (default)'],
+            ['start', 'Start of each commit'],
+        ]) {
+            const btn = el('button', `seg-option ${(this.viewerPrefs.testPlacement || 'end') === val ? 'active' : ''}`, label);
+            btn.type = 'button';
+            btn.dataset.tp = val;
+            btn.addEventListener('click', () => {
+                this.viewerPrefs = saveViewerPrefs({ ...this.viewerPrefs, testPlacement: val });
+                this.onViewerPrefsChanged(this.viewerPrefs);
+                this.renderSettingsModal();
+                showToast(
+                    val === 'start'
+                        ? 'Test files will appear at the start of each commit diff'
+                        : 'Test files will appear at the end of each commit diff',
+                    'info',
+                );
+            });
+            tpSeg.appendChild(btn);
+        }
+        wrap.appendChild(tpSeg);
+
         const patInput = this.buildField(
             wrap,
             'Comma-separated patterns',
@@ -916,19 +1028,27 @@ export class Phase2UiController {
         container.appendChild(wrap);
     }
 
-    // --- Toggl & Templates (Browser-Local Prep for Phase 4) ---
+    // --- Toggl & Templates (This Browser Only) ---
 
     renderSettingsToggl(container) {
         const wrap = el('div', 'settings-section');
-        wrap.appendChild(el('h3', 'settings-h3', 'Toggl Track Integration (Browser-Only)'));
+        wrap.appendChild(el('h3', 'settings-h3', 'Toggl Track Integration (This Browser Only)'));
         wrap.appendChild(el(
             'p',
             'muted-sm',
-            'Stored exclusively in this browser\'s localStorage (never sent to shared server storage). Ready for Phase 4 CR Viewer automatic review timers & max(15 min, ceil(elapsed)) logging.',
+            'Stored only in this browser\'s localStorage — never saved on the server or shared with other users. Used by the CR Viewer\'s automatic review timers and rounded time logging (minimum 15 min).',
         ));
 
         const grid = el('div', 'form-grid-2');
-        const tokInput = this.buildField(grid, 'Personal Toggl API Token', 'tgl-token', 'password', this.togglConfig.token, 'Toggl API token');
+        const tokInput = this.buildField(
+            grid,
+            'Personal Toggl API Token',
+            'tgl-token',
+            'password',
+            this.togglConfig.token,
+            'Toggl API token (kept only in this browser)',
+            { hint: 'Sent only when you submit a time entry; never stored on the server.' },
+        );
         tokInput.classList.add('mono-sm');
         const wsInput = this.buildField(grid, 'Default Workspace', 'tgl-ws', 'text', this.togglConfig.workspace, 'Workspace name or ID');
         const projInput = this.buildField(grid, 'Default Project', 'tgl-proj', 'text', this.togglConfig.defaultProject, 'cr');
@@ -1151,6 +1271,9 @@ export class Phase2UiController {
 
     async checkHealth(force = false) {
         try {
+            if (force) {
+                triggerApiShot('gitlab');
+            }
             const resp = force
                 ? await fetch('/api/health/gitlab/retry', { method: 'POST' })
                 : await fetch('/api/health/gitlab');
@@ -1266,8 +1389,8 @@ export class Phase2UiController {
         }
     }
 
-    buildField(parent, labelText, id, type, value, placeholder) {
-        const label = el('label', 'field');
+    buildField(parent, labelText, id, type, value, placeholder, options = {}) {
+        const label = el('label', options.span2 ? 'field field-span-2' : 'field');
         label.appendChild(el('span', '', labelText));
         const input = document.createElement('input');
         input.id = id;
@@ -1276,6 +1399,9 @@ export class Phase2UiController {
         input.value = value;
         if (placeholder) input.placeholder = placeholder;
         label.appendChild(input);
+        if (options.hint) {
+            label.appendChild(el('small', 'field-hint', options.hint));
+        }
         parent.appendChild(label);
         return input;
     }

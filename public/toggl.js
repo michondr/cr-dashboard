@@ -1,4 +1,4 @@
-// Phase 4 Toggl Track time tracking:
+// Toggl Track time tracking:
 // - Per-user browser-local config & reusable entry templates (never persisted in shared DB)
 // - Auto-start timer on opening an MR, auto-pause on leaving/switching MRs, auto-resume on return
 // - Billable duration rounding: max(15 min, ceil(total elapsed seconds / 60))

@@ -1,4 +1,4 @@
-// Phase 3: 3-Column Reviewer Kanban pure classification/ordering helpers & renderer.
+// 3-Column Reviewer Kanban pure classification/ordering helpers & renderer.
 // Owner-locked left-to-right column order:
 //   1. Rejected (waiting for fixes)     [left]
 //   2. Needs my review                  [middle: Returned pinned at top + Show/Hide Drafts]

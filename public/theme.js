@@ -26,7 +26,7 @@ export const THEME_PRESETS = {
     },
     midnight: {
         name: 'Midnight Slate',
-        subtitle: 'High-contrast deep navy (v1 heritage)',
+        subtitle: 'High-contrast deep navy',
         tokens: {
             '--bg': '#0f1420',
             '--panel': '#171d2b',
