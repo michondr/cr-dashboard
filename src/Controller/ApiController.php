@@ -14,7 +14,9 @@ use Symfony\Component\Routing\Attribute\Route;
 use function ctype_digit;
 use function in_array;
 use function is_string;
+use function strtolower;
 use function time;
+use function trim;
 
 final class ApiController
 {
@@ -28,11 +30,12 @@ final class ApiController
         $granularity = $this->resolveGranularity($request);
         $user = $this->resolveUser($request);
         $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
+        $includeStale = $this->resolveIncludeStale($request);
         $now = time();
 
         // Freshness is driven by the SSE refresh worker (POST /api/refresh)
         // and the cron syncs; the web process never spawns a sync itself.
-        return new JsonResponse($this->apiBuilder->build($granularity, $now, $user, $excludeUsers));
+        return new JsonResponse($this->apiBuilder->build($granularity, $now, $user, $excludeUsers, $includeStale));
     }
 
     #[Route('/api/users', name: 'api_users', methods: ['GET'])]
@@ -45,14 +48,15 @@ final class ApiController
      * Single-MR payload for SSE-driven row patches: same shape as one element
      * of `mrs` in `/api/data`, without the metrics/users/meta overhead. 404
      * (with `mr: null`) when the MR is not cached, no longer open, or hidden
-     * by the optional `?user=` / `?exclude_users=` filters — the frontend
-     * treats that as "remove the row".
+     * by the optional `?user=` / `?exclude_users=` / stale filters — the
+     * frontend treats that as "remove the row".
      */
     #[Route('/api/mr/{id}', name: 'api_mr', methods: ['GET'], requirements: ['id' => '\d+'])]
     public function mr(Request $request, int $id): JsonResponse
     {
         $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
-        $mr = $this->apiBuilder->buildMr($id, time(), $this->resolveUser($request), $excludeUsers);
+        $includeStale = $this->resolveIncludeStale($request);
+        $mr = $this->apiBuilder->buildMr($id, time(), $this->resolveUser($request), $excludeUsers, $includeStale);
 
         return new JsonResponse(['mr' => $mr], $mr === null ? 404 : 200);
     }
@@ -80,5 +84,12 @@ final class ApiController
         $id = (int) $raw;
 
         return $id > 0 ? $id : null;
+    }
+
+    private function resolveIncludeStale(Request $request): bool
+    {
+        $raw = $request->query->get('include_stale');
+
+        return is_string($raw) && in_array(strtolower(trim($raw)), ['1', 'true', 'yes'], true);
     }
 }

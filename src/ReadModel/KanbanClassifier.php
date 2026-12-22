@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\ReadModel;
 
+use App\Config\AppConfig;
+
 use function in_array;
 use function is_string;
 use function max;
@@ -13,15 +15,18 @@ use function max;
  *
  * Strict precedence for a selected reviewer U on MR M (author != U):
  *  1. Approved (Standup): U approved M (overrides open discussions / prior
- *     rejections) — including already-merged MRs — unless cleared by U via
- *     "Clear approved" at or after the approval timestamp.
- *  2. Returned after changes (pinned at top of Needs my review): open M, not
- *     approved by U, U previously requested changes OR started an unresolved
- *     discussion, AND a newer commit SHA arrived afterward.
+ *     rejections) — including already-merged or stale MRs — unless cleared by U
+ *     via "Clear approved" at or after the approval timestamp.
+ *  2. Returned after changes (pinned at top of Needs my review): open non-stale
+ *     M (or stale when `$includeStale` is true), not approved by U, U previously
+ *     requested changes OR started an unresolved discussion, AND a newer commit
+ *     SHA arrived afterward.
  *  3. Rejected (waiting for fixes): open M, not approved by U, U requested
  *     changes OR started an unresolved discussion, AND no newer commit SHA
  *     has arrived yet.
- *  4. Needs my review (untouched): remaining open MRs.
+ *  4. Needs my review (untouched): remaining open non-stale MRs (stale MRs older
+ *     than {@see AppConfig::STALE_DAYS} are excluded by default unless
+ *     `$includeStale` is true).
  */
 final class KanbanClassifier
 {
@@ -30,6 +35,17 @@ final class KanbanClassifier
     public const BUCKET_APPROVED = 'approved';
     public const BUCKET_APPROVED_CLEARED = 'approved_cleared';
     public const BUCKET_AUTHORED = 'authored';
+
+    /**
+     * An open MR is stale once its age exceeds {@see AppConfig::STALE_DAYS} (60 days).
+     *
+     * @param array<string, int|float|string|null> $mr
+     */
+    public static function isStale(array $mr, int $now): bool
+    {
+        return (string) ($mr['state'] ?? '') === 'opened'
+            && ($now - (int) ($mr['created_at'] ?? 0)) > (AppConfig::STALE_DAYS * 86400);
+    }
 
     /**
      * Resolves an MR's current head commit SHA from `merge_requests.head_sha`
@@ -100,11 +116,14 @@ final class KanbanClassifier
         int $userId,
         null|array $reviewState = null,
         null|array $standupClear = null,
+        null|int $now = null,
+        bool $includeStale = false,
     ): array {
         $mrId = (int) $mr['id'];
         $state = (string) $mr['state'];
         $authorId = (int) $mr['author_id'];
         $headSha = $this->headShaFor($mr, $dataset);
+        $isStale = $now !== null && self::isStale($mr, $now);
 
         $userUnresolvedCount = 0;
         $latestUnresolvedAt = null;
@@ -184,7 +203,20 @@ final class KanbanClassifier
             $shaChanged = $headSha !== null && $anchorSha !== null && $headSha !== $anchorSha;
 
             // Rule 2: Returned after changes (pinned at top of Needs my review).
+            // Stale MRs do not require review/approval unless explicitly included.
             if ($shaChanged || $commitsAfterAnchor > 0) {
+                if ($isStale && !$includeStale) {
+                    return [
+                        'bucket' => null,
+                        'returned_after_changes' => false,
+                        'new_commits_since_review' => 0,
+                        'head_sha' => $headSha,
+                        'reviewer_requested_changes' => $requestedChangesAt !== null,
+                        'user_unresolved_discussions' => $userUnresolvedCount,
+                        'approved_by_user' => false,
+                    ];
+                }
+
                 return [
                     'bucket' => self::BUCKET_NEEDS_REVIEW,
                     'returned_after_changes' => true,
@@ -209,6 +241,19 @@ final class KanbanClassifier
         }
 
         // Rule 4: Needs my review (untouched).
+        // Stale MRs do not require review/approval by default unless toggled on.
+        if ($isStale && !$includeStale) {
+            return [
+                'bucket' => null,
+                'returned_after_changes' => false,
+                'new_commits_since_review' => 0,
+                'head_sha' => $headSha,
+                'reviewer_requested_changes' => false,
+                'user_unresolved_discussions' => 0,
+                'approved_by_user' => false,
+            ];
+        }
+
         return [
             'bucket' => self::BUCKET_NEEDS_REVIEW,
             'returned_after_changes' => false,

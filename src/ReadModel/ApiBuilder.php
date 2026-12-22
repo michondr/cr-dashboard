@@ -61,6 +61,7 @@ final class ApiBuilder
         int $now,
         null|int $user = null,
         array $excludeUsers = [],
+        bool $includeStale = false,
     ): array {
         $fullDataset = $this->dataset->load();
         $dataset = $fullDataset->excludingUsers($excludeUsers);
@@ -78,10 +79,18 @@ final class ApiBuilder
             'meta' => $this->buildMeta($now),
             'users' => $this->buildUsers($dataset),
             'all_users' => $this->buildUsers($fullDataset),
-            'mrs' => $this->buildMrs($dataset, $projects, $now, $user, $reviewStates, $standupClear),
+            'mrs' => $this->buildMrs($dataset, $projects, $now, $user, $reviewStates, $standupClear, $includeStale),
             'kanban' => $user === null
                 ? null
-                : $this->buildKanbanFromDataset($dataset, $projects, $now, $user, $reviewStates, $standupClear),
+                : $this->buildKanbanFromDataset(
+                    $dataset,
+                    $projects,
+                    $now,
+                    $user,
+                    $reviewStates,
+                    $standupClear,
+                    $includeStale,
+                ),
             'metrics' => $metrics,
         ];
     }
@@ -108,30 +117,48 @@ final class ApiBuilder
      *   needs_review: list<array<string, mixed>>,
      *   approved_standup: list<array<string, mixed>>,
      *   authored: list<array<string, mixed>>,
-     *   standup_cleared_at: null|string
+     *   standup_cleared_at: null|string,
+     *   stale_needs_review_count: int
      * }
      */
-    public function buildKanban(int $userId, int $now, array $excludeUsers = []): array
-    {
+    public function buildKanban(
+        int $userId,
+        int $now,
+        array $excludeUsers = [],
+        bool $includeStale = false,
+    ): array {
         $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
         $projects = $this->dataset->projectInfos();
         $reviewStates = $this->reviewStates?->forUser($userId) ?? [];
         $standupClear = $this->standupClears?->getForUser($userId);
 
-        return $this->buildKanbanFromDataset($dataset, $projects, $now, $userId, $reviewStates, $standupClear);
+        return $this->buildKanbanFromDataset(
+            $dataset,
+            $projects,
+            $now,
+            $userId,
+            $reviewStates,
+            $standupClear,
+            $includeStale,
+        );
     }
 
     /**
      * Payload for a single open MR (same shape as one element of `mrs` in the
      * full payload), or null when the MR is not cached, not open, or hidden by
-     * the "my view" / hidden-users filters.
+     * the "my view" / hidden-users / stale filters.
      *
      * @param list<string> $excludeUsers
      *
      * @return array<string, mixed>|null
      */
-    public function buildMr(int $id, int $now, null|int $user = null, array $excludeUsers = []): null|array
-    {
+    public function buildMr(
+        int $id,
+        int $now,
+        null|int $user = null,
+        array $excludeUsers = [],
+        bool $includeStale = false,
+    ): null|array {
         $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
         $approvedByUser = $user === null ? [] : $this->approverMrIdsByUser($dataset, $user);
         $reviewStates = $user === null ? [] : ($this->reviewStates?->forUser($user) ?? []);
@@ -141,7 +168,7 @@ final class ApiBuilder
             if (
                 (int) $mr['id'] === $id
                 && (string) $mr['state'] === 'opened'
-                && $this->visibleToUser($mr, $user, $approvedByUser)
+                && $this->visibleToUser($mr, $user, $approvedByUser, $now, $includeStale)
             ) {
                 $classification = $user === null
                     ? null
@@ -151,6 +178,8 @@ final class ApiBuilder
                         $user,
                         $reviewStates[$id] ?? null,
                         $standupClear,
+                        $now,
+                        $includeStale,
                     );
 
                 return $this->buildMrRow($mr, $this->dataset->projectInfos(), $dataset, $now, $classification);
@@ -231,6 +260,7 @@ final class ApiBuilder
         null|int $user,
         array $reviewStates,
         null|array $standupClear,
+        bool $includeStale = false,
     ): array {
         $approvedByUser = $user === null ? [] : $this->approverMrIdsByUser($dataset, $user);
 
@@ -239,7 +269,7 @@ final class ApiBuilder
             if ((string) $mr['state'] !== 'opened') {
                 continue;
             }
-            if (!$this->visibleToUser($mr, $user, $approvedByUser)) {
+            if (!$this->visibleToUser($mr, $user, $approvedByUser, $now, $includeStale)) {
                 continue;
             }
             $mrId = (int) $mr['id'];
@@ -251,6 +281,8 @@ final class ApiBuilder
                     $user,
                     $reviewStates[$mrId] ?? null,
                     $standupClear,
+                    $now,
+                    $includeStale,
                 );
             $rows[] = $this->buildMrRow($mr, $projects, $dataset, $now, $classification);
         }
@@ -260,8 +292,9 @@ final class ApiBuilder
 
     /**
      * Builds the 3-column Kanban payload for `$userId`:
-     * Rejected (left) -> Needs my review (middle, Returned pinned at top) ->
-     * Approved (Standup) (right, including already-merged MRs until cleared).
+     * Rejected (left) -> Needs my review (middle, Returned pinned at top; stale
+     * MRs excluded by default unless `$includeStale` is true) -> Approved
+     * (Standup) (right, including already-merged & approved stale MRs until cleared).
      *
      * @param array<int, array{id: int, path_with_namespace: string, name: string, avatar_url: string|null}> $projects
      * @param array<int, array{
@@ -282,7 +315,8 @@ final class ApiBuilder
      *   needs_review: list<array<string, mixed>>,
      *   approved_standup: list<array<string, mixed>>,
      *   authored: list<array<string, mixed>>,
-     *   standup_cleared_at: null|string
+     *   standup_cleared_at: null|string,
+     *   stale_needs_review_count: int
      * }
      */
     private function buildKanbanFromDataset(
@@ -292,24 +326,43 @@ final class ApiBuilder
         int $userId,
         array $reviewStates,
         null|array $standupClear,
+        bool $includeStale = false,
     ): array {
         $rejected = [];
         $needsReturned = [];
         $needsUntouched = [];
         $approvedStandup = [];
         $authored = [];
+        $staleNeedsReviewCount = 0;
 
         foreach ($dataset->mrs as $mr) {
             $mrId = (int) $mr['id'];
+            $isStale = KanbanClassifier::isStale($mr, $now);
             $classification = $this->kanbanClassifier->classify(
                 $mr,
                 $dataset,
                 $userId,
                 $reviewStates[$mrId] ?? null,
                 $standupClear,
+                $now,
+                $includeStale,
             );
             $bucket = $classification['bucket'];
             if ($bucket === null || $bucket === KanbanClassifier::BUCKET_APPROVED_CLEARED) {
+                if ($isStale && !$includeStale) {
+                    $withStale = $this->kanbanClassifier->classify(
+                        $mr,
+                        $dataset,
+                        $userId,
+                        $reviewStates[$mrId] ?? null,
+                        $standupClear,
+                        $now,
+                        true,
+                    );
+                    if ($withStale['bucket'] === KanbanClassifier::BUCKET_NEEDS_REVIEW) {
+                        $staleNeedsReviewCount++;
+                    }
+                }
                 continue;
             }
 
@@ -317,6 +370,9 @@ final class ApiBuilder
             if ($bucket === KanbanClassifier::BUCKET_REJECTED) {
                 $rejected[] = $row;
             } elseif ($bucket === KanbanClassifier::BUCKET_NEEDS_REVIEW) {
+                if ($isStale) {
+                    $staleNeedsReviewCount++;
+                }
                 if ($classification['returned_after_changes']) {
                     $needsReturned[] = $row;
                 } else {
@@ -355,25 +411,38 @@ final class ApiBuilder
             'approved_standup' => $approvedStandup,
             'authored' => $authored,
             'standup_cleared_at' => $standupClear === null ? null : $this->iso($standupClear['cleared_at']),
+            'stale_needs_review_count' => $staleNeedsReviewCount,
         ];
     }
 
     /**
-     * The "my view" list filter: keep MRs I authored, and MRs I have not
-     * reviewed yet (not mine and not yet approved by me). Drop MRs I already
-     * approved — they are not waiting on my review. Shared by the full list
-     * and the single-MR row patch so the two can never disagree.
+     * The "my view" list filter: keep MRs I authored, and non-stale MRs I have
+     * not reviewed yet (not mine and not yet approved by me). Stale MRs of
+     * other authors are excluded unless `$includeStale` is true — stale MRs do
+     * not require the user's approval. Shared by the full list and the
+     * single-MR row patch so the two can never disagree.
      *
      * @param array<string, int|float|string|null> $mr
      * @param array<int, true> $approvedByUser
      */
-    private function visibleToUser(array $mr, null|int $user, array $approvedByUser): bool
-    {
+    private function visibleToUser(
+        array $mr,
+        null|int $user,
+        array $approvedByUser,
+        int $now,
+        bool $includeStale = false,
+    ): bool {
         if ($user === null) {
             return true;
         }
+        if ((int) $mr['author_id'] === $user) {
+            return true;
+        }
+        if (array_key_exists((int) $mr['id'], $approvedByUser)) {
+            return false;
+        }
 
-        return (int) $mr['author_id'] === $user || !array_key_exists((int) $mr['id'], $approvedByUser);
+        return $includeStale || !KanbanClassifier::isStale($mr, $now);
     }
 
     /**

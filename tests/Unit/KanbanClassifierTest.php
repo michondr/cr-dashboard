@@ -237,6 +237,67 @@ final class KanbanClassifierTest extends TestCase
         self::assertFalse($result['returned_after_changes']);
     }
 
+    public function testStaleMrsAreExcludedFromNeedsReviewByDefaultButApprovedStandupIsUnaffected(): void
+    {
+        $staleCreatedAt = self::NOW - (65 * 86400);
+        $staleUntouched = $this->mr(108, authorId: 1, state: 'opened', headSha: 'sha_s1');
+        $staleUntouched['created_at'] = $staleCreatedAt;
+
+        $staleReturned = $this->mr(109, authorId: 1, state: 'opened', headSha: 'sha_s2_new');
+        $staleReturned['created_at'] = $staleCreatedAt;
+
+        $staleApproved = $this->mr(110, authorId: 1, state: 'opened', headSha: 'sha_s3');
+        $staleApproved['created_at'] = $staleCreatedAt;
+
+        $dataset = new Dataset(
+            users: [],
+            mrs: [$staleUntouched, $staleReturned, $staleApproved],
+            approvals: [
+                ['merge_request_id' => 110, 'user_id' => 2, 'created_at' => self::NOW - 600],
+            ],
+            discussions: [],
+            commits: [
+                ['merge_request_id' => 109, 'sha' => 'sha_s2_new', 'committed_date' => self::NOW - 120, 'current' => 1],
+            ],
+            pipelines: [],
+            jobs: [],
+        );
+
+        $returnedState = [
+            'merge_request_id' => 109,
+            'user_id' => 2,
+            'requested_changes_at' => self::NOW - 3600,
+            'requested_changes_sha' => 'sha_s2_old',
+            'discussion_at' => null,
+            'discussion_sha' => null,
+            'approved_at' => null,
+            'updated_at' => self::NOW - 3600,
+        ];
+
+        $classifier = new KanbanClassifier();
+        self::assertTrue(KanbanClassifier::isStale($staleUntouched, self::NOW));
+
+        // Default ($includeStale = false): stale MRs do not enter Needs my review
+        $untouchedDefault = $classifier->classify($staleUntouched, $dataset, 2, null, null, self::NOW, false);
+        self::assertNull($untouchedDefault['bucket']);
+
+        $returnedDefault = $classifier->classify($staleReturned, $dataset, 2, $returnedState, null, self::NOW, false);
+        self::assertNull($returnedDefault['bucket']);
+        self::assertFalse($returnedDefault['returned_after_changes']);
+
+        // Approved stale MR stays in Approved (Standup) unaffected
+        $approvedDefault = $classifier->classify($staleApproved, $dataset, 2, null, null, self::NOW, false);
+        self::assertSame(KanbanClassifier::BUCKET_APPROVED, $approvedDefault['bucket']);
+
+        // Explicit opt-in ($includeStale = true): stale MRs appear in Needs my review
+        $untouchedOptIn = $classifier->classify($staleUntouched, $dataset, 2, null, null, self::NOW, true);
+        self::assertSame(KanbanClassifier::BUCKET_NEEDS_REVIEW, $untouchedOptIn['bucket']);
+
+        $returnedOptIn = $classifier->classify($staleReturned, $dataset, 2, $returnedState, null, self::NOW, true);
+        self::assertSame(KanbanClassifier::BUCKET_NEEDS_REVIEW, $returnedOptIn['bucket']);
+        self::assertTrue($returnedOptIn['returned_after_changes']);
+    }
+
     /**
      * @return array<string, int|float|string|null>
      */

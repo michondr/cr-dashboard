@@ -7,8 +7,30 @@
 export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved'];
 
 export const VIEW_STORAGE_KEY = 'cr-dashboard-view-v3';
+export const SHOW_STALE_STORAGE_KEY = 'cr-dashboard-show-stale-v3';
 export const VIEW_TABLE = 'table';
 export const VIEW_KANBAN = 'kanban';
+
+export function loadShowStale(storage = getLocalStorage()) {
+    try {
+        const raw = storage ? storage.getItem(SHOW_STALE_STORAGE_KEY) : null;
+        return raw === '1' || raw === 'true';
+    } catch {
+        return false;
+    }
+}
+
+export function saveShowStale(showStale, storage = getLocalStorage()) {
+    const normalized = Boolean(showStale);
+    try {
+        if (storage) {
+            storage.setItem(SHOW_STALE_STORAGE_KEY, normalized ? '1' : '0');
+        }
+    } catch {
+        // Ignore storage errors
+    }
+    return normalized;
+}
 
 export function loadWorkspaceView(storage = getLocalStorage()) {
     try {
@@ -33,12 +55,13 @@ export function saveWorkspaceView(view, storage = getLocalStorage()) {
 
 /**
  * Pure helper to prepare Kanban columns from an API `/api/data` or `/api/kanban`
- * payload for a given `hideDrafts` setting. Guarantees:
+ * payload for given `hideDrafts` and `showStale` settings. Guarantees:
+ *  - Stale MRs (>60 days old) are excluded from `needs_review` by default unless `showStale` is true.
  *  - Returned-after-changes MRs are pinned strictly above untouched MRs in `needs_review`.
  *  - Draft MRs are filtered out of `needs_review` (and `authored`) when `hideDrafts` is true.
- *  - Approved (Standup) keeps both open and already-merged MRs (approval takes precedence).
+ *  - Approved (Standup) keeps open, stale, and already-merged MRs (approval takes precedence).
  */
-export function prepareKanbanColumns(kanbanPayload, hideDrafts = false) {
+export function prepareKanbanColumns(kanbanPayload, hideDrafts = false, showStale = false) {
     if (!kanbanPayload || typeof kanbanPayload !== 'object') {
         return {
             rejected: [],
@@ -47,12 +70,17 @@ export function prepareKanbanColumns(kanbanPayload, hideDrafts = false) {
             approved: [],
             authored: [],
             standupClearedAt: null,
+            staleNeedsReviewCount: 0,
         };
     }
 
     const rejected = Array.isArray(kanbanPayload.rejected) ? [...kanbanPayload.rejected] : [];
     const rawNeeds = Array.isArray(kanbanPayload.needs_review) ? kanbanPayload.needs_review : [];
-    const filteredNeeds = hideDrafts ? rawNeeds.filter((mr) => mr.draft !== true) : [...rawNeeds];
+    const filteredNeeds = rawNeeds.filter((mr) => {
+        if (hideDrafts && mr.draft === true) return false;
+        if (!showStale && mr.stale === true) return false;
+        return true;
+    });
 
     const needsReturned = filteredNeeds.filter((mr) => mr.returned_after_changes === true);
     const needsUntouched = filteredNeeds.filter((mr) => mr.returned_after_changes !== true);
@@ -60,6 +88,10 @@ export function prepareKanbanColumns(kanbanPayload, hideDrafts = false) {
     const approved = Array.isArray(kanbanPayload.approved_standup) ? [...kanbanPayload.approved_standup] : [];
     const rawAuthored = Array.isArray(kanbanPayload.authored) ? kanbanPayload.authored : [];
     const authored = hideDrafts ? rawAuthored.filter((mr) => mr.draft !== true) : [...rawAuthored];
+    const staleCountFromPayload = Number(kanbanPayload.stale_needs_review_count);
+    const staleNeedsReviewCount = Number.isFinite(staleCountFromPayload) && staleCountFromPayload >= 0
+        ? staleCountFromPayload
+        : rawNeeds.filter((mr) => mr.stale === true).length;
 
     return {
         rejected,
@@ -68,6 +100,7 @@ export function prepareKanbanColumns(kanbanPayload, hideDrafts = false) {
         approved,
         authored,
         standupClearedAt: kanbanPayload.standup_cleared_at || null,
+        staleNeedsReviewCount,
     };
 }
 
@@ -117,11 +150,13 @@ export function renderKanbanBoard(container, {
     data,
     userId,
     hideDrafts,
+    showStale = false,
     showAuthoredStrip,
     jiraUrl,
     busyMrIds,
     onSelectUser,
     onToggleHideDrafts,
+    onToggleShowStale,
     onToggleAuthoredStrip,
     onClearApproved,
     onApproveMr,
@@ -164,7 +199,7 @@ export function renderKanbanBoard(container, {
         name: `User #${userId}`,
     };
 
-    const cols = prepareKanbanColumns(data && data.kanban, hideDrafts);
+    const cols = prepareKanbanColumns(data && data.kanban, hideDrafts, showStale);
 
     // Sub-toolbar above the 3 columns
     const toolbar = el('div', 'surface-toolbar kanban-toolbar');
@@ -239,7 +274,7 @@ export function renderKanbanBoard(container, {
     }
     colRejected.appendChild(rejBody);
 
-    // Column 2 (MIDDLE): Needs my review (Returned pinned at top + Show/Hide Drafts toggle)
+    // Column 2 (MIDDLE): Needs my review (Returned pinned at top + Show stale & Show/Hide Drafts toggles)
     const colNeeds = el('section', 'kanban-col');
     colNeeds.dataset.col = 'needs_review';
     colNeeds.setAttribute('aria-label', 'Needs my review');
@@ -250,13 +285,27 @@ export function renderKanbanBoard(container, {
         el('h2', 'kanban-col-title', 'Needs my review'),
         el('span', 'col-count', String(cols.needsReturned.length + cols.needsUntouched.length)),
     );
+    const needsControls = el('div', 'kanban-col-controls');
+    const staleBtn = el('button', `btn btn-ghost btn-xs kanban-stale-toggle${showStale ? ' is-active' : ''}`);
+    staleBtn.type = 'button';
+    staleBtn.id = 'btn-kanban-stale-toggle';
+    staleBtn.setAttribute('aria-pressed', String(Boolean(showStale)));
+    staleBtn.textContent = showStale
+        ? 'Hide stale'
+        : (cols.staleNeedsReviewCount > 0 ? `Show stale (${cols.staleNeedsReviewCount})` : 'Show stale');
+    staleBtn.title = 'Show or hide stale MRs (>60 days old) in Needs my review';
+    if (onToggleShowStale) {
+        staleBtn.addEventListener('click', onToggleShowStale);
+    }
     const draftsBtn = el('button', 'btn btn-ghost btn-xs kanban-drafts-toggle');
     draftsBtn.type = 'button';
     draftsBtn.id = 'btn-kanban-drafts-toggle';
+    draftsBtn.setAttribute('aria-pressed', String(!hideDrafts));
     draftsBtn.textContent = hideDrafts ? 'Show drafts' : 'Hide drafts';
     draftsBtn.title = 'Toggle visibility of Draft MRs in Needs my review';
     draftsBtn.addEventListener('click', onToggleHideDrafts);
-    needsHead.append(needsTitleWrap, draftsBtn);
+    needsControls.append(staleBtn, draftsBtn);
+    needsHead.append(needsTitleWrap, needsControls);
     colNeeds.appendChild(needsHead);
 
     const needsBody = el('div', 'kanban-col-body');

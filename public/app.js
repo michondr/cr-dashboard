@@ -6,6 +6,8 @@ import {
     VIEW_KANBAN,
     loadWorkspaceView,
     saveWorkspaceView,
+    loadShowStale,
+    saveShowStale,
     renderKanbanBoard,
 } from './kanban.js';
 import {
@@ -214,6 +216,7 @@ let state = {
     bucket: 'day',
     userId: readUserId(),
     hideDrafts: readHideDrafts(),
+    showStale: loadShowStale(),
     view: loadWorkspaceView(),
     sidebar: loadSidebarState(),
     showAuthoredStrip: false,
@@ -555,12 +558,19 @@ function appendExcludeUsersParam(params) {
     }
 }
 
+function appendIncludeStaleParam(params) {
+    if (state.showStale) {
+        params.set('include_stale', '1');
+    }
+}
+
 function buildDataFingerprint(data, bucket) {
     const excludeKey = formatExcludeUsersParam(state.hiddenUsers);
+    const staleKey = state.showStale ? '1' : '0';
     const mrSig = (data.mrs || [])
         .map((m) => `${m.id}:${m.updated_at || ''}:${m.approvals_count ?? 0}:${m.state || ''}`)
         .join(',');
-    return `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}|${excludeKey}|${mrSig}`;
+    return `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}|${excludeKey}|${staleKey}|${mrSig}`;
 }
 
 function updateTableHeadingAndSummary() {
@@ -677,6 +687,7 @@ async function refetchAndPatchRow(mrId) {
             params.set('user', state.userId);
         }
         appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const query = params.toString();
         const response = await fetch(
             `/api/mr/${encodeURIComponent(String(mrId))}${query ? `?${query}` : ''}`,
@@ -914,6 +925,7 @@ function renderKanban() {
         data: chartData,
         userId: state.userId,
         hideDrafts: state.hideDrafts,
+        showStale: state.showStale,
         showAuthoredStrip: state.showAuthoredStrip,
         jiraUrl: state.jiraUrl || '',
         busyMrIds,
@@ -939,6 +951,11 @@ function renderKanban() {
                 renderMrList(chartData);
                 renderKanban();
             }
+        },
+        onToggleShowStale: () => {
+            state.showStale = saveShowStale(!state.showStale);
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
         },
         onToggleAuthoredStrip: () => {
             state.showAuthoredStrip = !state.showAuthoredStrip;
@@ -1174,7 +1191,7 @@ function reconcileMrList(data) {
 
     const expectedMrs = (data.mrs || []).filter((mr) => {
         if (isDraftHidden(mr)) return false;
-        if (state.userId && String(mr.author.id) !== state.userId && mr.stale) {
+        if (state.userId && String(mr.author.id) !== state.userId && mr.stale && !state.showStale) {
             return false;
         }
         return true;
@@ -1223,6 +1240,7 @@ async function refreshChartsAndMeta() {
             params.set('user', state.userId);
         }
         appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             return;
@@ -2237,16 +2255,7 @@ function renderMrList(data) {
     const mrs = data.mrs.filter((mr) => !isDraftHidden(mr));
 
     const headingEl = document.getElementById('table-heading');
-    if (headingEl) {
-        headingEl.textContent = `Open Merge Requests (${mrs.length})`;
-    }
-
     const returnedSummary = document.getElementById('table-returned-summary');
-    const returnedCount = mrs.filter((mr) => mr.returned_after_changes === true).length;
-    if (returnedSummary) {
-        returnedSummary.hidden = returnedCount === 0;
-        returnedSummary.textContent = `${returnedCount} returned after changes`;
-    }
 
     if (state.userId) {
         const mine = [];
@@ -2254,9 +2263,8 @@ function renderMrList(data) {
         for (const mr of mrs) {
             if (String(mr.author.id) === state.userId) {
                 mine.push(mr);
-            } else if (!mr.stale) {
-                // Stale MRs are not waiting on anyone's review; keep them out
-                // of the "awaiting my review" list.
+            } else if (!mr.stale || state.showStale) {
+                // Stale MRs do not require review/approval unless Show stale is enabled.
                 toReview.push(mr);
             }
         }
@@ -2268,9 +2276,26 @@ function renderMrList(data) {
             }
             return a.created_at < b.created_at ? -1 : 1;
         });
+        if (headingEl) {
+            headingEl.textContent = `Open Merge Requests (${mine.length + toReview.length})`;
+        }
+        if (returnedSummary) {
+            const returnedCount = toReview.filter((mr) => mr.returned_after_changes === true).length;
+            returnedSummary.hidden = returnedCount === 0;
+            returnedSummary.textContent = `${returnedCount} returned after changes`;
+        }
         container.appendChild(renderMrSection('Authored by me', mine));
         container.appendChild(renderMrSection('Awaiting my review', toReview));
         return;
+    }
+
+    if (headingEl) {
+        headingEl.textContent = `Open Merge Requests (${mrs.length})`;
+    }
+    if (returnedSummary) {
+        const returnedCount = mrs.filter((mr) => mr.returned_after_changes === true).length;
+        returnedSummary.hidden = returnedCount === 0;
+        returnedSummary.textContent = `${returnedCount} returned after changes`;
     }
 
     const stale = [];
@@ -2405,7 +2430,7 @@ function spliceNewMrRow(mr) {
     if (state.userId) {
         if (String(mr.author.id) === state.userId) {
             insertIntoSection(container, 'Authored by me', mr, row);
-        } else if (!mr.stale) {
+        } else if (!mr.stale || state.showStale) {
             insertIntoSection(container, 'Awaiting my review', mr, row);
         }
 
@@ -2877,6 +2902,7 @@ async function loadData(bucket) {
             params.set('user', state.userId);
         }
         appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);

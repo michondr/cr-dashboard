@@ -415,7 +415,7 @@ let healthState = {
     cached: false,
 };
 
-function classifyMrForUser(mr, userId) {
+function classifyMrForUser(mr, userId, includeStale = false) {
     if (!userId) {
         return {
             bucket: null,
@@ -437,7 +437,7 @@ function classifyMrForUser(mr, userId) {
         };
     }
 
-    // Rule 1: Approval takes strict precedence over open discussions & rejections
+    // Rule 1: Approval takes strict precedence over open discussions, rejections, and staleness
     const approval = (mr.approvers || []).find((a) => Number(a.id) === uid);
     if (approval) {
         const clear = standupClears.get(uid);
@@ -470,6 +470,15 @@ function classifyMrForUser(mr, userId) {
     const sig = reviewSignals.get(`${mr.id}:${uid}`);
     if (sig && sig.requestedChanges) {
         if (sig.returned) {
+            if (mr.stale && !includeStale) {
+                return {
+                    bucket: null,
+                    returned_after_changes: false,
+                    new_commits_since_review: 0,
+                    reviewer_requested_changes: true,
+                    user_unresolved_discussions: mr.unresolved_discussions || 0,
+                };
+            }
             return {
                 bucket: 'needs_review',
                 returned_after_changes: true,
@@ -487,6 +496,16 @@ function classifyMrForUser(mr, userId) {
         };
     }
 
+    if (mr.stale && !includeStale) {
+        return {
+            bucket: null,
+            returned_after_changes: false,
+            new_commits_since_review: 0,
+            reviewer_requested_changes: false,
+            user_unresolved_discussions: 0,
+        };
+    }
+
     return {
         bucket: 'needs_review',
         returned_after_changes: false,
@@ -496,8 +515,8 @@ function classifyMrForUser(mr, userId) {
     };
 }
 
-function enrichMr(mr, userId) {
-    const cls = classifyMrForUser(mr, userId);
+function enrichMr(mr, userId, includeStale = false) {
+    const cls = classifyMrForUser(mr, userId, includeStale);
     return {
         ...mr,
         head_sha: mr.head_sha || `sha${mr.id}_v1`,
@@ -526,20 +545,22 @@ function parseExcludedUserIds(rawParam) {
     return excluded;
 }
 
-function buildKanbanForUser(userId, excludedIds = new Set()) {
+function buildKanbanForUser(userId, excludedIds = new Set(), includeStale = false) {
     const uid = Number(userId);
     const rejected = [];
     const needsReturned = [];
     const needsUntouched = [];
     const approvedStandup = [];
     const authored = [];
+    let staleNeedsReviewCount = 0;
 
     for (const rawMr of fixture.mrs) {
         if (excludedIds.has(Number(rawMr.author.id))) continue;
-        const mr = enrichMr(rawMr, uid);
+        const mr = enrichMr(rawMr, uid, includeStale);
         if (mr.kanban_bucket === 'rejected') {
             rejected.push(mr);
         } else if (mr.kanban_bucket === 'needs_review') {
+            if (mr.stale) staleNeedsReviewCount++;
             if (mr.returned_after_changes) {
                 needsReturned.push(mr);
             } else {
@@ -549,6 +570,11 @@ function buildKanbanForUser(userId, excludedIds = new Set()) {
             approvedStandup.push(mr);
         } else if (mr.kanban_bucket === 'authored') {
             authored.push(mr);
+        } else if (mr.stale && !includeStale) {
+            const withStale = classifyMrForUser(rawMr, uid, true);
+            if (withStale.bucket === 'needs_review') {
+                staleNeedsReviewCount++;
+            }
         }
     }
 
@@ -560,6 +586,7 @@ function buildKanbanForUser(userId, excludedIds = new Set()) {
         approved_standup: approvedStandup,
         authored,
         standup_cleared_at: clear ? clear.cleared_at : null,
+        stale_needs_review_count: staleNeedsReviewCount,
     };
 }
 
@@ -645,18 +672,22 @@ function readBody(req, callback) {
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
 
-    const myViewMrs = (mrs, user) => mrs.filter(
+    const parseIncludeStale = (val) => ['1', 'true', 'yes'].includes(String(val || '').trim().toLowerCase());
+
+    const myViewMrs = (mrs, user, includeStale = false) => mrs.filter(
         (mr) => mr.state === 'opened'
             && (String(mr.author.id) === user
-                || !(mr.approvers || []).some((a) => String(a.id) === user)),
+                || (!(mr.approvers || []).some((a) => String(a.id) === user)
+                    && (includeStale || mr.stale !== true))),
     );
 
     if (url.pathname === '/api/data') {
         const user = url.searchParams.get('user');
+        const includeStale = parseIncludeStale(url.searchParams.get('include_stale'));
         const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
         const visibleUsers = fixture.users.filter((u) => !excludedIds.has(Number(u.id)));
         const visibleMrs = fixture.mrs.filter((m) => !excludedIds.has(Number(m.author.id)));
-        const openMrs = user ? myViewMrs(visibleMrs, user) : visibleMrs.filter((m) => m.state === 'opened');
+        const openMrs = user ? myViewMrs(visibleMrs, user, includeStale) : visibleMrs.filter((m) => m.state === 'opened');
         const filteredMetrics = {};
         for (const [k, metric] of Object.entries(fixture.metrics || {})) {
             const persons = {};
@@ -671,8 +702,8 @@ const server = http.createServer((req, res) => {
             ...fixture,
             users: visibleUsers,
             all_users: fixture.users,
-            mrs: openMrs.map((m) => enrichMr(m, user)),
-            kanban: user ? buildKanbanForUser(user, excludedIds) : null,
+            mrs: openMrs.map((m) => enrichMr(m, user, includeStale)),
+            kanban: user ? buildKanbanForUser(user, excludedIds, includeStale) : null,
             metrics: filteredMetrics,
         };
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -688,6 +719,7 @@ const server = http.createServer((req, res) => {
 
     if (url.pathname === '/api/kanban' && req.method === 'GET') {
         const user = url.searchParams.get('user');
+        const includeStale = parseIncludeStale(url.searchParams.get('include_stale'));
         const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
         if (!user || !/^\d+$/.test(user)) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -695,7 +727,7 @@ const server = http.createServer((req, res) => {
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(buildKanbanForUser(user, excludedIds)));
+        res.end(JSON.stringify(buildKanbanForUser(user, excludedIds, includeStale)));
         return;
     }
 
@@ -1157,17 +1189,18 @@ const server = http.createServer((req, res) => {
     const mrMatch = url.pathname.match(/^\/api\/mr\/(\d+)$/);
     if (mrMatch && req.method === 'GET') {
         const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
+        const includeStale = parseIncludeStale(url.searchParams.get('include_stale'));
         let mr = fixture.mrs.find(
             (candidate) => String(candidate.id) === mrMatch[1]
                 && candidate.state === 'opened'
                 && !excludedIds.has(Number(candidate.author.id)),
         ) || null;
         const user = url.searchParams.get('user');
-        if (mr && user && myViewMrs([mr], user).length === 0) {
+        if (mr && user && myViewMrs([mr], user, includeStale).length === 0) {
             mr = null;
         }
         res.writeHead(mr === null ? 404 : 200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ mr: mr ? enrichMr(mr, user) : null }));
+        res.end(JSON.stringify({ mr: mr ? enrichMr(mr, user, includeStale) : null }));
         return;
     }
 

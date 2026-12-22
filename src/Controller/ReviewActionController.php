@@ -27,12 +27,14 @@ use Throwable;
 
 use function count;
 use function ctype_digit;
+use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
 use function json_decode;
 use function json_encode;
 use function sprintf;
+use function strtolower;
 use function time;
 use function trim;
 
@@ -68,8 +70,11 @@ final class ReviewActionController
             return new JsonResponse(['error' => 'A positive numeric user query parameter is required.'], 400);
         }
         $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
+        $rawIncludeStale = $request->query->get('include_stale');
+        $includeStale = is_string($rawIncludeStale)
+            && in_array(strtolower(trim($rawIncludeStale)), ['1', 'true', 'yes'], true);
 
-        return new JsonResponse($this->apiBuilder->buildKanban($userId, time(), $excludeUsers));
+        return new JsonResponse($this->apiBuilder->buildKanban($userId, time(), $excludeUsers, $includeStale));
     }
 
     #[Route('/api/standup/clear', name: 'api_standup_clear', methods: ['POST'])]

@@ -6,6 +6,8 @@ import {
     VIEW_KANBAN,
     loadWorkspaceView,
     saveWorkspaceView,
+    loadShowStale,
+    saveShowStale,
     prepareKanbanColumns,
 } from '../../public/kanban.js';
 import {
@@ -61,6 +63,43 @@ test('prepareKanbanColumns pins Returned MRs above untouched, filters drafts, an
     assert.deepEqual(withoutDrafts.needsUntouched.map((m) => m.id), [2]);
     assert.deepEqual(withoutDrafts.approved.map((m) => m.id), [5, 6]);
     assert.deepEqual(withoutDrafts.authored.map((m) => m.id), [8]);
+});
+
+test('prepareKanbanColumns excludes stale MRs from Needs my review by default, respects Show stale, and keeps Approved stale MRs', () => {
+    const payload = {
+        rejected: [],
+        needs_review: [
+            { id: 10, state: 'opened', draft: false, stale: false, returned_after_changes: false },
+            { id: 11, state: 'opened', draft: false, stale: true, returned_after_changes: false },
+            { id: 12, state: 'opened', draft: false, stale: true, returned_after_changes: true },
+        ],
+        approved_standup: [
+            { id: 13, state: 'opened', draft: false, stale: true },
+        ],
+        authored: [
+            { id: 14, state: 'opened', draft: false, stale: true },
+        ],
+        stale_needs_review_count: 2,
+    };
+
+    const hiddenStale = prepareKanbanColumns(payload, false, false);
+    assert.deepEqual(hiddenStale.needsReturned.map((m) => m.id), []);
+    assert.deepEqual(hiddenStale.needsUntouched.map((m) => m.id), [10]);
+    assert.deepEqual(hiddenStale.approved.map((m) => m.id), [13]);
+    assert.deepEqual(hiddenStale.authored.map((m) => m.id), [14]);
+    assert.equal(hiddenStale.staleNeedsReviewCount, 2);
+
+    const shownStale = prepareKanbanColumns(payload, false, true);
+    assert.deepEqual(shownStale.needsReturned.map((m) => m.id), [12]);
+    assert.deepEqual(shownStale.needsUntouched.map((m) => m.id), [10, 11]);
+    assert.deepEqual(shownStale.approved.map((m) => m.id), [13]);
+
+    const store = memoryStorage();
+    assert.equal(loadShowStale(store), false);
+    saveShowStale(true, store);
+    assert.equal(loadShowStale(store), true);
+    saveShowStale(false, store);
+    assert.equal(loadShowStale(store), false);
 });
 
 test('Workspace view preference persists cleanly across Table and Kanban', () => {

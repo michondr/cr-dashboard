@@ -1620,3 +1620,43 @@ test('Settings -> Users & Filters hides users from Table, Leaderboard, and top-r
     await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(1);
     await expect(page.locator('#sidebar-leaderboard')).toContainText('Jane Doe');
 });
+
+test('Stale MRs are excluded from Kanban Needs my review by default and toggled cleanly via Show stale', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // User 1 (Jane Doe): MR 202 is stale (authored by John Roe)
+    await page.goto('/?user=1');
+    await page.waitForSelector('.mr-section');
+
+    // In Table "Awaiting my review", stale MR 202 is excluded by default
+    await expect(page.locator('.mr-row[data-mr-id="202"]')).toHaveCount(0);
+
+    // Switch to Kanban view
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+
+    const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
+    const staleBtn = page.locator('#btn-kanban-stale-toggle');
+    await expect(staleBtn).toBeVisible();
+    await expect(staleBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(staleBtn).toContainText('Show stale (1)');
+    await expect(colNeeds.locator('.k-card[data-mr-id="202"]')).toHaveCount(0);
+    const countWithoutStale = Number(await colNeeds.locator('.col-count').innerText());
+
+    // Toggle Show stale ON -> MR 202 appears in Needs my review, count increments by 1, persists across reload
+    await staleBtn.click();
+    await expect(staleBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(staleBtn).toHaveText('Hide stale');
+    await expect(colNeeds.locator('.k-card[data-mr-id="202"]')).toHaveCount(1);
+    await expect(colNeeds.locator('.col-count')).toHaveText(String(countWithoutStale + 1));
+
+    await page.reload();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+    await expect(page.locator('#btn-kanban-stale-toggle')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="202"]')).toHaveCount(1);
+
+    // Toggle Hide stale back OFF -> MR 202 disappears again
+    await page.locator('#btn-kanban-stale-toggle').click();
+    await expect(page.locator('#btn-kanban-stale-toggle')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="202"]')).toHaveCount(0);
+});

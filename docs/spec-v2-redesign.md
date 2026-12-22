@@ -216,7 +216,7 @@ For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$), 
      AND **no newer commit SHA** has been pushed to $M$ since $U$'s latest request-changes / unresolved-discussion timestamp.
 
 3. **Needs my review — Middle column:**
-   - **Condition:** Not in Approved, not in Rejected, $M$ is `opened` (non-stale, or stale toggleable), respecting the **Show/Hide Drafts** toggle.
+   - **Condition:** Not in Approved, not in Rejected, $M$ is `opened`, respecting both the **Show stale** toggle (default **OFF** — stale MRs older than `STALE_DAYS = 60` do not require the user's review/approval by default, and `/api/kanban` / `/api/data` support `?include_stale=0|1`) and the **Show/Hide Drafts** toggle. Already-approved stale MRs remain unaffected in **Approved (Standup)** until **Clear approved**.
    - **Two sub-groups inside the column:**
      - **Returned after changes (pinned at the top):** MRs where $U$ gave native GitLab `Request changes` OR started an unresolved discussion thread, **AND a newer commit SHA arrived afterward** (`latest_commit.committed_date > user_last_rejection_at` or `head_sha !== sha_at_rejection`). Rendered with a prominent `Returned after changes` badge + commit delta indicator (e.g., `+2 new commits`).
      - **New / untouched MRs:** Remaining open MRs waiting for $U$'s first review, sorted oldest-waiting or newest-first.
