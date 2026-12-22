@@ -10,11 +10,14 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
 use function ctype_digit;
+use function explode;
 use function is_array;
+use function is_scalar;
 use function is_string;
 use function json_decode;
 use function strtolower;
 use function time;
+use function trim;
 
 /**
  * Enqueues a refresh cycle for the SSE live-refresh worker
@@ -32,7 +35,8 @@ final class RefreshController
     {
         $now = time();
         $mode = $this->resolveMode($request);
-        $result = $this->queue->requestCycle($now, $this->resolveUser($request), $mode);
+        $excludeUsers = $this->resolveExcludeUsers($request);
+        $result = $this->queue->requestCycle($now, $this->resolveUser($request), $mode, $excludeUsers);
 
         return new JsonResponse([
             'accepted' => $result['accepted'],
@@ -77,5 +81,45 @@ final class RefreshController
         $id = (int) $raw;
 
         return $id > 0 ? $id : null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function resolveExcludeUsers(Request $request): array
+    {
+        $raw = $request->query->get('exclude_users');
+        $items = [];
+        if (is_string($raw) && trim($raw) !== '') {
+            foreach (explode(',', $raw) as $part) {
+                $val = trim($part);
+                if ($val !== '') {
+                    $items[] = $val;
+                }
+            }
+        }
+
+        $content = $request->getContent();
+        if ($items === [] && $content !== '') {
+            $decoded = json_decode($content, true);
+            if (is_array($decoded)) {
+                $bodyExcludes = $decoded['exclude_users'] ?? null;
+                if (is_array($bodyExcludes)) {
+                    foreach ($bodyExcludes as $entry) {
+                        if (is_scalar($entry) && trim((string) $entry) !== '') {
+                            $items[] = trim((string) $entry);
+                        }
+                    }
+                } elseif (is_string($bodyExcludes) && trim($bodyExcludes) !== '') {
+                    foreach (explode(',', $bodyExcludes) as $part) {
+                        if (trim($part) !== '') {
+                            $items[] = trim($part);
+                        }
+                    }
+                }
+            }
+        }
+
+        return $items;
     }
 }

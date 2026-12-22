@@ -1253,6 +1253,7 @@ async function triggerRefresh(mode = 'incremental') {
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
         await fetch(`/api/refresh?${params.toString()}`, { method: 'POST' });
         showToast(
             normalizedMode === 'full'

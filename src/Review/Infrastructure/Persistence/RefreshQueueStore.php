@@ -11,8 +11,14 @@ use App\Shared\Infrastructure\Persistence\DbRows;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 
+use function array_intersect_key;
 use function array_key_exists;
 use function array_map;
+use function ctype_digit;
+use function is_array;
+use function is_scalar;
+use function json_decode;
+use function json_encode;
 use function min;
 use function strtolower;
 use function time;
@@ -59,20 +65,31 @@ final class RefreshQueueStore
     }
 
     /**
+     * @param list<string> $excludeUsers
+     *
      * @return array{accepted: bool, reason: null|string, mode: string}
      */
-    public function requestCycle(int $now, null|int $userId, string $mode = self::MODE_INCREMENTAL): array
-    {
+    public function requestCycle(
+        int $now,
+        null|int $userId,
+        string $mode = self::MODE_INCREMENTAL,
+        array $excludeUsers = [],
+    ): array {
         $normalizedMode = $mode === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
+        $encodedExcludes = $this->encodeExcludeUsers($excludeUsers);
 
         if ($this->isActive()) {
             $this->setState('refresh_active_user', $userId === null ? '' : (string) $userId);
+            if ($excludeUsers !== []) {
+                $this->setState('refresh_active_exclude_users', $encodedExcludes);
+            }
             if ($normalizedMode === self::MODE_FULL && $this->activeMode() !== self::MODE_FULL) {
                 // Queue a full refresh right behind the active incremental cycle
                 // so a user clicking "Full refresh" during an incremental run still gets it.
                 $this->setState('refresh_requested', '1');
                 $this->setState('refresh_requested_user', $userId === null ? '' : (string) $userId);
                 $this->setState('refresh_requested_mode', self::MODE_FULL);
+                $this->setState('refresh_requested_exclude_users', $encodedExcludes);
             }
 
             return ['accepted' => true, 'reason' => 'merged', 'mode' => $normalizedMode];
@@ -81,6 +98,7 @@ final class RefreshQueueStore
         $this->setState('refresh_requested', '1');
         $this->setState('refresh_requested_user', $userId === null ? '' : (string) $userId);
         $this->setState('refresh_requested_mode', $normalizedMode);
+        $this->setState('refresh_requested_exclude_users', $encodedExcludes);
 
         return ['accepted' => true, 'reason' => 'queued', 'mode' => $normalizedMode];
     }
@@ -104,11 +122,20 @@ final class RefreshQueueStore
         return $value === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
     }
 
+    /**
+     * @return list<string>
+     */
+    public function pendingExcludeUsers(): array
+    {
+        return $this->decodeExcludeUsers($this->getState('refresh_requested_exclude_users'));
+    }
+
     public function clearPending(): void
     {
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested_user'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested_mode'");
+        $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_requested_exclude_users'");
     }
 
     public function isActive(): bool
@@ -131,15 +158,30 @@ final class RefreshQueueStore
     }
 
     /**
-     * Starts a cycle: wipes the previous cycle's rows and marks it active.
+     * @return list<string>
      */
-    public function beginCycle(int $now, null|int $userId, string $mode = self::MODE_INCREMENTAL): void
+    public function activeExcludeUsers(): array
     {
+        return $this->decodeExcludeUsers($this->getState('refresh_active_exclude_users'));
+    }
+
+    /**
+     * Starts a cycle: wipes the previous cycle's rows and marks it active.
+     *
+     * @param list<string> $excludeUsers
+     */
+    public function beginCycle(
+        int $now,
+        null|int $userId,
+        string $mode = self::MODE_INCREMENTAL,
+        array $excludeUsers = [],
+    ): void {
         $normalizedMode = $mode === self::MODE_FULL ? self::MODE_FULL : self::MODE_INCREMENTAL;
         $this->connection->executeStatement('DELETE FROM refresh_queue');
         $this->setState('refresh_active', '1');
         $this->setState('refresh_active_user', $userId === null ? '' : (string) $userId);
         $this->setState('refresh_active_mode', $normalizedMode);
+        $this->setState('refresh_active_exclude_users', $this->encodeExcludeUsers($excludeUsers));
         $this->setState('refresh_cycle_started_at', (string) $now);
     }
 
@@ -206,6 +248,80 @@ final class RefreshQueueStore
         $this->connection->executeStatement("UPDATE refresh_queue SET state = 'failed' WHERE mr_id = ?", [$mrId]);
     }
 
+    public function removeQueued(int $mrId): void
+    {
+        $this->connection->executeStatement(
+            "DELETE FROM refresh_queue WHERE mr_id = ? AND state = 'queued'",
+            [$mrId],
+        );
+    }
+
+    /**
+     * Computes the set of author keys (both stringified user IDs and lowercase
+     * usernames) that are hidden by ALL currently active watchers.
+     *
+     * - 1 active watcher: returns that watcher's entire hidden-users set.
+     * - N active watchers: returns only the intersection (authors hidden by every
+     *   active watcher, so no online teammate loses updates they care about).
+     * - 0 active watchers: falls back to `refresh_active_exclude_users` if passed
+     *   on `POST /api/refresh`, otherwise returns an empty array (skip none).
+     *
+     * @return array<string, true>
+     */
+    public function universallyHiddenAuthors(int $now): array
+    {
+        $watchers = $this->watcherStore->activeWatchers($now);
+
+        $idToUsername = [];
+        $usernameToId = [];
+        foreach (DbRows::list($this->connection, 'SELECT id, username FROM users') as $u) {
+            $uidInt = (int) $u['id'];
+            $uname = strtolower(trim((string) ($u['username'] ?? '')));
+            if ($uname !== '') {
+                $idToUsername[$uidInt] = $uname;
+                $usernameToId[$uname] = (string) $uidInt;
+            }
+        }
+
+        if ($watchers !== []) {
+            $intersection = $this->expandHiddenAuthors(
+                $watchers[0]['hidden_users'],
+                $idToUsername,
+                $usernameToId,
+            );
+            if ($intersection === []) {
+                return [];
+            }
+
+            foreach ($watchers as $index => $watcher) {
+                if ($index === 0) {
+                    continue;
+                }
+                $expanded = $this->expandHiddenAuthors(
+                    $watcher['hidden_users'],
+                    $idToUsername,
+                    $usernameToId,
+                );
+                if ($expanded === []) {
+                    return [];
+                }
+                $intersection = array_intersect_key($intersection, $expanded);
+                if ($intersection === []) {
+                    return [];
+                }
+            }
+
+            return $intersection;
+        }
+
+        $fallbackExcludes = $this->activeExcludeUsers();
+        if ($fallbackExcludes === []) {
+            return [];
+        }
+
+        return $this->expandHiddenAuthors($fallbackExcludes, $idToUsername, $usernameToId);
+    }
+
     public function totalCount(): int
     {
         return (int) DbRows::value($this->connection, 'SELECT COUNT(*) FROM refresh_queue');
@@ -224,6 +340,7 @@ final class RefreshQueueStore
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active_user'");
         $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active_mode'");
+        $this->connection->executeStatement("DELETE FROM sync_state WHERE key = 'refresh_active_exclude_users'");
     }
 
     /**
@@ -448,6 +565,36 @@ final class RefreshQueueStore
         return $bestRank;
     }
 
+    /**
+     * @param list<string> $entries
+     * @param array<int, string> $idToUsername
+     * @param array<string, string> $usernameToId
+     *
+     * @return array<string, true>
+     */
+    private function expandHiddenAuthors(
+        array $entries,
+        array $idToUsername,
+        array $usernameToId,
+    ): array {
+        $set = [];
+        foreach ($entries as $raw) {
+            $key = strtolower(trim($raw));
+            if ($key === '') {
+                continue;
+            }
+            $set[$key] = true;
+            if (ctype_digit($key) && array_key_exists((int) $key, $idToUsername)) {
+                $set[$idToUsername[(int) $key]] = true;
+            }
+            if (array_key_exists($key, $usernameToId)) {
+                $set[$usernameToId[$key]] = true;
+            }
+        }
+
+        return $set;
+    }
+
     private function getState(string $key): null|string
     {
         $value = DbRows::value($this->connection, 'SELECT value FROM sync_state WHERE key = ?', [$key]);
@@ -462,5 +609,46 @@ final class RefreshQueueStore
              ON CONFLICT (key) DO UPDATE SET value = excluded.value',
             [$key, $value],
         );
+    }
+
+    /**
+     * @param list<string> $excludeUsers
+     */
+    private function encodeExcludeUsers(array $excludeUsers): string
+    {
+        $clean = [];
+        foreach ($excludeUsers as $entry) {
+            $val = trim($entry);
+            if ($val !== '') {
+                $clean[] = $val;
+            }
+        }
+
+        return json_encode($clean) ?: '[]';
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function decodeExcludeUsers(null|string $raw): array
+    {
+        if ($raw === null || trim($raw) === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+        $out = [];
+        foreach ($decoded as $entry) {
+            if (is_scalar($entry)) {
+                $val = trim((string) $entry);
+                if ($val !== '') {
+                    $out[] = $val;
+                }
+            }
+        }
+
+        return $out;
     }
 }

@@ -23,6 +23,8 @@ use function is_int;
 use function is_string;
 use function json_encode;
 use function sprintf;
+use function strtolower;
+use function trim;
 
 use const DATE_ATOM;
 
@@ -92,6 +94,7 @@ final class RefreshWorker
 
         $userId = $this->queue->pendingUserId();
         $mode = $this->queue->pendingMode();
+        $excludeUsers = $this->queue->pendingExcludeUsers();
         $this->queue->clearPending();
 
         // On a brand-new empty database (never synced, zero projects, zero open MRs),
@@ -107,7 +110,7 @@ final class RefreshWorker
             $this->log('[refresh-worker] empty database detected; promoting incremental refresh to full backfill');
         }
 
-        $this->queue->beginCycle($now, $userId, $mode);
+        $this->queue->beginCycle($now, $userId, $mode, $excludeUsers);
 
         $this->cyclePayloads = [];
         $this->cycleCachedRefs = [];
@@ -160,6 +163,8 @@ final class RefreshWorker
         ]);
 
         $allowedProjects = $this->synchronizer->cachedProjectIds();
+        $hiddenAuthors = $this->queue->universallyHiddenAuthors($now);
+        $skippedHidden = 0;
 
         foreach ($mrs as $mr) {
             if (!is_array($mr)) {
@@ -187,6 +192,11 @@ final class RefreshWorker
                 continue;
             }
 
+            if ($hiddenAuthors !== [] && $this->isAuthorHiddenFromPayload($mr, $hiddenAuthors)) {
+                ++$skippedHidden;
+                continue;
+            }
+
             $isNew = !$this->synchronizer->isMergeRequestCached($id);
             $this->cyclePayloads[$id] = $mr;
             $this->queue->enqueue($id, $isNew, $now);
@@ -201,8 +211,19 @@ final class RefreshWorker
             if ($allowedProjects !== [] && !array_key_exists($ref['project_id'], $allowedProjects)) {
                 continue;
             }
+            if ($hiddenAuthors !== [] && array_key_exists((string) $ref['author_id'], $hiddenAuthors)) {
+                ++$skippedHidden;
+                continue;
+            }
             $this->cycleCachedRefs[$ref['id']] = $ref;
             $this->queue->enqueue($ref['id'], false, $now);
+        }
+
+        if ($skippedHidden > 0) {
+            $this->log(sprintf(
+                '[refresh-worker] skipped %d MR(s) authored by universally hidden user(s)',
+                $skippedHidden,
+            ));
         }
     }
 
@@ -288,6 +309,23 @@ final class RefreshWorker
         $mrId = $job['mr_id'];
         $mr = $this->cyclePayloads[$mrId] ?? null;
         $ref = $this->cycleCachedRefs[$mrId] ?? null;
+
+        // If active watchers hid this MR's author mid-cycle during an
+        // incremental refresh, drop it from the queue without calling GitLab.
+        if ($this->queue->activeMode() === RefreshQueueStore::MODE_INCREMENTAL) {
+            $hiddenAuthors = $this->queue->universallyHiddenAuthors($now);
+            $isHidden = $hiddenAuthors !== [] && (
+                ($mr !== null && $this->isAuthorHiddenFromPayload($mr, $hiddenAuthors))
+                || ($ref !== null && array_key_exists((string) $ref['author_id'], $hiddenAuthors))
+            );
+            if ($isHidden) {
+                $this->queue->removeQueued($mrId);
+                $this->publish('refresh', ['type' => 'done', 'mr_id' => $mrId]);
+
+                return true;
+            }
+        }
+
         $this->queue->markFetching($mrId);
 
         if ($mr === null && $ref === null) {
@@ -386,6 +424,25 @@ final class RefreshWorker
     private function gitlabProjects(): array
     {
         return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabProjects() : $this->config->gitlabProjects;
+    }
+
+    /**
+     * @param array<array-key, mixed> $mr
+     * @param array<string, true> $hiddenAuthors
+     */
+    private function isAuthorHiddenFromPayload(array $mr, array $hiddenAuthors): bool
+    {
+        $author = $mr['author'] ?? null;
+        if (!is_array($author)) {
+            return false;
+        }
+        $authorId = $this->intValue($author, 'id');
+        if ($authorId > 0 && array_key_exists((string) $authorId, $hiddenAuthors)) {
+            return true;
+        }
+        $username = strtolower(trim($this->stringValue($author, 'username')));
+
+        return $username !== '' && array_key_exists($username, $hiddenAuthors);
     }
 
     /**

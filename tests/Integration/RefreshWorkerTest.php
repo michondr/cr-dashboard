@@ -564,6 +564,98 @@ final class RefreshWorkerTest extends TestCase
         self::assertCount(0, $watchers->activeWatchers(time()));
     }
 
+    public function testIncrementalRefreshSkipsUniversallyHiddenAuthorsAcrossSingleMultiNoneAndUnhide(): void
+    {
+        $now = (int) strtotime('2026-12-22T12:00:00+00:00');
+        $iso = '2026-12-22T11:55:00+00:00';
+        (new SyncStateStore($this->connection))->set('last_sync', (string) ($now - 300));
+        $this->connection->executeStatement(
+            'INSERT INTO projects (id, path_with_namespace, name, avatar_url) VALUES (1, ?, ?, NULL)',
+            ['group/app', 'App'],
+        );
+
+        // Cached open MRs authored by User 1 (visible), User 3 (hidden by A only), User 4 (hidden by A & B)
+        $this->seedCachedMr(801, 1, $iso);
+        $this->seedCachedMr(803, 3, $iso);
+        $this->seedCachedMr(804, 4, $iso);
+        // Brand-new MR 805 authored by User 4 (universally hidden) & MR 806 authored by User 1 (visible)
+        $this->client->mergeRequests['all'] = [
+            $this->mr(805, $iso, 4),
+            $this->mr(806, $iso, 1),
+        ];
+
+        $watchers = new ActiveWatcherStore($this->connection);
+
+        // 1. Single watcher (Alice) hides User 3 and User 4 -> only User 1's MRs (806, 801) are enqueued & fetched.
+        $watchers->heartbeat('tab-a', 1, 'user1', ['3', 'user4'], $now);
+        $this->queue->requestCycle($now, 1, RefreshQueueStore::MODE_INCREMENTAL);
+        self::assertTrue($this->worker->tick($now));
+        self::assertSame([806, 801], $this->queue->orderedQueuedMrIds(1, $now));
+        self::assertSame(2, $this->queue->totalCount());
+        while ($this->queue->isActive()) {
+            $this->worker->tick($now + 1);
+        }
+        // Zero GitLab sub-resource API calls spent on hidden authors' MRs (803, 804, 805).
+        $doneEvents = array_filter(
+            $this->hub->published,
+            static fn (array $e): bool => $e['topic'] === 'refresh' && $e['data']['type'] === 'done',
+        );
+        $fetchedIids = array_column($doneEvents, 'data');
+        self::assertSame([806, 801], array_column($fetchedIids, 'mr_id'));
+
+        // 2. Multi-watcher intersection: Alice hides [3, 4], Bob hides [4] -> only User 4 skipped, User 3 refreshed.
+        $watchers->heartbeat('tab-a', 1, 'user1', ['3', '4'], $now + 10);
+        $watchers->heartbeat('tab-b', 2, 'user2', ['user4'], $now + 10);
+        $this->queue->requestCycle($now + 10, null, RefreshQueueStore::MODE_INCREMENTAL);
+        self::assertTrue($this->worker->tick($now + 10));
+        $multiQueued = $this->queue->orderedQueuedMrIds(null, $now + 10);
+        self::assertContains(801, $multiQueued);
+        self::assertContains(803, $multiQueued);
+        self::assertContains(806, $multiQueued);
+        self::assertNotContains(804, $multiQueued);
+        self::assertNotContains(805, $multiQueued);
+        while ($this->queue->isActive()) {
+            $this->worker->tick($now + 11);
+        }
+
+        // 3. No active watchers (all expired > 90s TTL) -> skip NONE (all 5 MRs refreshed).
+        $afterTtl = $now + 10 + ActiveWatcherStore::TTL_SECONDS + 10;
+        $this->queue->requestCycle($afterTtl, null, RefreshQueueStore::MODE_INCREMENTAL);
+        self::assertTrue($this->worker->tick($afterTtl));
+        $noWatcherQueued = $this->queue->orderedQueuedMrIds(null, $afterTtl);
+        self::assertCount(5, $noWatcherQueued);
+        self::assertContains(804, $noWatcherQueued);
+        self::assertContains(805, $noWatcherQueued);
+        while ($this->queue->isActive()) {
+            $this->worker->tick($afterTtl + 1);
+        }
+
+        // 3b. No active watchers + explicit exclude_users on POST /api/refresh -> skips those authors.
+        $withExcludeAt = $afterTtl + 10;
+        $this->queue->requestCycle($withExcludeAt, null, RefreshQueueStore::MODE_INCREMENTAL, ['user4']);
+        self::assertTrue($this->worker->tick($withExcludeAt));
+        $excludedQueued = $this->queue->orderedQueuedMrIds(null, $withExcludeAt);
+        self::assertNotContains(804, $excludedQueued);
+        self::assertNotContains(805, $excludedQueued);
+        self::assertContains(801, $excludedQueued);
+        self::assertContains(803, $excludedQueued);
+        while ($this->queue->isActive()) {
+            $this->worker->tick($withExcludeAt + 1);
+        }
+
+        // 4. Unhiding behavior: Alice clears her hidden users -> next incremental immediately includes User 4's MRs.
+        $unhideAt = $afterTtl + 20;
+        $watchers->heartbeat('tab-a', 1, 'user1', [], $unhideAt);
+        $this->queue->requestCycle($unhideAt, 1, RefreshQueueStore::MODE_INCREMENTAL);
+        self::assertTrue($this->worker->tick($unhideAt));
+        $unhiddenQueued = $this->queue->orderedQueuedMrIds(1, $unhideAt);
+        self::assertContains(804, $unhiddenQueued);
+        self::assertContains(805, $unhiddenQueued);
+        while ($this->queue->isActive()) {
+            $this->worker->tick($unhideAt + 1);
+        }
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();
