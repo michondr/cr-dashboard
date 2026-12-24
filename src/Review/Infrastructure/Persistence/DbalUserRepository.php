@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\User\UserRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 
 /**
@@ -22,7 +22,7 @@ final class DbalUserRepository implements UserRepository
     {
         $this->connection->executeStatement(
             'INSERT INTO users (id, name, username, avatar_url) VALUES (?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT (id) DO UPDATE SET
                 name = excluded.name, username = excluded.username,
                 avatar_url = excluded.avatar_url',
             [
@@ -37,7 +37,7 @@ final class DbalUserRepository implements UserRepository
     public function allIds(): array
     {
         $ids = [];
-        foreach (SqliteRows::list($this->connection, 'SELECT id FROM users') as $row) {
+        foreach (DbRows::list($this->connection, 'SELECT id FROM users') as $row) {
             $ids[] = (int) $row['id'];
         }
 
@@ -48,7 +48,7 @@ final class DbalUserRepository implements UserRepository
     {
         $this->connection->executeStatement(
             'UPDATE users SET mr_count = ?, ranked_at = ? WHERE id = ?',
-            [$mrCount, SqliteDateTime::toStorage($rankedAt), $userId],
+            [$mrCount, PortableTimestamp::toStorage($rankedAt), $userId],
         );
     }
 }

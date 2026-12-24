@@ -1,19 +1,77 @@
 import { getMode, setMode, MODE_MEAN, MODE_MEDIAN } from './toggle.js';
 import { renderMarkdown } from './markdown.js';
+import { Phase2UiController, showToast, loadPersonalPat } from './settings-ui.js';
+import {
+    VIEW_TABLE,
+    VIEW_KANBAN,
+    loadWorkspaceView,
+    saveWorkspaceView,
+    loadShowStale,
+    saveShowStale,
+    loadShowMyMrs,
+    saveShowMyMrs,
+    loadHideDraftsPref,
+    saveHideDraftsPref,
+    renderKanbanBoard,
+} from './kanban.js';
+import {
+    SIDEBAR_TAB_LEADERBOARD,
+    SIDEBAR_TAB_GRAPHS,
+    clampSidebarWidth,
+    loadSidebarState,
+    saveSidebarState,
+    renderLeaderboard,
+} from './sidebar.js';
+import {
+    loadTogglConfig,
+    saveTogglConfig,
+    resolveTogglWorkspaceId,
+    resolveTogglProjectId,
+    projectsForWorkspace,
+    roundBillableMinutes,
+    formatTimerClock,
+    renderTemplateDescription,
+    TogglTimerManager,
+} from './toggl.js';
+import { CrViewerController } from './cr-viewer.js';
+import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
+import {
+    loadHiddenUsers,
+    isUserHidden,
+    formatExcludeUsersParam,
+    filterVisibleUsers,
+} from './hidden-users.js';
+import { renderCiStatusIcon } from './ci-status.js';
 
 const REFRESH_MS = 60_000;
 
 const REFRESH_INTERVAL_STORAGE_KEY = 'cr-dashboard-refresh-interval';
 const REFRESH_INTERVAL_OPTIONS = [0, 60, 300, 900];
 const DEFAULT_REFRESH_INTERVAL_SECONDS = 300;
+const COLUMNS_STORAGE_KEY = 'cr-dashboard-columns-v2';
+
+const TABLE_COLUMNS = [
+    { key: 'project', label: 'Project', defaultWidth: 48, minWidth: 38 },
+    { key: 'jira', label: 'Jira', defaultWidth: 84, minWidth: 66 },
+    { key: 'title', label: 'Title', defaultWidth: 220, minWidth: 130 },
+    { key: 'desc', label: 'Description', defaultWidth: 112, minWidth: 72 },
+    { key: 'author', label: 'Author', defaultWidth: 118, minWidth: 84 },
+    { key: 'state', label: 'Status', defaultWidth: 175, minWidth: 105 },
+    { key: 'behind', label: 'Behind', defaultWidth: 96, minWidth: 76 },
+    { key: 'age', label: 'Age', defaultWidth: 102, minWidth: 78 },
+    { key: 'first', label: '1st App', defaultWidth: 92, minWidth: 70 },
+    { key: 'approvers', label: 'Approvers', defaultWidth: 86, minWidth: 60 },
+    { key: 'pipe', label: 'Pipe', defaultWidth: 42, minWidth: 34 },
+    { key: 'commits', label: 'Commits', defaultWidth: 86, minWidth: 68 },
+    { key: 'changes', label: 'Changes', defaultWidth: 92, minWidth: 68 },
+];
 
 // Frontend-only preference cookies. Unlike localStorage these travel with the
-// origin on every request and survive across subdomains/browsers sharing the
-// domain, so a returning visitor at cr.michondr.space gets their last filter
+// origin on every request, so a returning visitor gets their last filter
 // and draft setting back even after closing the tab.
 const USER_COOKIE = 'cr-user';
 const HIDE_DRAFTS_COOKIE = 'cr-hide-drafts';
-const STATS_COLLAPSED_COOKIE = 'cr-stats-collapsed';
+const SHOW_MY_MRS_COOKIE = 'cr-show-my-mrs';
 const COOKIE_MAX_AGE = 'max-age=31536000; path=/; samesite=lax';
 
 function cookieValue(name) {
@@ -33,6 +91,8 @@ function deleteCookie(name) {
 const MERCURE_URL = '/.well-known/mercure';
 const SSE_ERROR_THRESHOLD = 3;
 const PRESENCE_POLL_MS = 15_000;
+const WATCHER_HEARTBEAT_MS = 30_000;
+const WATCHER_CLIENT_STORAGE_KEY = 'cr-dashboard-watcher-client-id';
 
 const COLORS = [
     '#5b9bd5',
@@ -164,7 +224,10 @@ let state = {
     bucket: 'day',
     userId: readUserId(),
     hideDrafts: readHideDrafts(),
-    statsCollapsed: readStatsCollapsed(),
+    showStale: loadShowStale(),
+    showMyMrs: readShowMyMrs(),
+    view: loadWorkspaceView(),
+    sidebar: loadSidebarState(),
     focusedMetricKey: null,
     refreshIntervalSeconds: readRefreshInterval(),
     refreshDeadline: null,
@@ -172,15 +235,196 @@ let state = {
     refreshCycleTotal: 0,
     refreshCycleDone: 0,
     sseConnected: false,
+    columns: loadColumnConfig(),
+    hiddenUsers: loadHiddenUsers(),
 };
 let usersById = new Map();
+let allUsers = [];
+let leaderboardData = null;
+let busyMrIds = new Set();
+let refreshQueuedIds = new Set();
+let refreshFetchingIds = new Set();
 let sseErrorStreak = 0;
+let kanbanSyncTimer = null;
+let phase2Ui = null;
+let crViewer = null;
+let togglTimer = null;
+let pendingTogglAction = null;
+
+function defaultColumnConfig() {
+    const cfg = { _order: TABLE_COLUMNS.map((c) => c.key) };
+    for (const col of TABLE_COLUMNS) {
+        cfg[col.key] = { width: col.defaultWidth, visible: true };
+    }
+
+    return cfg;
+}
+
+function loadColumnConfig() {
+    const defaults = defaultColumnConfig();
+    try {
+        const raw = window.localStorage.getItem(COLUMNS_STORAGE_KEY);
+        if (!raw) {
+            return defaults;
+        }
+        const saved = JSON.parse(raw);
+        if (!saved || typeof saved !== 'object') {
+            return defaults;
+        }
+        const merged = { ...defaults };
+        for (const col of TABLE_COLUMNS) {
+            const item = saved[col.key];
+            if (item && typeof item === 'object') {
+                merged[col.key] = {
+                    width: Number.isFinite(Number(item.width)) && Number(item.width) > 0
+                        ? Number(item.width)
+                        : col.defaultWidth,
+                    visible: item.visible !== false,
+                };
+            }
+        }
+        const validKeys = new Set(TABLE_COLUMNS.map((c) => c.key));
+        const rawOrder = Array.isArray(saved._order) ? saved._order.filter((k) => validKeys.has(k)) : [];
+        const seen = new Set(rawOrder);
+        for (const col of TABLE_COLUMNS) {
+            if (!seen.has(col.key)) {
+                rawOrder.push(col.key);
+            }
+        }
+        merged._order = rawOrder;
+
+        return merged;
+    } catch {
+        return defaults;
+    }
+}
+
+function saveColumnConfig() {
+    try {
+        window.localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify(state.columns));
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+function getOrderedColumns() {
+    const byKey = new Map(TABLE_COLUMNS.map((c) => [c.key, c]));
+    const order = Array.isArray(state.columns._order)
+        ? state.columns._order
+        : TABLE_COLUMNS.map((c) => c.key);
+    const out = [];
+    const seen = new Set();
+    for (const key of order) {
+        if (byKey.has(key) && !seen.has(key)) {
+            out.push(byKey.get(key));
+            seen.add(key);
+        }
+    }
+    for (const col of TABLE_COLUMNS) {
+        if (!seen.has(col.key)) {
+            out.push(col);
+        }
+    }
+
+    return out;
+}
+
+function getVisibleColumns() {
+    return getOrderedColumns().filter((c) => state.columns[c.key]?.visible !== false);
+}
+
+function computeNormalizedColumnPercents(visibleCols) {
+    const weights = visibleCols.map((c) => Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth));
+    const total = weights.reduce((a, b) => a + b, 0) || 1;
+
+    return weights.map((w) => (w / total) * 100);
+}
+
+function isNarrowViewport() {
+    return window.innerWidth <= 1024;
+}
+
+function buildColumnTemplate(visibleCols) {
+    if (isNarrowViewport()) {
+        return visibleCols.map((c) => `${Math.max(c.minWidth, Math.round(Number(state.columns[c.key]?.width) || c.defaultWidth))}px`).join(' ');
+    }
+    const pcts = computeNormalizedColumnPercents(visibleCols);
+
+    return pcts.map((p) => `minmax(0, ${p.toFixed(4)}%)`).join(' ');
+}
+
+function moveColumnOrder(fromKey, toKey, placeAfter = false) {
+    if (!fromKey || !toKey || fromKey === toKey) {
+        return false;
+    }
+    const order = getOrderedColumns().map((c) => c.key);
+    const fromIdx = order.indexOf(fromKey);
+    if (fromIdx === -1) {
+        return false;
+    }
+    order.splice(fromIdx, 1);
+    let toIdx = order.indexOf(toKey);
+    if (toIdx === -1) {
+        return false;
+    }
+    if (placeAfter) {
+        toIdx += 1;
+    }
+    order.splice(toIdx, 0, fromKey);
+    state.columns._order = order;
+    saveColumnConfig();
+
+    return true;
+}
+
+function stepColumnOrder(key, delta) {
+    const order = getOrderedColumns().map((c) => c.key);
+    const idx = order.indexOf(key);
+    const nextIdx = idx + delta;
+    if (idx === -1 || nextIdx < 0 || nextIdx >= order.length) {
+        return false;
+    }
+    [order[idx], order[nextIdx]] = [order[nextIdx], order[idx]];
+    state.columns._order = order;
+    saveColumnConfig();
+
+    return true;
+}
+
+function applyCurrentColumnTemplate() {
+    const visibleCols = getVisibleColumns();
+    const template = buildColumnTemplate(visibleCols);
+    const header = document.getElementById('mr-header');
+    if (header) {
+        header.style.gridTemplateColumns = template;
+    }
+    for (const row of document.querySelectorAll('#mr-list .mr-row')) {
+        row.style.gridTemplateColumns = template;
+    }
+}
+
+function closeAllPopovers() {
+    for (const id of ['refresh-menu', 'col-req-popover', 'col-picker-popover']) {
+        const node = document.getElementById(id);
+        if (node) {
+            node.hidden = true;
+        }
+    }
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    if (refreshCaret) {
+        refreshCaret.setAttribute('aria-expanded', 'false');
+    }
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.setAttribute('aria-expanded', 'false');
+    }
+}
 
 // Native EventSource subscription to the Mercure hub (item 6): replaces the
 // 60s /api/data poll with targeted refetches driven by `data`-topic events
 // while connected, and per-row queued/fetching/done visuals driven by
-// `refresh`-topic events. Falls back to the 60s poll if the connection keeps
-// erroring (EventSource auto-reconnects; we just stop trusting it as "live").
+// `refresh`-topic events, plus `health` (VPN popup) and `system` (column
+// requests & cron VPN failure alerts).
 function connectRefreshStream() {
     if (typeof window.EventSource !== 'function') {
         return;
@@ -189,11 +433,19 @@ function connectRefreshStream() {
     const params = new URLSearchParams();
     params.append('topic', 'refresh');
     params.append('topic', 'data');
+    params.append('topic', 'health');
+    params.append('topic', 'system');
     const source = new EventSource(`${MERCURE_URL}?${params.toString()}`);
+    let hasConnectedOnce = false;
 
     source.onopen = () => {
         state.sseConnected = true;
         sseErrorStreak = 0;
+        if (hasConnectedOnce) {
+            refreshChartsAndMeta();
+            pollRefreshStatus();
+        }
+        hasConnectedOnce = true;
     };
 
     source.onerror = () => {
@@ -218,23 +470,66 @@ function refreshProgressRow(mrId) {
     return document.querySelector(`.mr-row[data-mr-id="${CSS.escape(String(mrId))}"]`);
 }
 
+function refreshProgressCard(mrId) {
+    return document.querySelector(`.k-card[data-mr-id="${CSS.escape(String(mrId))}"]`);
+}
+
 function handleRefreshEvent(payload) {
-    if (payload.type === 'cycle_started') {
-        // Follow-up F1: mark every row the worker just queued so the queue
-        // order is visible before the first progress event for it arrives.
-        const queuedIds = new Set((payload.mr_ids || []).map(String));
-        for (const row of document.querySelectorAll('.mr-row')) {
-            row.classList.toggle('refresh-queued', queuedIds.has(row.dataset.mrId));
+    if (payload.type === 'health') {
+        if (phase2Ui) {
+            phase2Ui.handleHealthEvent(payload);
         }
 
         return;
     }
 
-    if (payload.type === 'cycle_done') {
-        for (const row of document.querySelectorAll('.refresh-queued, .refresh-fetching')) {
-            row.classList.remove('refresh-queued', 'refresh-fetching');
-            row.style.removeProperty('--refresh-progress');
+    if (payload.type === 'column_requests_changed' || payload.type === 'cron_failed') {
+        if (phase2Ui) {
+            phase2Ui.handleSystemEvent(payload);
         }
+
+        return;
+    }
+
+    if (payload.type === 'api_call') {
+        triggerApiShot(payload.service);
+
+        return;
+    }
+
+    if (payload.type === 'cycle_started') {
+        // Follow-up F1: mark every row & Kanban card the worker just queued so
+        // the queue order is visible before the first progress event arrives.
+        const queuedIds = new Set((payload.mr_ids || []).map(String));
+        refreshQueuedIds = queuedIds;
+        refreshFetchingIds = new Set();
+        for (const row of document.querySelectorAll('.mr-row')) {
+            row.classList.toggle('refresh-queued', queuedIds.has(row.dataset.mrId));
+            row.classList.remove('refresh-fetching');
+        }
+        for (const card of document.querySelectorAll('.k-card')) {
+            card.classList.toggle('refresh-queued', queuedIds.has(card.dataset.mrId));
+            card.classList.remove('refresh-fetching');
+        }
+        setPullActivity({
+            active: true,
+            total: typeof payload.total === 'number' ? payload.total : queuedIds.size,
+            done: 0,
+            mode: payload.mode || 'incremental',
+        });
+        triggerApiShot('gitlab');
+
+        return;
+    }
+
+    if (payload.type === 'cycle_done') {
+        refreshQueuedIds = new Set();
+        refreshFetchingIds = new Set();
+        for (const elNode of document.querySelectorAll('.refresh-queued, .refresh-fetching')) {
+            elNode.classList.remove('refresh-queued', 'refresh-fetching');
+            elNode.style.removeProperty('--refresh-progress');
+        }
+        setPullActivity({ active: false });
         // Rows were already patched in place per `done` event; the charts and
         // header are refreshed once per cycle here rather than once per row.
         refreshChartsAndMeta();
@@ -243,30 +538,178 @@ function handleRefreshEvent(payload) {
     }
 
     if (payload.type === 'progress') {
+        const idStr = String(payload.mr_id);
+        refreshQueuedIds.delete(idStr);
+        refreshFetchingIds.add(idStr);
+        const expected = payload.requests_expected || 0;
+        const ratio = expected > 0 ? payload.requests_done / expected : 0;
+        const clamped = String(Math.min(1, Math.max(0, ratio)));
         const row = refreshProgressRow(payload.mr_id);
         if (row) {
             row.classList.remove('refresh-queued');
             row.classList.add('refresh-fetching');
-            const expected = payload.requests_expected || 0;
-            const ratio = expected > 0 ? payload.requests_done / expected : 0;
-            row.style.setProperty('--refresh-progress', String(Math.min(1, Math.max(0, ratio))));
+            row.style.setProperty('--refresh-progress', clamped);
         }
+        const card = refreshProgressCard(payload.mr_id);
+        if (card) {
+            card.classList.remove('refresh-queued');
+            card.classList.add('refresh-fetching');
+            card.style.setProperty('--refresh-progress', clamped);
+        }
+        setPullActivity({ active: true });
+        triggerApiShot('gitlab');
 
         return;
     }
 
     if (payload.type === 'done') {
+        const idStr = String(payload.mr_id);
+        refreshQueuedIds.delete(idStr);
+        refreshFetchingIds.delete(idStr);
         const row = refreshProgressRow(payload.mr_id);
         if (row) {
             row.classList.remove('refresh-fetching', 'refresh-queued');
             row.style.removeProperty('--refresh-progress');
         }
+        const card = refreshProgressCard(payload.mr_id);
+        if (card) {
+            card.classList.remove('refresh-fetching', 'refresh-queued');
+            card.style.removeProperty('--refresh-progress');
+        }
+        bumpPullDone();
+
+        return;
+    }
+
+    if (payload.type === 'sync_complete') {
+        refreshChartsAndMeta();
 
         return;
     }
 
     if (payload.type === 'changed') {
         refetchAndPatchRow(payload.mr_id);
+    }
+}
+
+function appendExcludeUsersParam(params) {
+    const excluded = formatExcludeUsersParam(state.hiddenUsers);
+    if (excluded) {
+        params.set('exclude_users', excluded);
+    }
+}
+
+function appendIncludeStaleParam(params) {
+    if (state.showStale) {
+        params.set('include_stale', '1');
+    }
+}
+
+function buildDataFingerprint(data, bucket) {
+    const excludeKey = formatExcludeUsersParam(state.hiddenUsers);
+    const staleKey = state.showStale ? '1' : '0';
+    const mrSig = (data.mrs || [])
+        .map((m) => `${m.id}:${m.updated_at || ''}:${m.approvals_count ?? 0}:${m.state || ''}`)
+        .join(',');
+    return `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}|${excludeKey}|${staleKey}|${mrSig}`;
+}
+
+function updateTableHeadingAndSummary() {
+    const visibleRows = document.querySelectorAll('#mr-list .mr-row');
+    const headingEl = document.getElementById('table-heading');
+    if (headingEl) {
+        headingEl.textContent = `Open Merge Requests (${visibleRows.length})`;
+    }
+    const returnedSummary = document.getElementById('table-returned-summary');
+    if (returnedSummary) {
+        const returnedCount = document.querySelectorAll('#mr-list .mr-row.is-returned-row').length;
+        returnedSummary.hidden = returnedCount === 0;
+        returnedSummary.textContent = `${returnedCount} returned after changes`;
+    }
+}
+
+function scheduleKanbanSync() {
+    if (kanbanSyncTimer !== null) {
+        clearTimeout(kanbanSyncTimer);
+    }
+    kanbanSyncTimer = setTimeout(() => {
+        kanbanSyncTimer = null;
+        refreshChartsAndMeta();
+    }, 350);
+}
+
+function syncMrIntoChartData(mrId, mr) {
+    if (!chartData || !Array.isArray(chartData.mrs)) {
+        return;
+    }
+    const numericId = Number(mrId);
+    const prevLen = chartData.mrs.length;
+    if (!mr || isDraftHidden(mr)) {
+        chartData.mrs = chartData.mrs.filter((item) => Number(item.id) !== numericId);
+    } else {
+        const idx = chartData.mrs.findIndex((item) => Number(item.id) === numericId);
+        if (idx >= 0) {
+            chartData.mrs[idx] = mr;
+        } else {
+            chartData.mrs.push(mr);
+        }
+    }
+    if (state.view === VIEW_KANBAN || chartData.mrs.length !== prevLen) {
+        if (state.view === VIEW_KANBAN) {
+            scheduleKanbanSync();
+        }
+    }
+}
+
+function getWatcherClientId() {
+    try {
+        const existing = window.sessionStorage.getItem(WATCHER_CLIENT_STORAGE_KEY);
+        if (existing) {
+            return existing;
+        }
+        const generated = (typeof window.crypto?.randomUUID === 'function')
+            ? window.crypto.randomUUID()
+            : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem(WATCHER_CLIENT_STORAGE_KEY, generated);
+        return generated;
+    } catch {
+        return `w-${Date.now()}`;
+    }
+}
+
+const watcherClientId = getWatcherClientId();
+
+async function sendWatcherHeartbeat() {
+    try {
+        const activeUser = state.userId
+            ? (usersById.get(String(state.userId)) || allUsers.find((u) => String(u.id) === String(state.userId)) || null)
+            : null;
+        await fetch('/api/presence/watch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                client_id: watcherClientId,
+                user_id: state.userId ? Number(state.userId) : null,
+                username: activeUser ? (activeUser.username || null) : null,
+                hidden_users: Array.isArray(state.hiddenUsers) ? state.hiddenUsers : [],
+            }),
+        });
+    } catch {
+        // Ignore transient offline heartbeat errors; next 30s tick retries.
+    }
+}
+
+function sendWatcherLeaveBeacon() {
+    try {
+        const payload = JSON.stringify({ client_id: watcherClientId, action: 'leave' });
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+            navigator.sendBeacon(
+                '/api/presence/watch',
+                new Blob([payload], { type: 'application/json' }),
+            );
+        }
+    } catch {
+        // TTL auto-expires within 90s even if beacon is unavailable.
     }
 }
 
@@ -329,13 +772,15 @@ function removeMrRow(row) {
 // (follow-up F2).
 async function refetchAndPatchRow(mrId) {
     try {
-        // Pass the same "my view" filter as /api/data so a `changed` event for
-        // an MR I just approved is answered with 404 and the row is dropped
-        // instead of being spliced back into "awaiting my review".
+        // Pass the same "my view" & hidden-users filters as /api/data so a
+        // `changed` event for an MR I just approved or from a hidden user is
+        // answered with 404 and dropped instead of spliced back in.
         const params = new URLSearchParams();
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const query = params.toString();
         const response = await fetch(
             `/api/mr/${encodeURIComponent(String(mrId))}${query ? `?${query}` : ''}`,
@@ -346,6 +791,8 @@ async function refetchAndPatchRow(mrId) {
         const body = await response.json();
         const mr = body.mr;
 
+        syncMrIntoChartData(mrId, mr);
+
         const existingRow = refreshProgressRow(mrId);
         // 404 / null: no longer cached or no longer open. A draft that the
         // "Hide drafts" checkbox filters out is treated the same way, so a
@@ -355,6 +802,7 @@ async function refetchAndPatchRow(mrId) {
             if (existingRow) {
                 removeMrRow(existingRow);
             }
+            updateTableHeadingAndSummary();
 
             return;
         }
@@ -364,38 +812,381 @@ async function refetchAndPatchRow(mrId) {
         } else {
             spliceNewMrRow(mr);
         }
+        updateTableHeadingAndSummary();
     } catch {
         // Offline or the API is unreachable; the row keeps its last-known state.
     }
 }
 
 function readHideDrafts() {
-    return cookieValue(HIDE_DRAFTS_COOKIE) === '1';
+    const fromCookie = cookieValue(HIDE_DRAFTS_COOKIE);
+    if (fromCookie !== null) {
+        return fromCookie === '1';
+    }
+    const stored = loadHideDraftsPref();
+    return stored === true;
 }
 
 function saveHideDrafts(hidden) {
+    saveHideDraftsPref(hidden);
     setCookie(HIDE_DRAFTS_COOKIE, hidden ? '1' : '0');
 }
 
-function readStatsCollapsed() {
-    return cookieValue(STATS_COLLAPSED_COOKIE) === '1';
-}
-
-function saveStatsCollapsed(collapsed) {
-    setCookie(STATS_COLLAPSED_COOKIE, collapsed ? '1' : '0');
-}
-
-// Collapses (or restores) the statistics graphs panel. Toggling a class on the
-// layout lets CSS hide the panel and grow the MR list to fill the freed space;
-// the button label flips to tell the user what the next click does.
-function applyStatsCollapsed() {
-    const layout = document.querySelector('.layout');
-    if (layout) {
-        layout.classList.toggle('stats-collapsed', state.statsCollapsed);
+function readShowMyMrs() {
+    const fromCookie = cookieValue(SHOW_MY_MRS_COOKIE);
+    if (fromCookie !== null) {
+        return fromCookie !== '0';
     }
-    const toggle = document.getElementById('stats-toggle');
+    return loadShowMyMrs();
+}
+
+function saveShowMyMrsPref(show) {
+    const normalized = saveShowMyMrs(show);
+    setCookie(SHOW_MY_MRS_COOKIE, normalized ? '1' : '0');
+    return normalized;
+}
+
+function syncTopbarToggleButtons() {
+    const hideBtn = document.getElementById('hide-drafts');
+    if (hideBtn) {
+        hideBtn.classList.toggle('is-active', Boolean(state.hideDrafts));
+        hideBtn.setAttribute('aria-pressed', String(Boolean(state.hideDrafts)));
+    }
+    const myMrsBtn = document.getElementById('btn-show-my-mrs');
+    if (myMrsBtn) {
+        const hasUser = Boolean(state.userId);
+        myMrsBtn.disabled = !hasUser;
+        myMrsBtn.classList.toggle('is-active', hasUser && Boolean(state.showMyMrs));
+        myMrsBtn.setAttribute('aria-pressed', String(hasUser && Boolean(state.showMyMrs)));
+        myMrsBtn.title = hasUser
+            ? 'Show or hide your authored MRs in Table and Kanban'
+            : 'Select a reviewer to show or hide your authored MRs in Table and Kanban';
+    }
+}
+
+function syncAggModeSwitch() {
+    const mode = getMode();
+    document.querySelectorAll('#agg-mode-switch .seg-option').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.agg === mode);
+    });
+}
+
+function applyWorkspaceView() {
+    document.querySelectorAll('#view-switch .seg-option').forEach((btn) => {
+        const active = btn.dataset.view === state.view;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+    });
+
+    const tableEl = document.getElementById('table-surface');
+    const kanbanEl = document.getElementById('kanban-surface');
+    if (tableEl) {
+        tableEl.hidden = state.view !== VIEW_TABLE;
+    }
+    if (kanbanEl) {
+        kanbanEl.hidden = state.view !== VIEW_KANBAN;
+    }
+
+    if (state.view === VIEW_KANBAN && chartData) {
+        renderKanban();
+    } else if (state.view === VIEW_TABLE) {
+        applyCurrentColumnTemplate();
+    }
+}
+
+function applySidebarLayout() {
+    const ws = document.getElementById('workspace');
+    const sidebar = document.getElementById('right-sidebar');
+    const resizer = document.getElementById('sidebar-resizer');
+    const toggle = document.getElementById('btn-sidebar-toggle');
+    const collapsed = state.sidebar.collapsed;
+    const width = clampSidebarWidth(state.sidebar.width, window.innerWidth);
+    state.sidebar.width = width;
+
+    if (ws) {
+        ws.classList.toggle('sidebar-collapsed', collapsed);
+    }
+    if (sidebar) {
+        sidebar.hidden = collapsed;
+        sidebar.style.width = `${width}px`;
+    }
+    if (resizer) {
+        resizer.hidden = collapsed;
+    }
     if (toggle) {
-        toggle.textContent = state.statsCollapsed ? 'Show graphs' : 'Hide graphs';
+        toggle.classList.toggle('is-active', !collapsed);
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+    }
+
+    applyCurrentColumnTemplate();
+}
+
+function initSidebarResizer() {
+    const resizer = document.getElementById('sidebar-resizer');
+    if (!resizer) {
+        return;
+    }
+    let dragging = false;
+
+    resizer.addEventListener('pointerdown', (e) => {
+        if (state.sidebar.collapsed) {
+            return;
+        }
+        dragging = true;
+        resizer.classList.add('is-dragging');
+        document.body.style.cursor = 'col-resize';
+        try {
+            resizer.setPointerCapture(e.pointerId);
+        } catch {
+            // Synthetic pointer events in tests may not have an active pointer id
+        }
+    });
+
+    resizer.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        state.sidebar.width = clampSidebarWidth(window.innerWidth - e.clientX, window.innerWidth);
+        applySidebarLayout();
+    });
+
+    const stop = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        resizer.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        try {
+            resizer.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        saveSidebarState(state.sidebar);
+        applyCurrentColumnTemplate();
+    };
+
+    resizer.addEventListener('pointerup', stop);
+    resizer.addEventListener('pointercancel', stop);
+}
+
+function renderSidebarTabs() {
+    document.querySelectorAll('#sidebar-tab-switch .seg-option').forEach((btn) => {
+        const active = btn.dataset.tab === state.sidebar.tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+    });
+    syncAggModeSwitch();
+
+    const lbPane = document.getElementById('sidebar-leaderboard');
+    const graphsPane = document.getElementById('stats-panel');
+    const isGraphs = state.sidebar.tab === SIDEBAR_TAB_GRAPHS;
+    if (lbPane) {
+        lbPane.hidden = isGraphs;
+    }
+    if (graphsPane) {
+        graphsPane.hidden = !isGraphs;
+    }
+
+    if (isGraphs) {
+        if (chartData) {
+            if (charts.length === 0) {
+                renderStats(chartData);
+            } else {
+                // Ensure visible uPlot instances adapt to the sidebar width
+                for (const chart of charts) {
+                    if (chart && chart.root && chart.root.parentElement) {
+                        const w = chart.root.parentElement.clientWidth;
+                        const h = chart.root.parentElement.clientHeight;
+                        if (w > 0 && h > 0) {
+                            chart.setSize({ width: w, height: h });
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        renderSidebarLeaderboard();
+    }
+}
+
+function renderSidebarLeaderboard() {
+    const lbPane = document.getElementById('sidebar-leaderboard');
+    if (!lbPane) {
+        return;
+    }
+    renderLeaderboard(lbPane, {
+        leaderboard: leaderboardData,
+        mode: getMode(),
+        selectedUserId: state.userId,
+        showNeutral: state.sidebar.showNeutral,
+        onToggleNeutral: () => {
+            state.sidebar.showNeutral = !state.sidebar.showNeutral;
+            saveSidebarState(state.sidebar);
+            renderSidebarLeaderboard();
+        },
+        colorForUser,
+        avatarImage,
+    });
+}
+
+async function loadLeaderboard() {
+    try {
+        const params = new URLSearchParams({ mode: getMode() });
+        appendExcludeUsersParam(params);
+        const response = await fetch(`/api/leaderboard?${params.toString()}`);
+        if (!response.ok) {
+            return;
+        }
+        leaderboardData = await response.json();
+        if (state.sidebar.tab === SIDEBAR_TAB_LEADERBOARD) {
+            renderSidebarLeaderboard();
+        }
+    } catch {
+        // Keep last-known leaderboard until next refresh
+    }
+}
+
+function renderKanban() {
+    const container = document.getElementById('kanban-surface');
+    if (!container || !chartData) {
+        return;
+    }
+    renderKanbanBoard(container, {
+        data: chartData,
+        userId: state.userId,
+        hideDrafts: state.hideDrafts,
+        showStale: state.showStale,
+        showAuthoredStrip: state.showMyMrs,
+        jiraUrl: state.jiraUrl || '',
+        busyMrIds,
+        refreshQueuedIds,
+        refreshFetchingIds,
+        onSelectUser: (uid) => {
+            state.userId = uid || null;
+            const select = document.getElementById('user-filter-select');
+            if (select) {
+                select.value = state.userId || '';
+            }
+            setUrlUser(state.userId);
+            saveUserId(state.userId);
+            syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+        },
+        onToggleShowStale: () => {
+            state.showStale = saveShowStale(!state.showStale);
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+        },
+        onClearApproved: () => clearStandupApproved(),
+        onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
+        onRequestChangesMr: (mr) => submitReviewAction(mr, 'request_changes'),
+        onOpenMr: (mr) => {
+            if (crViewer) {
+                crViewer.open(mr);
+            }
+        },
+        getMrTimerElapsed: (mrId) => (togglTimer ? togglTimer.getElapsed(mrId) : 0),
+        getMrSeenCount: (mrId) => (crViewer ? crViewer.getSeenCountForMr(mrId) : 0),
+        renderPipeline,
+        avatarImage,
+    });
+}
+
+async function clearStandupApproved() {
+    if (!state.userId) {
+        return;
+    }
+    try {
+        const response = await fetch('/api/standup/clear', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user_id: Number(state.userId) }),
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const body = await response.json();
+        if (chartData && body.kanban) {
+            chartData.kanban = body.kanban;
+        }
+        renderKanban();
+        showToast(
+            `Cleared ${body.cleared_count ?? 0} approved MR${body.cleared_count === 1 ? '' : 's'} from Standup.`,
+            'info',
+        );
+    } catch (error) {
+        showToast(`Failed to clear approved list: ${error.message}`, 'fail');
+    }
+}
+
+async function submitReviewAction(mr, action) {
+    const pat = loadPersonalPat().trim();
+    if (!pat) {
+        showToast('Personal GitLab PAT required — add it in Settings → Connections & Auth.', 'warn');
+        if (phase2Ui) {
+            phase2Ui.openSettingsModal('gitlab', false);
+        }
+        return;
+    }
+
+    busyMrIds.add(mr.id);
+    renderKanban();
+
+    const endpoint = action === 'approve'
+        ? `/api/mrs/${encodeURIComponent(String(mr.id))}/approve`
+        : `/api/mrs/${encodeURIComponent(String(mr.id))}/request-changes`;
+
+    try {
+        triggerApiShot('gitlab');
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-GitLab-Token': pat,
+            },
+            body: JSON.stringify({}),
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (body.vpn_down && phase2Ui) {
+            phase2Ui.handleHealthEvent({
+                reachable: false,
+                vpn_down: true,
+                auth_error: false,
+                status_code: body.status_code || response.status,
+                error: body.error || 'GitLab unreachable — VPN may be down.',
+                checked_at: new Date().toISOString(),
+            });
+            return;
+        }
+
+        if (!response.ok || !body.ok) {
+            showToast(body.error || `Action failed (HTTP ${response.status})`, 'fail');
+            if (body.auth_error && phase2Ui) {
+                phase2Ui.openSettingsModal('gitlab', false);
+            }
+            return;
+        }
+
+        if (chartData && body.kanban) {
+            chartData.kanban = body.kanban;
+        }
+        showToast(
+            action === 'approve'
+                ? `Approved !${mr.iid} — moved to Approved (Standup).`
+                : `Requested changes on !${mr.iid} — moved to Rejected.`,
+            action === 'approve' ? 'ok' : 'warn',
+        );
+        lastRenderedFingerprint = null;
+        await loadData(state.bucket);
+    } catch (error) {
+        showToast(`Review action failed: ${error.message}`, 'fail');
+    } finally {
+        busyMrIds.delete(mr.id);
+        renderKanban();
     }
 }
 
@@ -453,14 +1244,23 @@ function formatCountdown(seconds) {
     return `${mm}:${ss}`;
 }
 
-async function triggerRefresh() {
+async function triggerRefresh(mode = 'incremental') {
+    const normalizedMode = mode === 'full' ? 'full' : 'incremental';
+    setPullActivity({ active: true, total: 0, done: 0, mode: normalizedMode });
+    triggerApiShot('gitlab');
     try {
-        const params = new URLSearchParams();
+        const params = new URLSearchParams({ mode: normalizedMode });
         if (state.userId) {
             params.set('user', state.userId);
         }
-        const query = params.toString();
-        await fetch(`/api/refresh${query ? `?${query}` : ''}`, { method: 'POST' });
+        appendExcludeUsersParam(params);
+        await fetch(`/api/refresh?${params.toString()}`, { method: 'POST' });
+        showToast(
+            normalizedMode === 'full'
+                ? 'Started full refresh'
+                : 'Started incremental refresh',
+            'info',
+        );
     } catch {
         // Offline or the API is unreachable; the next tick retries.
     }
@@ -478,6 +1278,12 @@ async function pollRefreshStatus() {
         state.refreshCycleActive = Boolean(status.active);
         state.refreshCycleTotal = status.total || 0;
         state.refreshCycleDone = status.done || 0;
+        setPullActivity({
+            active: state.refreshCycleActive,
+            total: state.refreshCycleTotal,
+            done: state.refreshCycleDone,
+            mode: status.mode || 'incremental',
+        });
         if (state.refreshCycleActive) {
             setTimeout(pollRefreshStatus, 1000);
         } else if (state.refreshCycleTotal > 0 && !state.sseConnected) {
@@ -488,29 +1294,103 @@ async function pollRefreshStatus() {
         }
     } catch {
         state.refreshCycleActive = false;
+        setPullActivity({ active: false });
     }
 }
 
-// Refetches the dataset to update the charts, header and user list WITHOUT
-// rebuilding the MR list (rows are patched individually via SSE events, and a
-// full list rebuild would lose scroll position mid-review).
+// Reconciles the Table DOM against the authoritative `/api/data` payload
+// without losing scroll position: adds any MRs whose per-MR `changed` SSE
+// event was missed, removes vanished/hidden rows, and refreshes counts.
+function reconcileMrList(data) {
+    const container = document.getElementById('mr-list');
+    if (!container) {
+        return;
+    }
+    const tableSurface = document.getElementById('table-surface');
+    const savedScrollTop = tableSurface ? tableSurface.scrollTop : 0;
+
+    const expectedMrs = (data.mrs || []).filter((mr) => {
+        if (isDraftHidden(mr)) return false;
+        if (state.userId) {
+            if (String(mr.author.id) === state.userId) {
+                return Boolean(state.showMyMrs);
+            }
+            if (mr.stale && !state.showStale) {
+                return false;
+            }
+        }
+        return true;
+    });
+    const expectedById = new Map(expectedMrs.map((mr) => [String(mr.id), mr]));
+
+    const sections = [...container.querySelectorAll('.mr-section')];
+    const hasSections = sections.length > 0;
+    const hasAuthoredSection = sections.some((s) => (s.querySelector('.mr-section-heading')?.textContent || '').startsWith('Authored by me ('));
+    const structureMatches = state.userId
+        ? (hasSections && hasAuthoredSection === Boolean(state.showMyMrs))
+        : !hasSections;
+    if (!structureMatches) {
+        renderMrList(data);
+        if (tableSurface) {
+            tableSurface.scrollTop = savedScrollTop;
+        }
+        return;
+    }
+
+    for (const row of [...container.querySelectorAll('.mr-row')]) {
+        const id = row.dataset.mrId || '';
+        if (!expectedById.has(id)) {
+            removeMrRow(row);
+        }
+    }
+
+    for (const mr of expectedMrs) {
+        const existingRow = refreshProgressRow(mr.id);
+        if (existingRow) {
+            existingRow.replaceWith(renderMrRow(mr, mr.stale === true));
+        } else {
+            spliceNewMrRow(mr);
+        }
+    }
+
+    updateTableHeadingAndSummary();
+    if (tableSurface) {
+        tableSurface.scrollTop = savedScrollTop;
+    }
+}
+
+// Refetches the dataset to update the charts, header, user list, Kanban,
+// Leaderboard, and reconcile any missed MR rows in place without losing
+// scroll position.
 async function refreshChartsAndMeta() {
     try {
         const params = new URLSearchParams({ bucket: state.bucket });
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             return;
         }
         const data = await response.json();
         state.jiraUrl = data.meta.jira_url || '';
+        allUsers = data.all_users || data.users || [];
         usersById = new Map((data.users || []).map((user) => [String(user.id), user]));
+        buildColorMap(data.users || []);
         chartData = data;
+        lastRenderedFingerprint = buildDataFingerprint(data, state.bucket);
         renderHeader(data);
         renderUserFilter(data);
-        renderStats(data);
+        reconcileMrList(data);
+        if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+            renderStats(data);
+        }
+        if (state.view === VIEW_KANBAN) {
+            renderKanban();
+        }
+        loadLeaderboard();
     } catch {
         // Offline; the next cycle or poll retries.
     }
@@ -527,6 +1407,10 @@ function tickRefreshCountdown() {
     const syncNow = document.getElementById('refresh-now');
     if (syncNow) {
         syncNow.disabled = state.refreshCycleActive;
+    }
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    if (refreshCaret) {
+        refreshCaret.disabled = state.refreshCycleActive;
     }
 
     if (state.refreshCycleActive) {
@@ -812,26 +1696,10 @@ function hideDescTip() {
 
 function renderPipeline(p) {
     const cell = el('span', 'pipe-cell');
-    if (!p || p.indicator === 'none') {
-        return cell;
+    const icon = renderCiStatusIcon(p, { size: 18, includePipeClasses: true });
+    if (icon) {
+        cell.appendChild(icon);
     }
-
-    const mark = el('span', `pipe ${p.indicator}`);
-    if (p.indicator === 'check') {
-        mark.textContent = '✓';
-    } else if (p.indicator === 'fail') {
-        mark.textContent = '✗';
-    } else if (p.indicator === 'neutral') {
-        mark.textContent = '–';
-    } else if (p.indicator === 'spinner') {
-        mark.classList.add('spinner');
-        if (p.tint === 'fail') {
-            mark.classList.add('tint-fail');
-        } else if (p.tint === 'warn') {
-            mark.classList.add('tint-warn');
-        }
-    }
-    cell.appendChild(mark);
 
     return cell;
 }
@@ -847,160 +1715,634 @@ function titleWithoutTicket(mr) {
     return rest || title;
 }
 
+function renderMrCell(colKey, mr) {
+    switch (colKey) {
+        case 'project': {
+            const project = el('span', 'col-project');
+            if (mr.project) {
+                const projectName = mr.project.name || mr.project.path_with_namespace || '';
+                if (projectName) {
+                    project.dataset.tip = projectName;
+                }
+                project.appendChild(avatarImage(mr.project, 'project-avatar'));
+            }
+            return project;
+        }
+        case 'jira': {
+            const jira = el('span', 'col-jira');
+            if (mr.jira_ticket && state.jiraUrl) {
+                const link = el('a');
+                link.href = state.jiraUrl + mr.jira_ticket;
+                link.target = '_blank';
+                link.textContent = mr.jira_ticket;
+                jira.appendChild(link);
+            }
+            return jira;
+        }
+        case 'title': {
+            const title = el('span', 'col-title');
+            if (mr.returned_after_changes === true) {
+                const tag = el('span', 'returned-inline-tag');
+                tag.textContent = 'Returned';
+                title.appendChild(tag);
+            }
+            const titleLink = el('a');
+            titleLink.href = mr.web_url;
+            titleLink.target = '_blank';
+            titleLink.rel = 'noopener noreferrer';
+            titleLink.textContent = titleWithoutTicket(mr);
+            titleLink.addEventListener('click', (e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1) {
+                    return;
+                }
+                if (crViewer) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    crViewer.open(mr);
+                }
+            });
+            title.appendChild(titleLink);
+            return title;
+        }
+        case 'desc': {
+            const desc = el('div', 'col-desc desc');
+            desc.textContent = mr.description || '';
+            desc.addEventListener('mouseenter', () => {
+                if (desc.scrollWidth > desc.clientWidth + 1) {
+                    showDescTip(desc, mr.description);
+                }
+            });
+            desc.addEventListener('mouseleave', hideDescTip);
+            desc.addEventListener('click', (e) => {
+                if (desc.scrollWidth <= desc.clientWidth + 1) {
+                    return;
+                }
+                e.stopPropagation();
+                const isOpen = descTip && !descTip.hidden && descTip.ownerDesc === desc;
+                if (isOpen) {
+                    hideDescTip();
+                } else {
+                    showDescTip(desc, mr.description);
+                    getDescTip().ownerDesc = desc;
+                }
+            });
+            return desc;
+        }
+        case 'author': {
+            const author = el('span', 'col-author');
+            renderAvatar(author, mr.author.name, mr.author.avatar_url);
+            const authorName = el('span');
+            authorName.textContent = mr.author.name;
+            author.appendChild(authorName);
+            return author;
+        }
+        case 'state': {
+            const stateCell = el('span', 'col-state');
+            const returnedLabel = mr.new_commits_since_review > 0
+                ? `returned (+${mr.new_commits_since_review})`
+                : 'returned';
+            const badges = [
+                mr.returned_after_changes && [returnedLabel, 'status-returned'],
+                mr.draft && ['draft', 'status-draft'],
+                mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
+                mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
+                mr.stale && ['stale 💩', 'status-stale'],
+                mr.approved && !mr.ready && ['approved', 'status-approved'],
+                mr.ready && ['ready ✅', 'status-ready'],
+            ].filter(Boolean);
+            for (const [label, cls] of badges) {
+                const badge = el('span', `badge ${cls}`);
+                badge.textContent = label;
+                stateCell.appendChild(badge);
+            }
+            for (const label of mr.labels || []) {
+                const badge = el('span', 'badge label-badge');
+                badge.textContent = label;
+                stateCell.appendChild(badge);
+            }
+            return stateCell;
+        }
+        case 'behind': {
+            const behind = el('span', 'col-behind');
+            const count = mr.commits_behind_target;
+            if (typeof count === 'number' && Number.isFinite(count)) {
+                if (count <= 0) {
+                    const pill = el('span', 'status-pill pill-ok behind-pill');
+                    pill.textContent = 'On master';
+                    behind.appendChild(pill);
+                } else {
+                    const cls = count > 5 ? 'pill-fail' : 'pill-warn';
+                    const pill = el('span', `status-pill ${cls} behind-pill`);
+                    pill.textContent = `-${count} behind`;
+                    pill.title = `${count} commit${count === 1 ? '' : 's'} behind ${mr.target_branch || 'master'}`;
+                    behind.appendChild(pill);
+                }
+            } else {
+                const dash = el('span', 'muted-xs');
+                dash.textContent = '—';
+                behind.appendChild(dash);
+            }
+            return behind;
+        }
+        case 'age': {
+            const age = el('span', 'col-age');
+            age.textContent = formatAge(mr.age_seconds);
+            return age;
+        }
+        case 'first': {
+            const first = el('span', 'col-first');
+            if (mr.approvers && mr.approvers.length > 0) {
+                const firstApprover = mr.approvers[0];
+                renderAvatar(first, firstApprover.name, firstApprover.avatar_url);
+            }
+            first.appendChild(document.createTextNode(
+                mr.time_to_first_approval_seconds == null
+                    ? ''
+                    : formatShortDuration(mr.time_to_first_approval_seconds),
+            ));
+            return first;
+        }
+        case 'approvers': {
+            const approvers = el('span', 'col-approvers');
+            if (mr.approvers) {
+                for (const approver of mr.approvers) {
+                    renderAvatar(approvers, approver.name, approver.avatar_url);
+                }
+            }
+            return approvers;
+        }
+        case 'pipe': {
+            const pipe = el('span', 'col-pipe');
+            pipe.appendChild(renderPipeline(mr.pipeline));
+            return pipe;
+        }
+        case 'commits': {
+            const commits = el('span', 'col-commits');
+            const commitButton = el('button', 'commits-btn');
+            commitButton.type = 'button';
+            commitButton.textContent = `${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}`;
+            commitButton.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (crViewer && !e.metaKey && !e.ctrlKey) {
+                    crViewer.open(mr);
+                    return;
+                }
+                for (const url of mr.commit_diff_urls) {
+                    window.open(url, '_blank');
+                }
+            });
+            commits.appendChild(commitButton);
+            return commits;
+        }
+        case 'changes': {
+            const changes = el('span', 'col-changes');
+            if (mr.additions == null && mr.deletions == null) {
+                const dash = el('span', 'changes-none');
+                dash.textContent = '—';
+                changes.appendChild(dash);
+            } else {
+                const add = el('span', 'changes-add');
+                add.textContent = `+${mr.additions ?? 0}`;
+                const del = el('span', 'changes-del');
+                del.textContent = `-${mr.deletions ?? 0}`;
+                changes.appendChild(add);
+                changes.appendChild(del);
+            }
+            return changes;
+        }
+        default:
+            return el('span', `col-${colKey}`);
+    }
+}
+
 function renderMrRow(mr, dimmed) {
+    const visibleCols = getVisibleColumns();
     const row = el('div', 'mr-row');
+    row.style.gridTemplateColumns = buildColumnTemplate(visibleCols);
     row.dataset.mrId = String(mr.id);
     row.dataset.createdAt = mr.created_at || '';
     row.dataset.authorName = mr.author.name || '';
+    if (mr.returned_after_changes === true) {
+        row.classList.add('is-returned-row');
+    }
     if (dimmed) {
         row.classList.add('dim');
     }
 
-    const project = el('span', 'col-project');
-    if (mr.project) {
-        // Hovering the avatar shows the project name (falls back to the path
-        // when an old cache has no display name yet). Only set the tooltip text
-        // when there is something to show, so no empty bubble appears.
-        const projectName = mr.project.name || mr.project.path_with_namespace || '';
-        if (projectName) {
-            project.dataset.tip = projectName;
-        }
-        project.appendChild(avatarImage(mr.project, 'project-avatar'));
+    for (const col of visibleCols) {
+        row.appendChild(renderMrCell(col.key, mr));
     }
-    row.appendChild(project);
 
-    const jira = el('span', 'col-jira');
-    if (mr.jira_ticket && state.jiraUrl) {
-        const link = el('a');
-        link.href = state.jiraUrl + mr.jira_ticket;
-        link.target = '_blank';
-        link.textContent = mr.jira_ticket;
-        jira.appendChild(link);
-    }
-    row.appendChild(jira);
-
-    const title = el('span', 'col-title');
-    const titleLink = el('a');
-    titleLink.href = mr.web_url;
-    titleLink.target = '_blank';
-    titleLink.textContent = titleWithoutTicket(mr);
-    title.appendChild(titleLink);
-    row.appendChild(title);
-
-    const desc = el('div', 'col-desc desc');
-    desc.textContent = mr.description || '';
-    // The description collapses to one ellipsized line; hovering a truncated
-    // description shows the full text as markdown in the shared tooltip.
-    desc.addEventListener('mouseenter', () => {
-        if (desc.scrollWidth > desc.clientWidth + 1) {
-            showDescTip(desc, mr.description);
-        }
-    });
-    desc.addEventListener('mouseleave', hideDescTip);
-    // Touch devices have no hover; a tap toggles the same tooltip, and a tap
-    // outside (wired globally below) dismisses it.
-    desc.addEventListener('click', (e) => {
-        if (desc.scrollWidth <= desc.clientWidth + 1) {
+    row.addEventListener('click', (e) => {
+        if (e.target.closest('a, button, .desc')) {
             return;
         }
-        e.stopPropagation();
-        const isOpen = descTip && !descTip.hidden && descTip.ownerDesc === desc;
-        if (isOpen) {
-            hideDescTip();
-        } else {
-            showDescTip(desc, mr.description);
-            getDescTip().ownerDesc = desc;
+        if (crViewer) {
+            crViewer.open(mr);
         }
     });
-    row.appendChild(desc);
-
-    const author = el('span', 'col-author');
-    renderAvatar(author, mr.author.name, mr.author.avatar_url);
-    const authorName = el('span');
-    authorName.textContent = mr.author.name;
-    author.appendChild(authorName);
-    row.appendChild(author);
-
-    const stateCell = el('span', 'col-state');
-    const badges = [
-        mr.draft && ['draft', 'status-draft'],
-        mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
-        mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
-        mr.stale && ['stale 💩', 'status-stale'],
-        mr.approved && !mr.ready && ['approved', 'status-approved'],
-        mr.ready && ['ready ✅', 'status-ready'],
-    ].filter(Boolean);
-    for (const [label, cls] of badges) {
-        const badge = el('span', `badge ${cls}`);
-        badge.textContent = label;
-        stateCell.appendChild(badge);
-    }
-    // MR labels (as reported by GitLab) render as tag-style badges after the
-    // status ones. textContent only, per the GitLab-content rendering rule.
-    for (const label of mr.labels || []) {
-        const badge = el('span', 'badge label-badge');
-        badge.textContent = label;
-        stateCell.appendChild(badge);
-    }
-    row.appendChild(stateCell);
-
-    const age = el('span', 'col-age');
-    age.textContent = formatAge(mr.age_seconds);
-    row.appendChild(age);
-
-    const first = el('span', 'col-first');
-    if (mr.approvers && mr.approvers.length > 0) {
-        const firstApprover = mr.approvers[0];
-        renderAvatar(first, firstApprover.name, firstApprover.avatar_url);
-    }
-    first.appendChild(document.createTextNode(
-        mr.time_to_first_approval_seconds == null
-            ? ''
-            : formatShortDuration(mr.time_to_first_approval_seconds)
-    ));
-    row.appendChild(first);
-
-    const approvers = el('span', 'col-approvers');
-    if (mr.approvers) {
-        for (const approver of mr.approvers) {
-            renderAvatar(approvers, approver.name, approver.avatar_url);
-        }
-    }
-    row.appendChild(approvers);
-
-    const pipe = el('span', 'col-pipe');
-    pipe.appendChild(renderPipeline(mr.pipeline));
-    row.appendChild(pipe);
-
-    const commits = el('span', 'col-commits');
-    const commitButton = el('button', 'commits-btn');
-    commitButton.textContent = `[${mr.commit_count} commit${mr.commit_count === 1 ? '' : 's'}]`;
-    commitButton.addEventListener('click', () => {
-        for (const url of mr.commit_diff_urls) {
-            window.open(url, '_blank');
-        }
-    });
-    commits.appendChild(commitButton);
-    row.appendChild(commits);
-
-    // Per-MR line changes (+additions / -deletions) summed over the current
-    // commits. Null when no commit stats are cached yet; show an em dash then.
-    const changes = el('span', 'col-changes');
-    if (mr.additions == null && mr.deletions == null) {
-        const dash = el('span', 'changes-none');
-        dash.textContent = '—';
-        changes.appendChild(dash);
-    } else {
-        const add = el('span', 'changes-add');
-        add.textContent = `+${mr.additions ?? 0}`;
-        const del = el('span', 'changes-del');
-        del.textContent = `-${mr.deletions ?? 0}`;
-        changes.appendChild(add);
-        changes.appendChild(del);
-    }
-    row.appendChild(changes);
 
     return row;
+}
+
+function rerenderMrTable() {
+    renderMrHeader();
+    if (chartData) {
+        renderMrList(chartData);
+    }
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.textContent = `Columns (${getVisibleColumns().length}/${TABLE_COLUMNS.length})`;
+    }
+}
+
+function renderMrHeader() {
+    const headerRow = document.getElementById('mr-header');
+    if (!headerRow) {
+        return;
+    }
+    headerRow.textContent = '';
+    const visibleCols = getVisibleColumns();
+    headerRow.style.gridTemplateColumns = buildColumnTemplate(visibleCols);
+
+    visibleCols.forEach((col, colIdx) => {
+        const cell = el('div', `mr-th col-${col.key}`);
+        cell.dataset.colKey = col.key;
+        cell.title = `Drag header to reorder ${col.label}`;
+        const label = el('span', 'mr-th-label');
+        label.textContent = col.label;
+        cell.appendChild(label);
+
+        attachHeaderReorder(cell, col, headerRow);
+
+        if (colIdx < visibleCols.length - 1) {
+            const handle = el('span', 'col-resize-handle');
+            handle.title = `Drag to resize ${col.label} / ${visibleCols[colIdx + 1].label}`;
+            attachColumnResizer(handle, colIdx, visibleCols, headerRow);
+            cell.appendChild(handle);
+        }
+
+        headerRow.appendChild(cell);
+    });
+
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    if (pickerBtn) {
+        pickerBtn.textContent = `Columns (${visibleCols.length}/${TABLE_COLUMNS.length})`;
+    }
+}
+
+function attachHeaderReorder(cell, col, headerRow) {
+    let startX = 0;
+    let pointerActive = false;
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearIndicators = () => {
+        headerRow.querySelectorAll('.mr-th').forEach((th) => {
+            th.classList.remove('is-header-dragging', 'drop-before', 'drop-after');
+        });
+    };
+
+    cell.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') {
+            return;
+        }
+        // Never collide with the width resize handle.
+        if (e.target.closest('.col-resize-handle')) {
+            return;
+        }
+        pointerActive = true;
+        dragging = false;
+        targetKey = null;
+        startX = e.clientX;
+        try {
+            cell.setPointerCapture(e.pointerId);
+        } catch {
+            // Synthetic pointer events in tests may not have an active pointer id
+        }
+    });
+
+    cell.addEventListener('pointermove', (e) => {
+        if (!pointerActive) {
+            return;
+        }
+        if (!dragging && Math.abs(e.clientX - startX) < 6) {
+            return;
+        }
+        if (!dragging) {
+            dragging = true;
+            cell.classList.add('is-header-dragging');
+            document.body.style.cursor = 'grabbing';
+        }
+
+        const headers = [...headerRow.querySelectorAll('.mr-th')];
+        headers.forEach((th) => th.classList.remove('drop-before', 'drop-after'));
+        targetKey = null;
+
+        for (const th of headers) {
+            if (th === cell) {
+                continue;
+            }
+            const rect = th.getBoundingClientRect();
+            if (e.clientX >= rect.left && e.clientX <= rect.right) {
+                targetKey = th.dataset.colKey;
+                placeAfter = e.clientX > rect.left + rect.width * 0.5;
+                th.classList.add(placeAfter ? 'drop-after' : 'drop-before');
+                break;
+            }
+        }
+    });
+
+    const finish = (e) => {
+        if (!pointerActive) {
+            return;
+        }
+        pointerActive = false;
+        try {
+            cell.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        document.body.style.cursor = '';
+        const didDrag = dragging;
+        dragging = false;
+        clearIndicators();
+
+        if (didDrag && targetKey && targetKey !== col.key) {
+            if (moveColumnOrder(col.key, targetKey, placeAfter)) {
+                rerenderMrTable();
+                const pop = document.getElementById('col-picker-popover');
+                if (pop && !pop.hidden) {
+                    renderColumnPicker();
+                }
+            }
+        }
+    };
+
+    cell.addEventListener('pointerup', finish);
+    cell.addEventListener('pointercancel', finish);
+}
+
+function attachColumnResizer(handle, colIdx, visibleCols, headerRow) {
+    const leftCol = visibleCols[colIdx];
+    const rightCol = visibleCols[colIdx + 1];
+    if (!leftCol || !rightCol) {
+        return;
+    }
+
+    let startX = 0;
+    let innerW = 1000;
+    let startPcts = [];
+    let startTotalWeight = 1000;
+    let dragging = false;
+
+    handle.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        dragging = true;
+        startX = e.clientX;
+        const style = getComputedStyle(headerRow);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        innerW = Math.max(200, headerRow.clientWidth - padX);
+        startPcts = computeNormalizedColumnPercents(visibleCols);
+        startTotalWeight = visibleCols.reduce(
+            (sum, c) => sum + Math.max(10, Number(state.columns[c.key]?.width) || c.defaultWidth),
+            0,
+        );
+        try {
+            handle.setPointerCapture(e.pointerId);
+        } catch {
+            // Ignore synthetic pointer events
+        }
+        handle.classList.add('is-dragging');
+        document.body.style.cursor = 'col-resize';
+    });
+
+    handle.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        const rawDeltaPct = ((e.clientX - startX) / innerW) * 100;
+        const pairSum = startPcts[colIdx] + startPcts[colIdx + 1];
+        const minLeftPct = Math.min(pairSum * 0.45, Math.max(3, (leftCol.minWidth / innerW) * 100));
+        const minRightPct = Math.min(pairSum * 0.45, Math.max(3, (rightCol.minWidth / innerW) * 100));
+
+        const nextLeftPct = Math.max(minLeftPct, Math.min(pairSum - minRightPct, startPcts[colIdx] + rawDeltaPct));
+        const nextRightPct = pairSum - nextLeftPct;
+
+        state.columns[leftCol.key].width = (nextLeftPct / 100) * startTotalWeight;
+        state.columns[rightCol.key].width = (nextRightPct / 100) * startTotalWeight;
+
+        applyCurrentColumnTemplate();
+    });
+
+    const end = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        handle.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        try {
+            handle.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        saveColumnConfig();
+        const pop = document.getElementById('col-picker-popover');
+        if (pop && !pop.hidden) {
+            renderColumnPicker();
+        }
+    };
+
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+}
+
+function renderColumnPicker() {
+    const pop = document.getElementById('col-picker-popover');
+    if (!pop) {
+        return;
+    }
+    pop.textContent = '';
+
+    const orderedCols = getOrderedColumns();
+    const visibleCols = getVisibleColumns();
+    const visiblePcts = computeNormalizedColumnPercents(visibleCols);
+    const pctByKey = new Map(visibleCols.map((c, i) => [c.key, visiblePcts[i]]));
+
+    const refreshKeepingOpen = () => {
+        rerenderMrTable();
+        renderColumnPicker();
+    };
+
+    const head = el('div', 'pop-head');
+    const title = el('strong');
+    title.textContent = 'Table Columns';
+    const resetBtn = el('button', 'btn btn-ghost btn-xs');
+    resetBtn.type = 'button';
+    resetBtn.id = 'btn-columns-reset';
+    resetBtn.textContent = 'Reset';
+    resetBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.columns = defaultColumnConfig();
+        saveColumnConfig();
+        refreshKeepingOpen();
+        showToast('Reset column order, widths, and visibility to defaults', 'info');
+    });
+    head.append(title, resetBtn);
+    pop.appendChild(head);
+
+    const list = el('div', 'col-picker-list');
+    orderedCols.forEach((col, idx) => {
+        const row = el('div', 'col-picker-row');
+        row.dataset.colKey = col.key;
+
+        const grip = el('span', 'col-drag-grip');
+        grip.title = 'Drag to reorder column';
+        grip.innerHTML = '<svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3" r="1.2"/><circle cx="8.5" cy="3" r="1.2"/><circle cx="3.5" cy="7" r="1.2"/><circle cx="8.5" cy="7" r="1.2"/><circle cx="3.5" cy="11" r="1.2"/><circle cx="8.5" cy="11" r="1.2"/></svg>';
+        attachPickerRowDrag(grip, row, col.key, list, refreshKeepingOpen);
+
+        const toggleLabel = el('label', 'col-picker-toggle');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.colToggle = col.key;
+        const isVis = state.columns[col.key]?.visible !== false;
+        cb.checked = isVis;
+        cb.addEventListener('change', (e) => {
+            e.stopPropagation();
+            if (!cb.checked && visibleCols.length <= 1) {
+                cb.checked = true;
+                return;
+            }
+            state.columns[col.key].visible = cb.checked;
+            saveColumnConfig();
+            refreshKeepingOpen();
+        });
+        const nameSpan = el('span', 'col-picker-name');
+        nameSpan.textContent = col.label;
+        toggleLabel.append(cb, nameSpan);
+
+        const pctSpan = el('span', 'muted-xs mono-sm col-picker-pct');
+        pctSpan.textContent = isVis ? `${Math.round(pctByKey.get(col.key) || 0)}%` : 'hidden';
+
+        const moveWrap = el('div', 'col-move-controls');
+        const upBtn = el('button', 'col-move-btn');
+        upBtn.type = 'button';
+        upBtn.title = `Move ${col.label} up`;
+        upBtn.setAttribute('aria-label', `Move ${col.label} up`);
+        upBtn.disabled = idx === 0;
+        upBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>';
+        upBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, -1)) {
+                refreshKeepingOpen();
+            }
+        });
+
+        const downBtn = el('button', 'col-move-btn');
+        downBtn.type = 'button';
+        downBtn.title = `Move ${col.label} down`;
+        downBtn.setAttribute('aria-label', `Move ${col.label} down`);
+        downBtn.disabled = idx === orderedCols.length - 1;
+        downBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>';
+        downBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (stepColumnOrder(col.key, 1)) {
+                refreshKeepingOpen();
+            }
+        });
+        moveWrap.append(upBtn, downBtn);
+
+        row.append(grip, toggleLabel, pctSpan, moveWrap);
+        list.appendChild(row);
+    });
+    pop.appendChild(list);
+
+    // "Request a column" lives INSIDE the Columns picker ONLY.
+    const foot = el('div', 'col-picker-foot');
+    const reqBtn = el('button', 'btn btn-secondary btn-xs col-request-trigger');
+    reqBtn.id = 'btn-request-column-in-picker';
+    reqBtn.type = 'button';
+    reqBtn.textContent = '+ Request a column';
+    reqBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllPopovers();
+        if (phase2Ui) {
+            phase2Ui.openColumnRequestModal();
+        }
+    });
+    foot.appendChild(reqBtn);
+    pop.appendChild(foot);
+}
+
+function attachPickerRowDrag(grip, row, colKey, listEl, onReordered) {
+    let dragging = false;
+    let targetKey = null;
+    let placeAfter = false;
+
+    const clearMarkers = () => {
+        listEl.querySelectorAll('.col-picker-row').forEach((r) => {
+            r.classList.remove('is-row-dragging', 'drop-above', 'drop-below');
+        });
+    };
+
+    grip.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragging = true;
+        targetKey = null;
+        try {
+            grip.setPointerCapture(e.pointerId);
+        } catch {
+            // Ignore synthetic pointer events
+        }
+        row.classList.add('is-row-dragging');
+        document.body.style.cursor = 'grabbing';
+    });
+
+    grip.addEventListener('pointermove', (e) => {
+        if (!dragging) {
+            return;
+        }
+        const rows = [...listEl.querySelectorAll('.col-picker-row')];
+        rows.forEach((r) => r.classList.remove('drop-above', 'drop-below'));
+        targetKey = null;
+        for (const r of rows) {
+            if (r === row) {
+                continue;
+            }
+            const rect = r.getBoundingClientRect();
+            if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+                targetKey = r.dataset.colKey;
+                placeAfter = e.clientY > rect.top + rect.height * 0.5;
+                r.classList.add(placeAfter ? 'drop-below' : 'drop-above');
+                break;
+            }
+        }
+    });
+
+    const end = (e) => {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        document.body.style.cursor = '';
+        try {
+            grip.releasePointerCapture(e.pointerId);
+        } catch {
+            // Ignore
+        }
+        clearMarkers();
+        if (targetKey && targetKey !== colKey) {
+            if (moveColumnOrder(colKey, targetKey, placeAfter)) {
+                onReordered();
+            }
+        }
+    };
+
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
 }
 
 function renderStaleLink(staleMrs) {
@@ -1025,23 +2367,51 @@ function renderMrList(data) {
     container.textContent = '';
     const mrs = data.mrs.filter((mr) => !isDraftHidden(mr));
 
+    const headingEl = document.getElementById('table-heading');
+    const returnedSummary = document.getElementById('table-returned-summary');
+
     if (state.userId) {
         const mine = [];
         const toReview = [];
         for (const mr of mrs) {
             if (String(mr.author.id) === state.userId) {
                 mine.push(mr);
-            } else if (!mr.stale) {
-                // Stale MRs are not waiting on anyone's review; keep them out
-                // of the "awaiting my review" list.
+            } else if (!mr.stale || state.showStale) {
+                // Stale MRs do not require review/approval unless Show stale is enabled.
                 toReview.push(mr);
             }
         }
         mine.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
-        toReview.sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
-        container.appendChild(renderMrSection('Authored by me', mine));
+        toReview.sort((a, b) => {
+            const retDiff = Number(b.returned_after_changes === true) - Number(a.returned_after_changes === true);
+            if (retDiff !== 0) {
+                return retDiff;
+            }
+            return a.created_at < b.created_at ? -1 : 1;
+        });
+        if (headingEl) {
+            const visibleCount = (state.showMyMrs ? mine.length : 0) + toReview.length;
+            headingEl.textContent = `Open Merge Requests (${visibleCount})`;
+        }
+        if (returnedSummary) {
+            const returnedCount = toReview.filter((mr) => mr.returned_after_changes === true).length;
+            returnedSummary.hidden = returnedCount === 0;
+            returnedSummary.textContent = `${returnedCount} returned after changes`;
+        }
+        if (state.showMyMrs) {
+            container.appendChild(renderMrSection('Authored by me', mine));
+        }
         container.appendChild(renderMrSection('Awaiting my review', toReview));
         return;
+    }
+
+    if (headingEl) {
+        headingEl.textContent = `Open Merge Requests (${mrs.length})`;
+    }
+    if (returnedSummary) {
+        const returnedCount = mrs.filter((mr) => mr.returned_after_changes === true).length;
+        returnedSummary.hidden = returnedCount === 0;
+        returnedSummary.textContent = `${returnedCount} returned after changes`;
     }
 
     const stale = [];
@@ -1175,8 +2545,10 @@ function spliceNewMrRow(mr) {
 
     if (state.userId) {
         if (String(mr.author.id) === state.userId) {
-            insertIntoSection(container, 'Authored by me', mr, row);
-        } else if (!mr.stale) {
+            if (state.showMyMrs) {
+                insertIntoSection(container, 'Authored by me', mr, row);
+            }
+        } else if (!mr.stale || state.showStale) {
             insertIntoSection(container, 'Awaiting my review', mr, row);
         }
 
@@ -1307,7 +2679,9 @@ function buildModeSegControl() {
         option.addEventListener('click', () => {
             if (getMode() !== value) {
                 setMode(value);
+                syncAggModeSwitch();
                 rerenderCharts();
+                loadLeaderboard();
             }
         });
         control.appendChild(option);
@@ -1450,6 +2824,10 @@ function createChart(wrap, key, meta, data) {
     const tip = el('div', 'chart-tip');
     tip.hidden = true;
 
+    const rootStyle = getComputedStyle(document.documentElement);
+    const axisStroke = rootStyle.getPropertyValue('--text-dim').trim() || '#8c99a6';
+    const gridStroke = rootStyle.getPropertyValue('--border').trim() || '#55585a';
+
     const opts = {
         width: wrap.clientWidth || 320,
         height: 170,
@@ -1460,11 +2838,11 @@ function createChart(wrap, key, meta, data) {
         // formatted by formatXAxisValues (the built-in formatter assumes seconds).
         scales: { x: { time: true } },
         axes: [
-            { stroke: '#8a94ab', grid: { stroke: '#2a3347' }, size: 48, values: formatXAxisValues },
-            { stroke: '#8a94ab', grid: { stroke: '#2a3347' }, size: 34, values: yAxisValues(meta.unit) },
+            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 48, values: formatXAxisValues },
+            { stroke: axisStroke, grid: { stroke: gridStroke }, size: 42, values: yAxisValues(meta.unit) },
         ],
         series: [
-            { label: 'date', stroke: '#8a94ab' },
+            { label: 'date', stroke: axisStroke },
             ...persons.map(([id]) => ({
                 label: (usersById.get(id) || {}).name || id,
                 scale: 'y',
@@ -1603,12 +2981,29 @@ function renderStats(data) {
 function renderAll(data) {
     renderHeader(data);
     renderUserFilter(data);
+    renderMrHeader();
     renderMrList(data);
-    renderStats(data);
+    if (state.view === VIEW_KANBAN) {
+        renderKanban();
+    }
+    if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+        renderStats(data);
+    } else {
+        // Clear stale chart instances so switching to Graphs renders fresh data
+        for (const chart of charts) {
+            if (chart) {
+                chart.destroy();
+            }
+        }
+        charts = [];
+        renderSidebarLeaderboard();
+    }
 }
 
 function rerenderCharts() {
-    renderStats(chartData);
+    if (chartData && state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+        renderStats(chartData);
+    }
 }
 
 function showError(message) {
@@ -1624,18 +3019,35 @@ async function loadData(bucket) {
         if (state.userId) {
             params.set('user', state.userId);
         }
+        appendExcludeUsersParam(params);
+        appendIncludeStaleParam(params);
         const response = await fetch(`/api/data?${params.toString()}`);
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
         const data = await response.json();
         state.jiraUrl = data.meta.jira_url || '';
+        allUsers = data.all_users || data.users || [];
+
+        // If the selected user is currently hidden, gracefully fall back to Everyone.
+        if (state.userId) {
+            const selectedUserObj = allUsers.find((u) => String(u.id) === String(state.userId))
+                || { id: state.userId, username: '' };
+            if (isUserHidden(selectedUserObj, state.hiddenUsers)) {
+                state.userId = null;
+                setUrlUser(null);
+                saveUserId(null);
+                lastRenderedFingerprint = null;
+                await loadData(bucket);
+                return;
+            }
+        }
 
         // The 60s poll re-fetches on the same bucket/user filter; when nothing
         // changed server-side, skip the rebuild so open tooltips/zoom aren't
-        // yanked out from under the cursor. A changed bucket or user filter
-        // always has a different fingerprint, so it always rerenders.
-        const fingerprint = `${data.meta.last_sync_at}|${bucket}|${state.userId || ''}`;
+        // yanked out from under the cursor. Any MR addition/removal/update or
+        // changed bucket/user/hidden-users filter always produces a new fingerprint.
+        const fingerprint = buildDataFingerprint(data, bucket);
         if (fingerprint === lastRenderedFingerprint) {
             chartData = data;
             return;
@@ -1657,13 +3069,16 @@ function renderUserFilter(data) {
     if (!select) {
         return;
     }
-    const current = state.userId || '';
+    const visibleUsers = filterVisibleUsers(data.users || [], state.hiddenUsers);
+    const current = state.userId && visibleUsers.some((u) => String(u.id) === String(state.userId))
+        ? state.userId
+        : '';
     select.textContent = '';
     const everyone = el('option');
     everyone.value = '';
     everyone.textContent = 'Everyone';
     select.appendChild(everyone);
-    for (const user of data.users || []) {
+    for (const user of visibleUsers) {
         const opt = el('option');
         opt.value = String(user.id);
         opt.textContent = `${user.name} (${user.mr_count ?? 0}) @${user.username}`;
@@ -1673,9 +3088,557 @@ function renderUserFilter(data) {
     if (clear) {
         clear.hidden = !state.userId;
     }
+    syncTopbarToggleButtons();
+}
+
+async function fetchAndStoreTogglMetadata(token) {
+    const trimmed = String(token || '').trim();
+    if (!trimmed) {
+        return { ok: false, cfg: loadTogglConfig(), error: 'Configure your Personal Toggl API Token in Settings → Toggl & Templates first.' };
+    }
+    triggerApiShot('toggl');
+    try {
+        const resp = await fetch('/api/toggl/metadata', {
+            headers: { 'X-Toggl-Token': trimmed },
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok || !body.ok) {
+            return {
+                ok: false,
+                cfg: loadTogglConfig(),
+                error: body.error || `Failed to load Toggl metadata (HTTP ${resp.status})`,
+            };
+        }
+        const cfg = loadTogglConfig();
+        const workspaces = Array.isArray(body.workspaces) ? body.workspaces : [];
+        const projects = Array.isArray(body.projects) ? body.projects : [];
+        const tags = Array.isArray(body.tags) ? body.tags : [];
+        cfg.workspaces = workspaces;
+        cfg.projects = projects;
+        cfg.tags = tags;
+
+        const currentWsId = resolveTogglWorkspaceId(cfg);
+        const validCurrent = workspaces.find((w) => Number(w.id) === Number(currentWsId));
+        const chosenWs = validCurrent
+            || workspaces.find((w) => Number(w.id) === Number(body.default_workspace_id))
+            || workspaces[0]
+            || null;
+        if (chosenWs) {
+            cfg.workspaceId = Number(chosenWs.id);
+            cfg.workspace = chosenWs.name || String(chosenWs.id);
+        }
+        saveTogglConfig(cfg);
+        return { ok: true, cfg, error: null };
+    } catch (err) {
+        return { ok: false, cfg: loadTogglConfig(), error: `Failed to reach Toggl: ${err.message}` };
+    }
+}
+
+function setTogglModalError(message) {
+    const errEl = document.getElementById('toggl-modal-error');
+    if (!errEl) return;
+    if (!message) {
+        errEl.hidden = true;
+        errEl.textContent = '';
+    } else {
+        errEl.hidden = false;
+        errEl.textContent = message;
+    }
+}
+
+function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
+    const wsSel = document.getElementById('toggl-ws-select');
+    const wsManual = document.getElementById('toggl-ws-manual');
+    const projSel = document.getElementById('toggl-project-select');
+    const projInput = document.getElementById('toggl-project-input');
+    const metaHint = document.getElementById('toggl-meta-hint');
+    if (!wsSel || !wsManual || !projSel || !projInput) return;
+
+    const workspaces = Array.isArray(cfg.workspaces) ? cfg.workspaces : [];
+    const selectedWsId = resolveTogglWorkspaceId(cfg);
+
+    if (workspaces.length > 0) {
+        wsSel.hidden = false;
+        wsManual.hidden = true;
+        wsSel.textContent = '';
+        for (const ws of workspaces) {
+            const opt = document.createElement('option');
+            opt.value = String(ws.id);
+            opt.textContent = `${ws.name} (#${ws.id})`;
+            wsSel.appendChild(opt);
+        }
+        if (selectedWsId && workspaces.some((w) => Number(w.id) === selectedWsId)) {
+            wsSel.value = String(selectedWsId);
+        }
+        if (metaHint) {
+            const wsCount = workspaces.length;
+            const projCount = (cfg.projects || []).filter((p) => p.active !== false).length;
+            metaHint.textContent = `${wsCount} ws · ${projCount} proj`;
+        }
+    } else {
+        wsSel.hidden = true;
+        wsManual.hidden = false;
+        wsManual.value = selectedWsId ? String(selectedWsId) : (cfg.workspace || '');
+        if (metaHint) {
+            metaHint.textContent = cfg.token ? 'Not loaded yet' : 'No token set';
+        }
+    }
+
+    const activeWsId = !wsSel.hidden && /^\d+$/.test(wsSel.value)
+        ? Number(wsSel.value)
+        : selectedWsId;
+    const wsProjects = projectsForWorkspace(cfg.projects, activeWsId);
+    const currentProjectVal = preserveProjectValue ? projInput.value : (cfg.defaultProject || '');
+
+    if (wsProjects.length > 0) {
+        projSel.hidden = false;
+        projSel.textContent = '';
+        const noneOpt = document.createElement('option');
+        noneOpt.value = '';
+        noneOpt.textContent = 'No project (optional)';
+        projSel.appendChild(noneOpt);
+        for (const p of wsProjects) {
+            const opt = document.createElement('option');
+            opt.value = String(p.id);
+            opt.textContent = p.name;
+            projSel.appendChild(opt);
+        }
+        const matchedId = resolveTogglProjectId(currentProjectVal, wsProjects, activeWsId);
+        projSel.value = matchedId ? String(matchedId) : '';
+    } else {
+        projSel.hidden = true;
+        projSel.textContent = '';
+    }
+}
+
+function openTogglLogModal(mr, action) {
+    pendingTogglAction = { mr, action };
+    const cfg = loadTogglConfig();
+    const elapsedSec = togglTimer ? togglTimer.getElapsed(mr.id) : 0;
+    const roundedMin = roundBillableMinutes(elapsedSec);
+    const modal = document.getElementById('toggl-modal');
+    const sub = document.getElementById('toggl-modal-subtitle');
+    const callout = document.getElementById('toggl-rounding-callout');
+    const tplSel = document.getElementById('toggl-tpl-select');
+    const wsSel = document.getElementById('toggl-ws-select');
+    const projSel = document.getElementById('toggl-project-select');
+    const projInput = document.getElementById('toggl-project-input');
+    const minInput = document.getElementById('toggl-minutes-input');
+    const descInput = document.getElementById('toggl-desc-input');
+    const tagsInput = document.getElementById('toggl-tags-input');
+    const submitBtn = document.getElementById('btn-toggl-submit');
+    const skipBtn = document.getElementById('btn-toggl-skip');
+    if (!modal || !tplSel || !projInput || !minInput || !descInput || !tagsInput) return;
+
+    setTogglModalError('');
+
+    const actionLabel = action === 'approve'
+        ? 'Approve MR & log time'
+        : action === 'request_changes'
+            ? 'Request changes & log time'
+            : 'Finish & log review round';
+    if (sub) sub.textContent = `${actionLabel} · !${mr.iid} ${mr.jira_ticket || ''}`;
+    if (submitBtn) {
+        submitBtn.textContent = action === 'approve'
+            ? 'Approve & Log to Toggl'
+            : action === 'request_changes'
+                ? 'Request Changes & Log'
+                : 'Log to Toggl';
+    }
+    if (skipBtn) {
+        skipBtn.textContent = action === 'log_only'
+            ? 'Cancel'
+            : `Skip Toggl & ${action === 'approve' ? 'Approve' : 'Request changes'}`;
+    }
+
+    if (callout) {
+        callout.textContent = '';
+        const line1 = el('div');
+        line1.innerHTML = `<strong>Elapsed round:</strong> <span class="mono-sm">${formatTimerClock(elapsedSec)}</span>`;
+        const line2 = el('div');
+        line2.innerHTML = `<strong>Toggl rounding rule:</strong> <code class="mono-inline">max(15 min, ceil(${(elapsedSec / 60).toFixed(1)}m))</code> → <strong>${roundedMin} min</strong>`;
+        callout.append(line1, line2);
+    }
+
+    tplSel.textContent = '';
+    for (const tpl of cfg.templates || []) {
+        const opt = document.createElement('option');
+        opt.value = tpl.id;
+        opt.textContent = `${tpl.name} (${tpl.project})`;
+        tplSel.appendChild(opt);
+    }
+
+    const syncProjectSelectFromInput = () => {
+        if (!projSel || projSel.hidden) return;
+        const latest = loadTogglConfig();
+        const activeWsId = wsSel && !wsSel.hidden && /^\d+$/.test(wsSel.value)
+            ? Number(wsSel.value)
+            : resolveTogglWorkspaceId(latest);
+        const wsProjects = projectsForWorkspace(latest.projects, activeWsId);
+        const matchedId = resolveTogglProjectId(projInput.value, wsProjects, activeWsId);
+        projSel.value = matchedId ? String(matchedId) : '';
+    };
+
+    const applyTemplate = () => {
+        const latest = loadTogglConfig();
+        const tpl = (latest.templates || []).find((t) => t.id === tplSel.value) || (latest.templates || [])[0];
+        if (!tpl) return;
+        projInput.value = tpl.project;
+        descInput.value = renderTemplateDescription(tpl.description, mr, action === 'approve' ? 'approved' : 'feedback');
+        tagsInput.value = tpl.tags;
+        syncProjectSelectFromInput();
+    };
+
+    tplSel.onchange = applyTemplate;
+    projInput.oninput = syncProjectSelectFromInput;
+    if (projSel) {
+        projSel.onchange = () => {
+            const latest = loadTogglConfig();
+            const chosen = (latest.projects || []).find((p) => String(p.id) === projSel.value);
+            projInput.value = chosen ? chosen.name : '';
+        };
+    }
+    if (wsSel) {
+        wsSel.onchange = () => {
+            const latest = loadTogglConfig();
+            const wsObj = (latest.workspaces || []).find((w) => String(w.id) === wsSel.value);
+            latest.workspaceId = wsObj ? Number(wsObj.id) : null;
+            latest.workspace = wsObj ? wsObj.name : wsSel.value;
+            saveTogglConfig(latest);
+            populateTogglModalSelectors(latest, true);
+        };
+    }
+
+    minInput.value = String(roundedMin);
+    applyTemplate();
+    populateTogglModalSelectors(cfg, true);
+
+    modal.hidden = false;
+
+    if ((cfg.token || '').trim() && (cfg.workspaces || []).length === 0) {
+        fetchAndStoreTogglMetadata(cfg.token).then((result) => {
+            if (!pendingTogglAction || modal.hidden) return;
+            if (result.ok) {
+                populateTogglModalSelectors(result.cfg, true);
+            } else if (result.error) {
+                setTogglModalError(result.error);
+            }
+        });
+    }
+}
+
+function closeTogglModal() {
+    const modal = document.getElementById('toggl-modal');
+    if (modal) modal.hidden = true;
+    pendingTogglAction = null;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    phase2Ui = new Phase2UiController({
+        onThemeChanged: () => {
+            if (chartData) {
+                rerenderCharts();
+            }
+        },
+        onTriggerRefresh: (mode) => triggerRefresh(mode),
+        onSettingsSaved: () => {
+            lastRenderedFingerprint = null;
+            loadData(state.bucket);
+        },
+        onViewerPrefsChanged: () => {
+            if (crViewer) {
+                crViewer.refreshPrefs();
+            }
+        },
+        getActiveUserName: () => {
+            if (!state.userId) return '';
+            const user = usersById.get(String(state.userId));
+            return user ? user.name : '';
+        },
+        getAllUsers: () => allUsers,
+        onHiddenUsersChanged: (nextHidden) => {
+            state.hiddenUsers = Array.isArray(nextHidden) ? nextHidden : [];
+            if (state.userId) {
+                const selectedObj = allUsers.find((u) => String(u.id) === String(state.userId))
+                    || { id: state.userId, username: '' };
+                if (isUserHidden(selectedObj, state.hiddenUsers)) {
+                    state.userId = null;
+                    const select = document.getElementById('user-filter-select');
+                    if (select) select.value = '';
+                    setUrlUser(null);
+                    saveUserId(null);
+                }
+            }
+            lastRenderedFingerprint = null;
+            sendWatcherHeartbeat();
+            loadData(state.bucket);
+            loadLeaderboard();
+        },
+    });
+    phase2Ui.init();
+
+    togglTimer = new TogglTimerManager(() => {
+        if (crViewer && crViewer.isOpen()) {
+            crViewer.updateTimerDisplay();
+        }
+    });
+
+    const crOverlay = document.getElementById('cr-viewer-overlay');
+    if (crOverlay) {
+        crViewer = new CrViewerController({
+            root: crOverlay,
+            getPersonalPat: () => loadPersonalPat().trim(),
+            getActiveUser: () => (state.userId ? usersById.get(String(state.userId)) : null),
+            togglTimer,
+            onClose: () => {
+                if (state.view === VIEW_KANBAN && chartData) {
+                    renderKanban();
+                }
+            },
+            onReviewAction: (mr, action) => {
+                openTogglLogModal(mr, action);
+            },
+            onToast: showToast,
+            onVpnDown: (errMsg) => {
+                if (phase2Ui) {
+                    phase2Ui.handleHealthEvent({
+                        reachable: false,
+                        vpn_down: true,
+                        auth_error: false,
+                        status_code: 503,
+                        error: errMsg,
+                        checked_at: new Date().toISOString(),
+                    });
+                }
+            },
+            onOpenSettings: (tab) => {
+                if (phase2Ui) {
+                    phase2Ui.openSettingsModal(tab || 'gitlab', false);
+                }
+            },
+        });
+    }
+
+    const togglClose = document.getElementById('btn-toggl-close');
+    const togglSkip = document.getElementById('btn-toggl-skip');
+    const togglForm = document.getElementById('toggl-log-form');
+    const togglRefreshMeta = document.getElementById('btn-toggl-refresh-meta');
+    if (togglClose) togglClose.addEventListener('click', closeTogglModal);
+    if (togglRefreshMeta) {
+        togglRefreshMeta.addEventListener('click', async () => {
+            const cfg = loadTogglConfig();
+            togglRefreshMeta.disabled = true;
+            setTogglModalError('');
+            try {
+                const res = await fetchAndStoreTogglMetadata(cfg.token);
+                if (res.ok) {
+                    populateTogglModalSelectors(res.cfg, true);
+                    showToast('Loaded Toggl workspaces & projects', 'ok');
+                } else {
+                    setTogglModalError(res.error);
+                    showToast(res.error, 'fail');
+                }
+            } finally {
+                togglRefreshMeta.disabled = false;
+            }
+        });
+    }
+    if (togglSkip) {
+        togglSkip.addEventListener('click', async () => {
+            const pending = pendingTogglAction;
+            closeTogglModal();
+            if (pending && pending.action !== 'log_only') {
+                await submitReviewAction(pending.mr, pending.action);
+                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
+                if (crViewer && crViewer.isOpen()) await crViewer.close();
+            }
+        });
+    }
+    if (togglForm) {
+        togglForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const pending = pendingTogglAction;
+            if (!pending) return;
+            setTogglModalError('');
+            let cfg = loadTogglConfig();
+            const minutes = Math.max(1, Number(document.getElementById('toggl-minutes-input')?.value) || 15);
+            const project = (document.getElementById('toggl-project-input')?.value || '').trim();
+            const description = (document.getElementById('toggl-desc-input')?.value || '').trim();
+            const tags = (document.getElementById('toggl-tags-input')?.value || '').trim();
+            const wsSel = document.getElementById('toggl-ws-select');
+            const wsManual = document.getElementById('toggl-ws-manual');
+            const projSel = document.getElementById('toggl-project-select');
+
+            const submitBtn = document.getElementById('btn-toggl-submit');
+            if (submitBtn) submitBtn.disabled = true;
+
+            try {
+                const token = (cfg.token || '').trim();
+                if (token) {
+                    let wsNumeric = null;
+                    if (wsSel && !wsSel.hidden && /^\d+$/.test(wsSel.value)) {
+                        wsNumeric = Number(wsSel.value);
+                    } else if (wsManual && !wsManual.hidden && /^\d+$/.test(wsManual.value.trim())) {
+                        wsNumeric = Number(wsManual.value.trim());
+                    } else {
+                        wsNumeric = resolveTogglWorkspaceId(cfg);
+                    }
+
+                    if (!wsNumeric) {
+                        const fetched = await fetchAndStoreTogglMetadata(token);
+                        if (fetched.ok) {
+                            cfg = fetched.cfg;
+                            populateTogglModalSelectors(cfg, true);
+                            wsNumeric = resolveTogglWorkspaceId(cfg);
+                        } else if (fetched.error) {
+                            setTogglModalError(fetched.error);
+                            showToast(fetched.error, 'fail');
+                            return;
+                        }
+                    }
+
+                    if (!wsNumeric) {
+                        const msg = 'No valid numeric Toggl workspace ID selected. Click "Load from Toggl" or set your workspace in Settings → Toggl & Templates.';
+                        setTogglModalError(msg);
+                        showToast(msg, 'fail');
+                        return;
+                    }
+
+                    const explicitProjId = projSel && !projSel.hidden && /^\d+$/.test(projSel.value)
+                        ? Number(projSel.value)
+                        : null;
+                    const resolvedProjId = explicitProjId || resolveTogglProjectId(project, cfg.projects, wsNumeric);
+
+                    const payload = {
+                        workspace_id: wsNumeric,
+                        description,
+                        tags,
+                        duration_minutes: minutes,
+                        elapsed_seconds: togglTimer ? togglTimer.getElapsed(pending.mr.id) : minutes * 60,
+                    };
+                    if (resolvedProjId && resolvedProjId > 0) {
+                        payload.project_id = resolvedProjId;
+                    }
+
+                    triggerApiShot('toggl');
+                    const resp = await fetch('/api/toggl/time-entries', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-Toggl-Token': token,
+                        },
+                        body: JSON.stringify(payload),
+                    });
+                    const body = await resp.json().catch(() => ({}));
+                    if (!resp.ok || !body.ok) {
+                        const errMsg = body.error || `Toggl logging failed (HTTP ${resp.status})`;
+                        setTogglModalError(errMsg);
+                        showToast(errMsg, 'fail');
+                        return;
+                    }
+                    const projLabel = project ? ` [${project}]` : '';
+                    showToast(`Logged ${minutes}m to Toggl${projLabel}: "${description}"`, 'ok');
+                } else {
+                    showToast('No Toggl API token configured in Settings — skipped Toggl POST.', 'warn');
+                }
+
+                closeTogglModal();
+                if (pending.action !== 'log_only') {
+                    await submitReviewAction(pending.mr, pending.action);
+                }
+                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
+                if (pending.action !== 'log_only' && crViewer && crViewer.isOpen()) {
+                    await crViewer.close();
+                } else if (crViewer && crViewer.isOpen()) {
+                    crViewer.updateTimerDisplay();
+                }
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
+    }
+
+    renderMrHeader();
+    applyWorkspaceView();
+    applySidebarLayout();
+    initSidebarResizer();
+    renderSidebarTabs();
+
+    window.addEventListener('resize', () => {
+        applySidebarLayout();
+        applyCurrentColumnTemplate();
+    });
+
+    const mrPanelEl = document.getElementById('table-surface');
+    if (mrPanelEl && typeof window.ResizeObserver === 'function') {
+        const panelObserver = new ResizeObserver(() => {
+            applyCurrentColumnTemplate();
+        });
+        panelObserver.observe(mrPanelEl);
+    }
+
+    // Main View switcher (Table | Kanban)
+    document.querySelectorAll('#view-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.view = saveWorkspaceView(btn.dataset.view);
+            applyWorkspaceView();
+        });
+    });
+
+    // Right Sidebar tabs (Leaderboard | Graphs)
+    document.querySelectorAll('#sidebar-tab-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            state.sidebar.tab = btn.dataset.tab === SIDEBAR_TAB_GRAPHS
+                ? SIDEBAR_TAB_GRAPHS
+                : SIDEBAR_TAB_LEADERBOARD;
+            saveSidebarState(state.sidebar);
+            renderSidebarTabs();
+            if (state.sidebar.tab === SIDEBAR_TAB_LEADERBOARD && !leaderboardData) {
+                loadLeaderboard();
+            }
+        });
+    });
+
+    // Shared Mean | Median toggle in Right Sidebar header
+    document.querySelectorAll('#agg-mode-switch .seg-option').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const nextMode = btn.dataset.agg === MODE_MEDIAN ? MODE_MEDIAN : MODE_MEAN;
+            if (getMode() !== nextMode) {
+                setMode(nextMode);
+                syncAggModeSwitch();
+                loadLeaderboard();
+                rerenderCharts();
+            }
+        });
+    });
+
+    const sidebarToggle = document.getElementById('btn-sidebar-toggle');
+    if (sidebarToggle) {
+        sidebarToggle.addEventListener('click', () => {
+            state.sidebar.collapsed = !state.sidebar.collapsed;
+            saveSidebarState(state.sidebar);
+            applySidebarLayout();
+            if (!state.sidebar.collapsed && state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
+                renderSidebarTabs();
+            }
+        });
+    }
+
+    const pickerBtn = document.getElementById('btn-columns-picker');
+    const pickerPop = document.getElementById('col-picker-popover');
+    if (pickerBtn && pickerPop) {
+        pickerBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const willOpen = pickerPop.hidden;
+            closeAllPopovers();
+            if (willOpen) {
+                renderColumnPicker();
+                pickerPop.hidden = false;
+                pickerBtn.setAttribute('aria-expanded', 'true');
+            }
+        });
+    }
+
     const select = document.getElementById('user-filter-select');
     const clear = document.getElementById('user-clear');
     if (select) {
@@ -1683,6 +3646,8 @@ document.addEventListener('DOMContentLoaded', () => {
             state.userId = select.value || null;
             setUrlUser(state.userId);
             saveUserId(state.userId);
+            syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
             loadData(state.bucket);
         });
     }
@@ -1695,6 +3660,8 @@ document.addEventListener('DOMContentLoaded', () => {
             clear.hidden = true;
             setUrlUser(null);
             saveUserId(null);
+            syncTopbarToggleButtons();
+            sendWatcherHeartbeat();
             loadData(state.bucket);
         });
     }
@@ -1704,38 +3671,51 @@ document.addEventListener('DOMContentLoaded', () => {
     // cookie from a previous session.
     saveUserId(state.userId);
 
-    const hideDrafts = document.getElementById('hide-drafts');
-    if (hideDrafts) {
-        hideDrafts.checked = state.hideDrafts;
-        hideDrafts.addEventListener('change', () => {
-            state.hideDrafts = hideDrafts.checked;
-            saveHideDrafts(state.hideDrafts);
-            // Re-render just the MR list from the data already on screen;
-            // the charts don't depend on the draft filter, so they keep
-            // their zoom and tooltips.
+    const showMyMrsBtn = document.getElementById('btn-show-my-mrs');
+    if (showMyMrsBtn) {
+        showMyMrsBtn.addEventListener('click', () => {
+            if (!state.userId) {
+                return;
+            }
+            state.showMyMrs = saveShowMyMrsPref(!state.showMyMrs);
+            syncTopbarToggleButtons();
             if (chartData) {
                 renderMrList(chartData);
+                if (state.view === VIEW_KANBAN) {
+                    renderKanban();
+                }
             }
         });
     }
 
-    applyStatsCollapsed();
-    const statsToggle = document.getElementById('stats-toggle');
-    if (statsToggle) {
-        statsToggle.addEventListener('click', () => {
-            state.statsCollapsed = !state.statsCollapsed;
-            saveStatsCollapsed(state.statsCollapsed);
-            applyStatsCollapsed();
-            // Charts were laid out while the panel was hidden (zero-width
-            // cells, so uPlot fell back to 320px). On expand each cell's
-            // ResizeObserver (set up in createChart) fires with the real
-            // width and resizes the chart, so no manual nudge is needed.
+    const hideDraftsBtn = document.getElementById('hide-drafts');
+    if (hideDraftsBtn) {
+        hideDraftsBtn.addEventListener('click', () => {
+            state.hideDrafts = !state.hideDrafts;
+            saveHideDrafts(state.hideDrafts);
+            syncTopbarToggleButtons();
+            if (chartData) {
+                renderMrList(chartData);
+                if (state.view === VIEW_KANBAN) {
+                    renderKanban();
+                }
+            }
         });
     }
+    syncTopbarToggleButtons();
+
+    document.addEventListener('click', (e) => {
+        if (!e.target.closest('.split-dropdown, .col-req-wrap, .col-picker-wrap')) {
+            closeAllPopovers();
+        }
+    });
 
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && state.focusedMetricKey) {
-            toggleFocusedCell(state.focusedMetricKey, null);
+        if (e.key === 'Escape') {
+            closeAllPopovers();
+            if (state.focusedMetricKey) {
+                toggleFocusedCell(state.focusedMetricKey, null);
+            }
         }
     });
 
@@ -1758,14 +3738,34 @@ document.addEventListener('DOMContentLoaded', () => {
     const countdown = document.getElementById('refresh-countdown');
     if (countdown) {
         countdown.addEventListener('click', () => {
-            triggerRefresh();
+            triggerRefresh('incremental');
         });
     }
 
     const syncNow = document.getElementById('refresh-now');
     if (syncNow) {
         syncNow.addEventListener('click', () => {
-            triggerRefresh();
+            triggerRefresh('incremental');
+        });
+    }
+
+    const refreshCaret = document.getElementById('btn-refresh-menu');
+    const refreshMenu = document.getElementById('refresh-menu');
+    if (refreshCaret && refreshMenu) {
+        refreshCaret.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const willOpen = refreshMenu.hidden;
+            closeAllPopovers();
+            refreshMenu.hidden = !willOpen;
+            refreshCaret.setAttribute('aria-expanded', String(willOpen));
+        });
+        refreshMenu.querySelectorAll('[data-refresh-mode]').forEach((item) => {
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const mode = item.dataset.refreshMode || 'incremental';
+                closeAllPopovers();
+                triggerRefresh(mode);
+            });
         });
     }
 
@@ -1777,9 +3777,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 1000);
 
     loadData('day');
+    loadLeaderboard();
     connectRefreshStream();
     pollPresence();
+    sendWatcherHeartbeat();
+    pollRefreshStatus();
     setInterval(pollPresence, PRESENCE_POLL_MS);
+    setInterval(sendWatcherHeartbeat, WATCHER_HEARTBEAT_MS);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            sendWatcherHeartbeat();
+        }
+    });
+    window.addEventListener('beforeunload', sendWatcherLeaveBeacon);
     // While SSE is connected, `data`-topic events drive targeted refetches
     // instead of this poll; it only resumes as a fallback once the stream
     // has errored persistently (see connectRefreshStream()).

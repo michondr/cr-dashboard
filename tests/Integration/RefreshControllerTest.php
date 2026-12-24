@@ -14,9 +14,7 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
-use function is_file;
 use function json_decode;
-use function unlink;
 
 final class RefreshControllerTest extends TestCase
 {
@@ -25,15 +23,7 @@ final class RefreshControllerTest extends TestCase
 
     protected function setUp(): void
     {
-        // The kernel boots against this fixed path, so a previous run's file
-        // would carry an old schema; drop it before the migration runs.
-        foreach (['var/test.sqlite', 'var/test.sqlite-wal', 'var/test.sqlite-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        $this->config = TestAppConfig::create('var/test.sqlite');
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
         foreach (['sync_state', 'refresh_queue'] as $table) {
@@ -49,6 +39,18 @@ final class RefreshControllerTest extends TestCase
         $body = $this->decode($response->getContent());
         self::assertTrue($body['accepted']);
         self::assertSame('queued', $body['reason']);
+        self::assertSame('incremental', $body['mode']);
+    }
+
+    public function testPostAcceptsFullRefreshMode(): void
+    {
+        $response = $this->post('/api/refresh?mode=full&user=5');
+
+        self::assertSame(202, $response->getStatusCode());
+        $body = $this->decode($response->getContent());
+        self::assertTrue($body['accepted']);
+        self::assertSame('queued', $body['reason']);
+        self::assertSame('full', $body['mode']);
     }
 
     public function testGetReturnsCycleStatus(): void
@@ -63,6 +65,12 @@ final class RefreshControllerTest extends TestCase
         self::assertArrayHasKey('active', $body);
         self::assertArrayHasKey('total', $body);
         self::assertArrayHasKey('done', $body);
+        self::assertArrayHasKey('mode', $body);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->connection->close();
     }
 
     private function post(string $uri): Response

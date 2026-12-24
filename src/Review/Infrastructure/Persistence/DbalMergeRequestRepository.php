@@ -5,14 +5,15 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\MergeRequest\MergeRequestRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 
 /**
  * DBAL-backed {@see MergeRequestRepository}. Timestamps cross the epoch
- * (app) / 'Y-m-d H:i:s' (Doctrine DATETIME) boundary here; every other value
- * is bound as-is.
+ * (app) / UTC timestamp boundary here; booleans are bound explicitly for
+ * PostgreSQL compatibility.
  */
 final class DbalMergeRequestRepository implements MergeRequestRepository
 {
@@ -28,9 +29,10 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url,
-                merge_status, has_conflicts, labels
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+                merge_status, has_conflicts, labels, head_sha,
+                target_branch, source_branch, commits_behind_target
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
                 iid = excluded.iid, project_id = excluded.project_id,
                 title = excluded.title, description = excluded.description,
                 author_id = excluded.author_id, state = excluded.state,
@@ -38,7 +40,14 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 merged_at = excluded.merged_at, closed_at = excluded.closed_at,
                 updated_at = excluded.updated_at, web_url = excluded.web_url,
                 merge_status = excluded.merge_status,
-                has_conflicts = excluded.has_conflicts, labels = excluded.labels',
+                has_conflicts = excluded.has_conflicts, labels = excluded.labels,
+                head_sha = COALESCE(excluded.head_sha, merge_requests.head_sha),
+                target_branch = COALESCE(excluded.target_branch, merge_requests.target_branch),
+                source_branch = COALESCE(excluded.source_branch, merge_requests.source_branch),
+                commits_behind_target = COALESCE(
+                    excluded.commits_behind_target,
+                    merge_requests.commits_behind_target
+                )',
             [
                 (int) ($mr['id'] ?? 0),
                 (int) ($mr['iid'] ?? 0),
@@ -47,29 +56,55 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
                 $mr['description'] ?? null,
                 (int) ($mr['author_id'] ?? 0),
                 (string) ($mr['state'] ?? ''),
-                (int) ($mr['draft'] ?? 0),
-                SqliteDateTime::toStorage((int) ($mr['created_at'] ?? 0)),
+                ((int) ($mr['draft'] ?? 0)) !== 0,
+                PortableTimestamp::toStorage((int) ($mr['created_at'] ?? 0)),
                 $this->nullableTimestamp($mr, 'merged_at'),
                 $this->nullableTimestamp($mr, 'closed_at'),
-                SqliteDateTime::toStorage((int) ($mr['updated_at'] ?? 0)),
+                PortableTimestamp::toStorage((int) ($mr['updated_at'] ?? 0)),
                 $mr['web_url'] ?? null,
                 (string) ($mr['merge_status'] ?? ''),
-                (int) ($mr['has_conflicts'] ?? 0),
+                ((int) ($mr['has_conflicts'] ?? 0)) !== 0,
                 (string) ($mr['labels'] ?? '[]'),
+                $mr['head_sha'] ?? null,
+                $mr['target_branch'] ?? null,
+                $mr['source_branch'] ?? null,
+                ($mr['commits_behind_target'] ?? null) === null ? null : (int) $mr['commits_behind_target'],
+            ],
+            [
+                ParameterType::INTEGER,
+                ParameterType::INTEGER,
+                ParameterType::INTEGER,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::INTEGER,
+                ParameterType::STRING,
+                ParameterType::BOOLEAN,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::BOOLEAN,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::STRING,
+                ParameterType::INTEGER,
             ],
         );
     }
 
     public function findById(int $id): null|array
     {
-        $row = SqliteRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$id]);
+        $row = DbRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$id]);
         if ($row === null) {
             return null;
         }
 
         foreach (self::TIMESTAMP_COLUMNS as $column) {
             $value = $row[$column] ?? null;
-            $row[$column] = $value === null ? null : SqliteDateTime::fromStorage((string) $value);
+            $row[$column] = $value === null ? null : PortableTimestamp::fromStorage((string) $value);
         }
 
         return $row;
@@ -77,13 +112,13 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
 
     public function isCached(int $id): bool
     {
-        return SqliteRows::value($this->connection, 'SELECT 1 FROM merge_requests WHERE id = ?', [$id]) !== null;
+        return DbRows::value($this->connection, 'SELECT 1 FROM merge_requests WHERE id = ?', [$id]) !== null;
     }
 
     public function allIds(): array
     {
         $ids = [];
-        foreach (SqliteRows::list($this->connection, 'SELECT id FROM merge_requests') as $row) {
+        foreach (DbRows::list($this->connection, 'SELECT id FROM merge_requests') as $row) {
             $ids[] = (int) $row['id'];
         }
 
@@ -94,11 +129,11 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
     {
         $refs = [];
         foreach (
-            SqliteRows::list(
+            DbRows::list(
                 $this->connection,
                 'SELECT id, project_id, iid, author_id FROM merge_requests
              WHERE state = \'opened\' AND created_at > ?',
-                [SqliteDateTime::toStorage($after)],
+                [PortableTimestamp::toStorage($after)],
             ) as $row
         ) {
             $refs[] = [
@@ -116,11 +151,11 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
     {
         $ids = [];
         foreach (
-            SqliteRows::list(
+            DbRows::list(
                 $this->connection,
-                'SELECT id FROM merge_requests
-             WHERE state IN ("merged", "closed") AND COALESCE(merged_at, closed_at) < ?',
-                [SqliteDateTime::toStorage($cutoff)],
+                "SELECT id FROM merge_requests
+             WHERE state IN ('merged', 'closed') AND COALESCE(merged_at, closed_at) < ?",
+                [PortableTimestamp::toStorage($cutoff)],
             ) as $row
         ) {
             $ids[] = (int) $row['id'];
@@ -141,6 +176,6 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
     {
         $value = $mr[$key] ?? null;
 
-        return $value === null ? null : SqliteDateTime::toStorage((int) $value);
+        return $value === null ? null : PortableTimestamp::toStorage((int) $value);
     }
 }

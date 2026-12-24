@@ -1,0 +1,2517 @@
+// Smooth CR Viewer:
+// - Manifest-first lazy diff loading: fetches lightweight commit/file manifest +
+//   first small subset immediately, then priority-fetches visible/jumped-to files
+//   and gently preloads remaining chunks into memory + IndexedDB cache.
+// - File-level DOM virtualization: only mounts diff line DOM nodes for files
+//   within the viewport + overscan window (capped to a bounded subset),
+//   dehydrating off-screen files into height-preserving spacers with zero scroll
+//   jump and preserved composer drafts / Seen state.
+// - Unified | Side-by-side diff layout, Commit-by-commit | Squashed stream,
+//   Test File Placement (End/Start), Cobertura line coverage gutter + missing
+//   coverage warning, inline GitLab discussions, continuous checkpoints,
+//   Sublime-style minimap, Vim shortcuts, and Toggl live timer.
+
+import { formatTimerClock, stripJiraPrefix } from './toggl.js';
+import { renderCiPill } from './ci-status.js';
+import { highlightHunkLines } from './syntax.js';
+import {
+    loadViewerPrefs,
+    saveViewerPrefs,
+    buildSplitHunkPairs,
+    orderCommitFiles,
+} from './viewer-prefs.js';
+import {
+    INITIAL_MANIFEST_FILES,
+    FETCH_BATCH_SIZE,
+    DEFAULT_MAX_MOUNTED_FILES,
+    estimateFileBodyHeight,
+    computeVirtualWindow,
+    pickNextFetchBatch,
+} from './diff-virtualizer.js';
+import { triggerApiShot } from './activity.js';
+
+const LOCAL_CHECKPOINT_KEY = 'cr-dashboard-checkpoints-v4';
+const IDB_NAME = 'cr-dashboard-diff-cache-v2';
+const IDB_STORE = 'diffs';
+
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
+
+function loadLocalCheckpoints() {
+    try {
+        const raw = window.localStorage.getItem(LOCAL_CHECKPOINT_KEY);
+        return raw ? JSON.parse(raw) : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveLocalCheckpoints(map) {
+    try {
+        window.localStorage.setItem(LOCAL_CHECKPOINT_KEY, JSON.stringify(map));
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+// Lightweight IndexedDB wrapper with graceful memory-only fallback
+class DiffBlockCache {
+    constructor() {
+        this.memory = new Map();
+        this.dbPromise = this.openDb();
+    }
+
+    openDb() {
+        if (typeof window === 'undefined' || !window.indexedDB) {
+            return Promise.resolve(null);
+        }
+        return new Promise((resolve) => {
+            try {
+                const req = window.indexedDB.open(IDB_NAME, 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains(IDB_STORE)) {
+                        db.createObjectStore(IDB_STORE);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => resolve(null);
+            } catch {
+                resolve(null);
+            }
+        });
+    }
+
+    async get(key) {
+        if (this.memory.has(key)) {
+            return this.memory.get(key);
+        }
+        const db = await this.dbPromise;
+        if (!db) return null;
+        return new Promise((resolve) => {
+            try {
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const req = tx.objectStore(IDB_STORE).get(key);
+                req.onsuccess = () => {
+                    const val = req.result || null;
+                    if (val) this.memory.set(key, val);
+                    resolve(val);
+                };
+                req.onerror = () => resolve(null);
+            } catch {
+                resolve(null);
+            }
+        });
+    }
+
+    async set(key, value) {
+        this.memory.set(key, value);
+        const db = await this.dbPromise;
+        if (!db) return;
+        return new Promise((resolve) => {
+            try {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put(value, key);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => resolve();
+            } catch {
+                resolve();
+            }
+        });
+    }
+}
+
+const NOTE_EXTERNAL_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7 9"/><path d="M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"/></svg>';
+const NOTE_COPY_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v1"/></svg>';
+const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+
+/**
+ * Resolves the canonical file path to copy from a CR Viewer file header
+ * (`new_path` -> `path` -> `old_path`).
+ */
+export function resolveFileCopyPath(fileMeta) {
+    if (!fileMeta || typeof fileMeta !== 'object') return '';
+    return String(fileMeta.new_path || fileMeta.path || fileMeta.old_path || '').trim();
+}
+
+/**
+ * Resolves a GitLab note permalink (`<mr.web_url>#note_<id>`) from the note's
+ * backend `web_url` field with safe fallback to the MR's `web_url` + numeric ID.
+ */
+export function resolveNoteWebUrl(note, mrWebUrl = '') {
+    if (note && typeof note.web_url === 'string' && note.web_url.trim() !== '') {
+        return note.web_url.trim();
+    }
+    const base = String(mrWebUrl || '').trim().replace(/\/+$/, '');
+    const id = note && note.id != null ? String(note.id).trim() : '';
+    if (base && /^\d+$/.test(id)) {
+        return `${base}#note_${id}`;
+    }
+    return null;
+}
+
+/**
+ * Copies text to the clipboard using `navigator.clipboard.writeText` when
+ * available in secure contexts, automatically falling back to a temporary
+ * `<textarea>` + `document.execCommand('copy')` on plain HTTP origins.
+ */
+export async function copyTextToClipboard(text, env = {}) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    const nav = env.navigator !== undefined ? env.navigator : (typeof navigator !== 'undefined' ? navigator : null);
+    const doc = env.document !== undefined ? env.document : (typeof document !== 'undefined' ? document : null);
+
+    if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        try {
+            await nav.clipboard.writeText(value);
+            return true;
+        } catch {
+            // Fall through to execCommand('copy') fallback (common on non-HTTPS origins)
+        }
+    }
+
+    if (!doc || typeof doc.createElement !== 'function' || !doc.body) {
+        return false;
+    }
+
+    const ta = doc.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    doc.body.appendChild(ta);
+    try {
+        ta.focus();
+        ta.select();
+        if (typeof ta.setSelectionRange === 'function') {
+            ta.setSelectionRange(0, value.length);
+        }
+        return typeof doc.execCommand === 'function' ? Boolean(doc.execCommand('copy')) : false;
+    } catch {
+        return false;
+    } finally {
+        if (ta.parentNode) {
+            ta.parentNode.removeChild(ta);
+        }
+    }
+}
+
+export class CrViewerController {
+    constructor(deps) {
+        this.deps = deps;
+        this.root = deps.root;
+        this.cache = new DiffBlockCache();
+        this.mr = null;
+        this.openToken = 0;
+        this.diffToken = 0;
+
+        this.prefs = loadViewerPrefs();
+        this.diffMode = this.prefs.defaultDiffMode || 'commits';
+        this.diffLayout = this.prefs.diffLayout || 'unified';
+
+        this.diffState = null;
+        this.manifest = null;
+        this.fileDiffCache = new Map(); // fileKey -> full file payload with hunks
+        this.syntaxCache = new Map(); // `${fileKey}::${hunkIdx}` -> Map<lineObj, safeHtml>
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.priorityKeys = new Set();
+        this.inFlightKeys = new Set();
+        this.fetchLoopRunning = false;
+        this.virtualRaf = null;
+        this.minimapRaf = null;
+
+        this.coverage = null;
+        this.discussions = [];
+        this.checkpoint = null;
+        this.checkpointFallback = false;
+        this.checkpointFallbackReason = '';
+
+        this.localCheckpoints = loadLocalCheckpoints();
+        this.manuallyUnchecked = new Set();
+        this.lastScrollTop = 0;
+        this.isRestoringScroll = false;
+        this.checkpointRestored = false;
+        this.lastSavedFlashTimer = null;
+        this.scrollSaveTimer = null;
+        this.activeFileIndex = 0;
+        this.fileAnchors = [];
+        this.openComposerKey = null;
+        this.composerDrafts = new Map();
+        this.collapsedDiscussions = new Set();
+        this.showVimHelp = false;
+
+        this.boundKeydown = (e) => this.handleKeydown(e);
+        this.boundResize = () => {
+            if (this.mr) {
+                this.scheduleVirtualUpdate();
+                this.scheduleMinimapDraw();
+            }
+        };
+        window.addEventListener('keydown', this.boundKeydown);
+        window.addEventListener('resize', this.boundResize);
+        window.addEventListener('beforeunload', () => this.flushCheckpointBeacon());
+    }
+
+    isOpen() {
+        return this.mr !== null;
+    }
+
+    refreshPrefs() {
+        this.prefs = loadViewerPrefs();
+        if (this.mr) {
+            this.render();
+            this.renderDiffShell();
+            this.updateVirtualWindow();
+        }
+    }
+
+    getSeenCountForMr(mrId) {
+        const local = this.localCheckpoints[String(mrId)];
+        if (!local || !local.seen_files) return 0;
+        return Object.keys(local.seen_files).length;
+    }
+
+    async open(mr) {
+        if (this.mr && this.mr.id !== mr.id) {
+            await this.persistCheckpointImmediate();
+        }
+
+        const token = ++this.openToken;
+        const diffToken = ++this.diffToken;
+        this.mr = mr;
+        this.prefs = loadViewerPrefs();
+        this.diffMode = this.prefs.defaultDiffMode || 'commits';
+        this.diffLayout = this.prefs.diffLayout || 'unified';
+        this.localCheckpoints = loadLocalCheckpoints();
+        this.manuallyUnchecked = new Set();
+        this.lastScrollTop = 0;
+        this.checkpointRestored = false;
+        this.openComposerKey = null;
+        this.composerDrafts = new Map();
+        this.showVimHelp = false;
+        this.collapsedDiscussions = new Set();
+        this.resetDiffRuntimeState(mr);
+
+        this.coverage = null;
+        this.discussions = [];
+        this.checkpoint = this.getLocalCheckpoint(mr.id);
+        this.checkpointFallback = false;
+        this.checkpointFallbackReason = '';
+
+        const timerInfo = this.deps.togglTimer.enterMr(mr.id);
+        if (timerInfo.resumed) {
+            this.deps.onToast(`Toggl timer auto-resumed for !${mr.iid} at ${formatTimerClock(timerInfo.elapsedSec)}`, 'info');
+        }
+
+        this.root.hidden = false;
+        document.body.classList.add('cr-open');
+        this.render();
+
+        await Promise.all([
+            this.loadCheckpointFromServer(mr, token),
+            this.loadCoverage(mr, token),
+            this.loadDiscussions(mr, token),
+            this.loadDiffManifestAndStream(mr, diffToken),
+        ]);
+
+        if (token !== this.openToken || !this.mr) return;
+        this.restoreCheckpointPosition();
+    }
+
+    resetDiffRuntimeState(mr) {
+        this.manifest = null;
+        this.fileDiffCache = new Map();
+        this.syntaxCache = new Map();
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.fileAnchors = [];
+        this.priorityKeys = new Set();
+        this.inFlightKeys = new Set();
+        this.fetchLoopRunning = false;
+        this.diffState = {
+            head_sha: mr?.head_sha || '',
+            base_sha: null,
+            target_branch: mr?.target_branch || 'master',
+            total_blocks: Math.max(1, mr?.commit_count || 1),
+            loaded_blocks: 0,
+            loading: true,
+            error: null,
+            complete: false,
+        };
+    }
+
+    async close() {
+        if (!this.mr) return;
+        await this.persistCheckpointImmediate();
+        this.openToken++;
+        this.diffToken++;
+        if (this.virtualRaf !== null) {
+            cancelAnimationFrame(this.virtualRaf);
+            this.virtualRaf = null;
+        }
+        if (this.minimapRaf !== null) {
+            cancelAnimationFrame(this.minimapRaf);
+            this.minimapRaf = null;
+        }
+        this.deps.togglTimer.leaveViewer();
+        this.mr = null;
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.fileAnchors = [];
+        this.root.hidden = true;
+        document.body.classList.remove('cr-open');
+        this.deps.onClose();
+    }
+
+    updateTimerDisplay() {
+        if (!this.mr) return;
+        const clock = this.root.querySelector('#cr-toggl-clock');
+        const pauseBtn = this.root.querySelector('#cr-toggl-pause');
+        const statusDot = this.root.querySelector('#cr-toggl-dot');
+        if (!clock) return;
+        const sec = this.deps.togglTimer.getElapsed(this.mr.id);
+        const running = this.deps.togglTimer.isRunning(this.mr.id);
+        clock.textContent = formatTimerClock(sec);
+        if (pauseBtn) pauseBtn.textContent = running ? 'Pause' : 'Resume';
+        if (statusDot) statusDot.classList.toggle('is-paused', !running);
+    }
+
+    // --- Backend Data Loading (Manifest-First + Lazy Per-File Chunk Queue) ---
+
+    diffCacheKey(mrId, headSha, mode) {
+        return `mr:${mrId}:${headSha || 'latest'}:${mode}:manifest-v2`;
+    }
+
+    async loadDiffManifestAndStream(mr, token) {
+        const cacheKey = this.diffCacheKey(mr.id, mr.head_sha, this.diffMode);
+        const cached = await this.cache.get(cacheKey);
+        if (token !== this.diffToken) return;
+
+        if (cached && cached.manifest && cached.complete && cached.filesByKey) {
+            this.manifest = cached.manifest;
+            this.fileDiffCache = new Map(Object.entries(cached.filesByKey));
+            const totalFiles = Math.max(0, Number(this.manifest.total_files) || this.fileDiffCache.size);
+            this.diffState = {
+                head_sha: this.manifest.head_sha || mr.head_sha || '',
+                base_sha: this.manifest.base_sha ?? null,
+                target_branch: this.manifest.target_branch || mr.target_branch || 'master',
+                total_blocks: Math.max(1, totalFiles),
+                loaded_blocks: Math.max(1, totalFiles),
+                loading: false,
+                error: null,
+                complete: true,
+            };
+            this.renderDiffShell();
+            this.restoreCheckpointPosition();
+            this.updateVirtualWindow();
+            this.updateCachePill();
+            this.scheduleMinimapDraw();
+            return;
+        }
+
+        const patterns = (this.prefs.testPatterns || []).join(',');
+        const params = new URLSearchParams({
+            manifest: '1',
+            mode: this.diffMode,
+            initial_limit: String(INITIAL_MANIFEST_FILES),
+        });
+        if (patterns) params.set('test_patterns', patterns);
+
+        let resp;
+        let body;
+        try {
+            const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+            resp = await fetch(
+                `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
+                pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
+            );
+            body = await resp.json().catch(() => ({}));
+        } catch (err) {
+            if (token !== this.diffToken) return;
+            this.diffState = {
+                ...this.diffState,
+                loading: false,
+                error: `Failed to fetch diff manifest: ${err.message}`,
+            };
+            this.renderDiffShell();
+            return;
+        }
+
+        if (token !== this.diffToken) return;
+        if (!resp.ok) {
+            this.diffState = {
+                ...this.diffState,
+                loading: false,
+                error: body.error || `Unable to load diff (HTTP ${resp.status}).`,
+            };
+            this.renderDiffShell();
+            return;
+        }
+
+        this.manifest = {
+            mode: body.mode || this.diffMode,
+            head_sha: body.head_sha || mr.head_sha || '',
+            base_sha: body.base_sha ?? null,
+            target_branch: body.target_branch || mr.target_branch || 'master',
+            total_files: Math.max(0, Number(body.total_files ?? body.total_blocks) || 0),
+            commits: Array.isArray(body.commits) ? body.commits : [],
+            files: Array.isArray(body.files) ? body.files : [],
+        };
+
+        this.fileDiffCache = new Map();
+        if (body.initial_files && typeof body.initial_files === 'object') {
+            for (const [k, filePayload] of Object.entries(body.initial_files)) {
+                this.fileDiffCache.set(k, filePayload);
+            }
+        }
+
+        // Render lightweight virtual shell immediately (zero diff line DOM nodes yet!)
+        this.renderDiffShell();
+
+        const totalFiles = this.virtualItems.length;
+        const allLoaded = totalFiles === 0 || this.fileDiffCache.size >= totalFiles;
+        this.diffState = {
+            head_sha: this.manifest.head_sha,
+            base_sha: this.manifest.base_sha,
+            target_branch: this.manifest.target_branch,
+            total_blocks: Math.max(1, totalFiles),
+            loaded_blocks: totalFiles === 0 ? 1 : this.fileDiffCache.size,
+            loading: !allLoaded,
+            error: null,
+            complete: allLoaded,
+        };
+
+        // Restore checkpoint before first virtual window calculation so checkpoint files fetch first
+        this.restoreCheckpointPosition();
+        this.updateVirtualWindow();
+        this.updateCachePill();
+        this.scheduleMinimapDraw();
+
+        if (allLoaded) {
+            await this.persistCompleteDiffCache();
+        } else {
+            this.pumpFetchQueue(token);
+        }
+    }
+
+    async persistCompleteDiffCache() {
+        if (!this.mr || !this.manifest) return;
+        const cacheKey = this.diffCacheKey(this.mr.id, this.manifest.head_sha || this.mr.head_sha, this.diffMode);
+        await this.cache.set(cacheKey, {
+            manifest: this.manifest,
+            filesByKey: Object.fromEntries(this.fileDiffCache),
+            complete: true,
+        });
+    }
+
+    async pumpFetchQueue(token) {
+        if (this.fetchLoopRunning || token !== this.diffToken || !this.mr || !this.manifest) {
+            return;
+        }
+        this.fetchLoopRunning = true;
+        const mr = this.mr;
+        const mode = this.diffMode;
+        const patterns = (this.prefs.testPatterns || []).join(',');
+
+        try {
+            while (token === this.diffToken && this.mr && this.mr.id === mr.id && this.diffMode === mode) {
+                const batch = pickNextFetchBatch(
+                    this.virtualItems,
+                    this.fileDiffCache,
+                    this.inFlightKeys,
+                    this.priorityKeys,
+                    FETCH_BATCH_SIZE,
+                );
+
+                if (!batch) {
+                    const total = this.virtualItems.length;
+                    this.diffState = {
+                        ...this.diffState,
+                        total_blocks: Math.max(1, total),
+                        loaded_blocks: Math.max(1, total),
+                        loading: false,
+                        complete: true,
+                    };
+                    this.updateCachePill();
+                    this.scheduleMinimapDraw();
+                    await this.persistCompleteDiffCache();
+                    break;
+                }
+
+                // Gentle yield for background preloads so scroll & input stay 60fps
+                if (!batch.isPriority) {
+                    await new Promise((resolve) => setTimeout(resolve, 45));
+                    if (token !== this.diffToken || this.diffMode !== mode) break;
+                }
+
+                for (const item of batch.items) {
+                    this.inFlightKeys.add(item.key);
+                }
+
+                const params = new URLSearchParams({ mode });
+                if (mode === 'commits' && batch.commitSha && batch.commitSha !== 'squashed') {
+                    params.set('commit_sha', batch.commitSha);
+                }
+                if (patterns) params.set('test_patterns', patterns);
+                for (const item of batch.items) {
+                    params.append('files[]', item.path);
+                    if (item.oldPath && item.oldPath !== item.path) {
+                        params.append('files[]', item.oldPath);
+                    }
+                }
+
+                let fetched = null;
+                try {
+                    const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+                    const resp = await fetch(
+                        `/api/mrs/${encodeURIComponent(String(mr.id))}/diff?${params.toString()}`,
+                        pat ? { headers: { 'X-GitLab-Token': pat } } : undefined,
+                    );
+                    if (resp.ok) {
+                        fetched = await resp.json().catch(() => null);
+                    }
+                } catch {
+                    fetched = null;
+                }
+
+                if (token !== this.diffToken || this.diffMode !== mode) {
+                    break;
+                }
+
+                const returnedByPath = new Map();
+                for (const fileObj of (fetched && Array.isArray(fetched.files) ? fetched.files : [])) {
+                    if (fileObj && fileObj.path) {
+                        returnedByPath.set(fileObj.path, fileObj);
+                    }
+                }
+
+                for (const item of batch.items) {
+                    this.inFlightKeys.delete(item.key);
+                    this.priorityKeys.delete(item.key);
+                    const payload = returnedByPath.get(item.path) || {
+                        ...item.meta,
+                        hunks: [],
+                    };
+                    this.fileDiffCache.set(item.key, payload);
+                }
+
+                const total = this.virtualItems.length;
+                const loadedCount = this.fileDiffCache.size;
+                const done = loadedCount >= total;
+                this.diffState = {
+                    ...this.diffState,
+                    total_blocks: Math.max(1, total),
+                    loaded_blocks: Math.min(Math.max(1, total), loadedCount),
+                    loading: !done,
+                    complete: done,
+                };
+
+                this.updateCachePill();
+                this.updateVirtualWindow();
+                this.scheduleMinimapDraw();
+
+                if (done) {
+                    await this.persistCompleteDiffCache();
+                    break;
+                }
+            }
+        } finally {
+            this.fetchLoopRunning = false;
+        }
+    }
+
+    async loadCoverage(mr, token) {
+        try {
+            triggerApiShot('gitlab');
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/coverage`);
+            const body = await resp.json().catch(() => null);
+            if (token !== this.openToken) return;
+
+            if (!resp.ok || !body) {
+                this.coverage = {
+                    available: false,
+                    reason: `Coverage endpoint returned HTTP ${resp.status}.`,
+                    files: {},
+                };
+            } else {
+                this.coverage = {
+                    available: Boolean(body.available),
+                    reason: body.reason || null,
+                    pipeline_id: body.pipeline_id ?? null,
+                    files: body.files || {},
+                };
+                if (body.vpn_down && this.deps.onVpnDown) {
+                    this.deps.onVpnDown(body.reason || 'GitLab unreachable while fetching coverage.');
+                }
+            }
+        } catch (err) {
+            if (token !== this.openToken) return;
+            this.coverage = {
+                available: false,
+                reason: `Failed to fetch line coverage: ${err.message}`,
+                files: {},
+            };
+        }
+        this.renderBannersOnly();
+        this.refreshItemHeaderBadges();
+        this.rehydrateMountedItems();
+    }
+
+    async loadDiscussions(mr, token) {
+        const headers = {};
+        const pat = this.deps.getPersonalPat();
+        if (pat) headers['X-GitLab-Token'] = pat;
+
+        try {
+            triggerApiShot('gitlab');
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/discussions`, { headers });
+            const body = await resp.json().catch(() => null);
+            if (token !== this.openToken) return;
+            if (resp.ok && body && Array.isArray(body.discussions)) {
+                this.discussions = body.discussions;
+                this.refreshItemHeaderBadges();
+                this.rehydrateMountedItems();
+                this.scheduleMinimapDraw();
+            } else if (body && body.vpn_down && this.deps.onVpnDown) {
+                this.deps.onVpnDown(body.error || 'GitLab unreachable while loading discussions.');
+            }
+        } catch {
+            // Leave discussions empty if offline
+        }
+    }
+
+    getLocalCheckpoint(mrId) {
+        const existing = this.localCheckpoints[String(mrId)];
+        if (existing && typeof existing === 'object') {
+            return {
+                head_sha: existing.head_sha || '',
+                last_commit_sha: existing.last_commit_sha || null,
+                last_file_path: existing.last_file_path || null,
+                scroll_offset: Number(existing.scroll_offset) || 0,
+                seen_files: { ...(existing.seen_files || {}) },
+                updated_at: existing.updated_at || null,
+            };
+        }
+        return {
+            head_sha: this.mr?.head_sha || '',
+            last_commit_sha: null,
+            last_file_path: null,
+            scroll_offset: 0,
+            seen_files: {},
+            updated_at: null,
+        };
+    }
+
+    saveLocalCheckpoint(mrId, cp) {
+        this.localCheckpoints[String(mrId)] = {
+            ...cp,
+            updated_at: new Date().toISOString(),
+        };
+        saveLocalCheckpoints(this.localCheckpoints);
+    }
+
+    async loadCheckpointFromServer(mr, token) {
+        const pat = this.deps.getPersonalPat();
+        if (!pat) {
+            if (token !== this.openToken) return;
+            this.checkpointFallback = true;
+            this.checkpointFallbackReason = 'No personal GitLab PAT configured in Settings — review checkpoints are stored in browser localStorage.';
+            this.checkpoint = this.getLocalCheckpoint(mr.id);
+            this.renderBannersOnly();
+            this.syncSeenStateToShell();
+            this.updateCheckpointStatusBadge(false);
+            return;
+        }
+
+        const headers = { 'X-GitLab-Token': pat };
+
+        try {
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/checkpoint`, { headers });
+            const body = await resp.json().catch(() => null);
+            if (token !== this.openToken) return;
+
+            if (resp.ok && body && body.ok && body.checkpoint) {
+                this.checkpointFallback = false;
+                this.checkpointFallbackReason = '';
+                const serverCp = body.checkpoint;
+                const localCp = this.getLocalCheckpoint(mr.id);
+                if (body.exists) {
+                    this.checkpoint = {
+                        head_sha: serverCp.head_sha || mr.head_sha || '',
+                        last_commit_sha: serverCp.last_commit_sha || null,
+                        last_file_path: serverCp.last_file_path || null,
+                        scroll_offset: Number(serverCp.scroll_offset) || 0,
+                        seen_files: { ...(serverCp.seen_files || {}) },
+                        updated_at: serverCp.updated_at || null,
+                    };
+                    this.saveLocalCheckpoint(mr.id, this.checkpoint);
+                    if (Array.isArray(serverCp.invalidated_files) && serverCp.invalidated_files.length > 0) {
+                        this.deps.onToast(
+                            `New commits modified ${serverCp.invalidated_files.length} file(s) — unchecked only changed files.`,
+                            'info',
+                        );
+                    }
+                } else {
+                    this.checkpoint = localCp;
+                }
+            } else {
+                this.checkpointFallback = true;
+                this.checkpointFallbackReason = (body && body.error)
+                    || (pat ? `Server checkpoint unavailable (HTTP ${resp.status}).` : 'No personal GitLab PAT configured in Settings.');
+                this.checkpoint = this.getLocalCheckpoint(mr.id);
+            }
+        } catch {
+            if (token !== this.openToken) return;
+            this.checkpointFallback = true;
+            this.checkpointFallbackReason = 'Server checkpoint unreachable — stored locally in browser localStorage.';
+            this.checkpoint = this.getLocalCheckpoint(mr.id);
+        }
+
+        this.renderBannersOnly();
+        this.syncSeenStateToShell();
+        this.updateCheckpointStatusBadge(false);
+    }
+
+    restoreCheckpointPosition() {
+        if (this.checkpointRestored || !this.mr || !this.checkpoint || this.virtualItems.length === 0) {
+            return;
+        }
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+
+        const savedScroll = Number(this.checkpoint.scroll_offset || 0);
+        const savedPath = this.checkpoint.last_file_path || null;
+        let targetScroll = savedScroll;
+        if (targetScroll <= 0 && savedPath) {
+            const match = this.virtualItems.find((it) => it.path === savedPath);
+            if (match) {
+                targetScroll = Math.max(0, match.cardEl.offsetTop - 16);
+            }
+        }
+        if (targetScroll <= 0) {
+            this.checkpointRestored = true;
+            return;
+        }
+
+        this.checkpointRestored = true;
+        this.isRestoringScroll = true;
+        scroller.scrollTop = targetScroll;
+        this.lastScrollTop = scroller.scrollTop;
+        this.updateVirtualWindow();
+        this.syncMinimapViewport();
+        setTimeout(() => { this.isRestoringScroll = false; }, 160);
+    }
+
+    async persistCheckpointImmediate({ flashSaved = false } = {}) {
+        if (!this.mr || !this.checkpoint) return;
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const activeAnchor = this.fileAnchors[this.activeFileIndex] || null;
+        const payload = {
+            head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
+            last_commit_sha: activeAnchor?.commitSha || this.checkpoint.last_commit_sha || null,
+            last_file_path: activeAnchor?.path || this.checkpoint.last_file_path || null,
+            scroll_offset: scroller ? Math.round(scroller.scrollTop) : (this.checkpoint.scroll_offset || 0),
+            seen_files: { ...(this.checkpoint.seen_files || {}) },
+        };
+        this.checkpoint = { ...this.checkpoint, ...payload };
+        this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
+
+        const pat = this.deps.getPersonalPat();
+        if (!pat) {
+            this.checkpointFallback = true;
+            this.checkpointFallbackReason = 'No personal GitLab PAT configured in Settings — review checkpoints are stored in browser localStorage.';
+            this.renderBannersOnly();
+            this.updateCheckpointStatusBadge(flashSaved);
+            return;
+        }
+
+        try {
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/checkpoint`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-GitLab-Token': pat,
+                },
+                body: JSON.stringify(payload),
+            });
+            const body = await resp.json().catch(() => null);
+            if (resp.ok && body && body.ok) {
+                this.checkpointFallback = false;
+                this.checkpointFallbackReason = '';
+            } else {
+                this.checkpointFallback = true;
+                this.checkpointFallbackReason = (body && body.error)
+                    || `Server checkpoint save failed (HTTP ${resp.status}).`;
+            }
+        } catch {
+            this.checkpointFallback = true;
+            this.checkpointFallbackReason = 'Server unreachable — review checkpoint stored in browser localStorage.';
+        }
+
+        this.renderBannersOnly();
+        this.updateCheckpointStatusBadge(flashSaved);
+    }
+
+    flushCheckpointBeacon() {
+        if (!this.mr || !this.checkpoint) return;
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const activeAnchor = this.fileAnchors[this.activeFileIndex] || null;
+        const payload = {
+            head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
+            last_commit_sha: activeAnchor?.commitSha || this.checkpoint.last_commit_sha || null,
+            last_file_path: activeAnchor?.path || this.checkpoint.last_file_path || null,
+            scroll_offset: scroller ? Math.round(scroller.scrollTop) : (this.checkpoint.scroll_offset || 0),
+            seen_files: { ...(this.checkpoint.seen_files || {}) },
+        };
+        this.checkpoint = { ...this.checkpoint, ...payload };
+        this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
+
+        const pat = this.deps.getPersonalPat();
+        if (pat && typeof fetch === 'function') {
+            try {
+                fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/checkpoint`, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-GitLab-Token': pat,
+                    },
+                    body: JSON.stringify(payload),
+                    keepalive: true,
+                });
+            } catch {
+                // Local checkpoint already flushed
+            }
+        }
+    }
+
+    // --- Shell Rendering & Status Badges ---
+
+    uniqueFilePaths() {
+        const set = new Set();
+        for (const item of this.virtualItems) {
+            set.add(item.path);
+        }
+        return [...set];
+    }
+
+    updateCheckpointStatusBadge(flashSaved = false) {
+        const badge = this.root.querySelector('#cr-cp-status');
+        if (!badge || !this.mr) return;
+        const seenCount = Object.keys(this.checkpoint?.seen_files || {}).length;
+        const totalUnique = this.uniqueFilePaths().length;
+        const suffix = flashSaved ? ' · Saved' : '';
+        if (this.checkpointFallback) {
+            badge.textContent = `Saved to localStorage · ${seenCount}/${totalUnique} seen${suffix}`;
+            badge.className = `cr-cp-pill is-warn ${flashSaved ? 'is-saved-flash' : ''}`;
+        } else {
+            badge.textContent = `Checkpoint synced · ${seenCount}/${totalUnique} seen${suffix}`;
+            badge.className = `cr-cp-pill is-ok ${flashSaved ? 'is-saved-flash' : ''}`;
+        }
+        if (flashSaved) {
+            clearTimeout(this.lastSavedFlashTimer);
+            this.lastSavedFlashTimer = setTimeout(() => this.updateCheckpointStatusBadge(false), 1800);
+        }
+    }
+
+    updateCachePill() {
+        const label = this.root.querySelector('#cr-cache-status');
+        if (!label || !this.diffState) return;
+        const total = Math.max(1, this.diffState.total_blocks || 1);
+        const loaded = Math.min(total, this.diffState.loaded_blocks || 0);
+        const pct = this.diffState.loading ? Math.min(99, Math.round((loaded / total) * 100)) : 100;
+        label.textContent = pct >= 100 ? '100% cached' : `Caching diffs ${pct}%`;
+        label.classList.toggle('is-complete', pct >= 100);
+    }
+
+    render() {
+        const mr = this.mr;
+        if (!mr) return;
+        const minimapPos = this.prefs.minimapPosition || 'right';
+        const authorName = (mr.author && mr.author.name) || 'Author';
+        const projectName = (mr.project && (mr.project.name || mr.project.path_with_namespace)) || '';
+        const cleanTitle = stripJiraPrefix(mr.title, mr.jira_ticket);
+
+        this.root.textContent = '';
+
+        // 1. Sticky CR Viewer Header
+        const header = el('header', 'cr-header');
+        const left = el('div', 'cr-header-left');
+
+        const backBtn = el('button', 'btn btn-secondary cr-back-btn');
+        backBtn.id = 'btn-cr-back';
+        backBtn.type = 'button';
+        backBtn.innerHTML = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg><span>Back to board</span>`;
+        backBtn.addEventListener('click', () => this.close());
+
+        const meta = el('div', 'cr-title-group');
+        const topLine = el('div', 'cr-title-line');
+        if (projectName) {
+            const projBadge = el('span', 'proj-chip', projectName.slice(0, 2).toUpperCase());
+            projBadge.title = mr.project?.path_with_namespace || projectName;
+            topLine.appendChild(projBadge);
+        }
+        if (mr.jira_ticket) {
+            topLine.appendChild(el('span', 'mono-key', mr.jira_ticket));
+        }
+        topLine.appendChild(el('h2', 'cr-title', cleanTitle));
+        topLine.appendChild(el('span', 'cr-iid', `!${mr.iid}`));
+        if (mr.web_url) {
+            const ext = el('a', 'btn btn-ghost btn-xs cr-gitlab-link', 'GitLab ↗');
+            ext.href = mr.web_url;
+            ext.target = '_blank';
+            ext.rel = 'noopener noreferrer';
+            topLine.appendChild(ext);
+        }
+
+        const subLine = el('div', 'cr-sub-line');
+        const cpPill = el('span', 'cr-cp-pill', '');
+        cpPill.id = 'cr-cp-status';
+        subLine.append(
+            el('span', '', authorName),
+            el('span', 'sep-dot', '·'),
+            el('span', 'mono-sm', `${mr.commit_count ?? 0} commits`),
+            el('span', 'sep-dot', '·'),
+            el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
+        );
+        const headerCiPill = renderCiPill(mr.pipeline, { iconSize: 14 });
+        if (headerCiPill) {
+            subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
+        }
+        subLine.append(el('span', 'sep-dot', '·'), cpPill);
+        meta.append(topLine, subLine);
+        left.append(backBtn, meta);
+
+        // Right header controls
+        const right = el('div', 'cr-header-right');
+
+        const modeGroup = el('div', 'seg-control');
+        modeGroup.id = 'cr-diff-mode-switch';
+        modeGroup.setAttribute('aria-label', 'Diff stream mode');
+        const btnCommits = el('button', `seg-option ${this.diffMode === 'commits' ? 'active' : ''}`, 'Commit-by-commit');
+        const btnSquash = el('button', `seg-option ${this.diffMode === 'squashed' ? 'active' : ''}`, 'Squashed');
+        btnCommits.type = 'button';
+        btnSquash.type = 'button';
+        btnCommits.dataset.mode = 'commits';
+        btnSquash.dataset.mode = 'squashed';
+        const switchMode = async (nextMode) => {
+            if (this.diffMode === nextMode) return;
+            this.diffMode = nextMode;
+            this.prefs = saveViewerPrefs({ ...this.prefs, defaultDiffMode: nextMode });
+            const diffToken = ++this.diffToken;
+            this.resetDiffRuntimeState(this.mr);
+            this.render();
+            await this.loadDiffManifestAndStream(this.mr, diffToken);
+        };
+        btnCommits.addEventListener('click', () => switchMode('commits'));
+        btnSquash.addEventListener('click', () => switchMode('squashed'));
+        modeGroup.append(btnCommits, btnSquash);
+
+        const layoutGroup = el('div', 'seg-control');
+        layoutGroup.id = 'cr-diff-layout-switch';
+        layoutGroup.setAttribute('aria-label', 'Diff layout');
+        const btnUnified = el('button', `seg-option ${this.diffLayout === 'unified' ? 'active' : ''}`, 'Unified');
+        const btnSplit = el('button', `seg-option ${this.diffLayout === 'split' ? 'active' : ''}`, 'Side-by-side');
+        btnUnified.type = 'button';
+        btnSplit.type = 'button';
+        btnUnified.dataset.layout = 'unified';
+        btnSplit.dataset.layout = 'split';
+        const setLayout = (nextLayout) => {
+            if (this.diffLayout === nextLayout) return;
+            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
+            this.diffLayout = nextLayout;
+            this.prefs = saveViewerPrefs({ ...this.prefs, diffLayout: nextLayout });
+            btnUnified.classList.toggle('active', nextLayout === 'unified');
+            btnSplit.classList.toggle('active', nextLayout === 'split');
+            // Recompute estimates for unmeasured items & rehydrate only mounted files!
+            for (const item of this.virtualItems) {
+                item.measuredHeight = null;
+                item.estimatedHeight = estimateFileBodyHeight(item.meta, nextLayout);
+                if (!item.mounted && !item.collapsed) {
+                    item.bodyEl.style.minHeight = `${item.estimatedHeight}px`;
+                }
+            }
+            this.rehydrateMountedItems();
+            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+            if (scrollerAfter) {
+                scrollerAfter.scrollTop = prevScroll;
+                this.updateVirtualWindow();
+                this.syncMinimapViewport();
+            }
+        };
+        btnUnified.addEventListener('click', () => setLayout('unified'));
+        btnSplit.addEventListener('click', () => setLayout('split'));
+        layoutGroup.append(btnUnified, btnSplit);
+
+        const reqChangesBtn = el('button', 'btn btn-danger-outline');
+        reqChangesBtn.id = 'btn-cr-request-changes';
+        reqChangesBtn.type = 'button';
+        reqChangesBtn.textContent = 'Request changes';
+        reqChangesBtn.addEventListener('click', () => this.deps.onReviewAction(this.mr, 'request_changes'));
+
+        const approveBtn = el('button', 'btn btn-success');
+        approveBtn.id = 'btn-cr-approve';
+        approveBtn.type = 'button';
+        approveBtn.textContent = 'Approve';
+        approveBtn.addEventListener('click', () => this.deps.onReviewAction(this.mr, 'approve'));
+
+        right.append(modeGroup, layoutGroup, reqChangesBtn, approveBtn);
+        header.append(left, right);
+        this.root.appendChild(header);
+
+        // 2. Sticky Toggl Timer + CR Tools Subbar
+        const subBar = el('div', 'cr-subbar');
+
+        const togglBar = el('div', 'cr-toggl-bar');
+        const dot = el('span', 'toggl-live-dot');
+        dot.id = 'cr-toggl-dot';
+        const clock = el('span', 'toggl-clock mono-sm', formatTimerClock(this.deps.togglTimer.getElapsed(mr.id)));
+        clock.id = 'cr-toggl-clock';
+        const pauseBtn = el('button', 'btn btn-ghost btn-xs', this.deps.togglTimer.isRunning(mr.id) ? 'Pause' : 'Resume');
+        pauseBtn.id = 'cr-toggl-pause';
+        pauseBtn.type = 'button';
+        pauseBtn.addEventListener('click', () => this.deps.togglTimer.togglePause(mr.id));
+
+        const finishBtn = el('button', 'btn btn-secondary btn-xs', 'Finish & log');
+        finishBtn.id = 'cr-toggl-finish';
+        finishBtn.type = 'button';
+        finishBtn.addEventListener('click', () => this.deps.onReviewAction(this.mr, 'log_only'));
+
+        const discardBtn = el('button', 'btn btn-ghost btn-xs', 'Discard');
+        discardBtn.id = 'cr-toggl-discard';
+        discardBtn.type = 'button';
+        discardBtn.addEventListener('click', () => {
+            this.deps.togglTimer.discard(mr.id);
+            this.deps.onToast('Discarded current Toggl round timer', 'info');
+        });
+
+        togglBar.append(
+            dot,
+            el('span', 'toggl-label', 'Toggl'),
+            clock,
+            pauseBtn,
+            finishBtn,
+            discardBtn,
+        );
+
+        const crTools = el('div', 'cr-tools-bar');
+        const cachePill = el('span', 'cr-cache-pill mono-sm', 'Caching diffs…');
+        cachePill.id = 'cr-cache-status';
+
+        const mapPosSel = document.createElement('select');
+        mapPosSel.id = 'cr-minimap-select';
+        mapPosSel.className = 'compact-select';
+        mapPosSel.title = 'Sublime minimap position';
+        [
+            ['right', 'Minimap: Right'],
+            ['left', 'Minimap: Left'],
+            ['hidden', 'Minimap: Hidden'],
+        ].forEach(([val, lbl]) => {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = lbl;
+            opt.selected = minimapPos === val;
+            mapPosSel.appendChild(opt);
+        });
+        mapPosSel.addEventListener('change', () => {
+            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
+            this.prefs = saveViewerPrefs({ ...this.prefs, minimapPosition: mapPosSel.value });
+            this.render();
+            this.renderDiffShell();
+            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+            if (scrollerAfter) scrollerAfter.scrollTop = prevScroll;
+            this.updateVirtualWindow();
+            this.scheduleMinimapDraw();
+        });
+
+        const vimBtn = el('button', 'btn btn-ghost btn-xs mono-sm', '? Vim');
+        vimBtn.id = 'btn-cr-vim-help';
+        vimBtn.type = 'button';
+        vimBtn.addEventListener('click', () => {
+            this.showVimHelp = !this.showVimHelp;
+            this.renderVimHelpOverlay();
+        });
+
+        crTools.append(cachePill, mapPosSel, vimBtn);
+        subBar.append(togglBar, crTools);
+        this.root.appendChild(subBar);
+
+        // 3. Explicit Banners Container
+        const banners = el('div', 'cr-banners');
+        banners.id = 'cr-banners';
+        this.root.appendChild(banners);
+        this.renderBannersOnly();
+
+        // 4. Main CR Body: Virtualized Diff Stream + Optional Sublime Minimap
+        const body = el('div', `cr-body minimap-${minimapPos}`);
+        const scroller = el('div', 'cr-diff-scroll');
+        scroller.id = 'cr-diff-scroll';
+
+        scroller.addEventListener('scroll', () => {
+            this.scheduleVirtualUpdate();
+            this.syncMinimapViewport();
+            this.updateActiveFileFromScroll();
+            this.checkAutoSeenOnScroll(scroller);
+            clearTimeout(this.scrollSaveTimer);
+            this.scrollSaveTimer = setTimeout(() => this.persistCheckpointImmediate({ flashSaved: false }), 250);
+        }, { passive: true });
+
+        if (minimapPos !== 'hidden') {
+            const minimapWrap = this.buildMinimapShell(minimapPos);
+            if (minimapPos === 'left') {
+                body.append(minimapWrap, scroller);
+            } else {
+                body.append(scroller, minimapWrap);
+            }
+        } else {
+            body.appendChild(scroller);
+        }
+
+        this.root.appendChild(body);
+
+        const vimSlot = el('div', 'vim-help-popover');
+        vimSlot.id = 'vim-help-popover';
+        vimSlot.hidden = !this.showVimHelp;
+        this.root.appendChild(vimSlot);
+        this.renderVimHelpOverlay();
+
+        this.updateCachePill();
+        this.updateCheckpointStatusBadge(false);
+        this.updateTimerDisplay();
+    }
+
+    renderBannersOnly() {
+        const banners = this.root.querySelector('#cr-banners');
+        if (!banners) return;
+        banners.textContent = '';
+
+        if (this.coverage && this.coverage.available === false) {
+            const b = el('div', 'cr-banner is-warn');
+            b.id = 'cr-coverage-warning';
+            b.setAttribute('role', 'alert');
+            b.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2L1.5 13.5h13L8 2z"/><path d="M8 6v3.5M8 11.7h.01"/></svg>`;
+            const txt = el('div', 'cr-banner-text');
+            txt.append(
+                el('strong', '', 'Line coverage unavailable: '),
+                document.createTextNode(this.coverage.reason || 'Could not acquire Cobertura coverage report.'),
+            );
+            b.appendChild(txt);
+            banners.appendChild(b);
+        }
+
+        if (this.checkpointFallback) {
+            const b = el('div', 'cr-banner is-info');
+            b.id = 'cr-checkpoint-fallback-banner';
+            b.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6.5"/><path d="M8 7v4M8 5h.01"/></svg>`;
+            const txt = el('div', 'cr-banner-text');
+            txt.append(
+                el('strong', '', 'Checkpoints stored in localStorage: '),
+                document.createTextNode(
+                    this.checkpointFallbackReason
+                        || 'Your reading position and "Seen" checkmarks are being saved locally in browser storage. Add a Personal GitLab PAT in Settings to sync across devices.',
+                ),
+            );
+            b.appendChild(txt);
+            banners.appendChild(b);
+        }
+    }
+
+    // --- Lightweight Virtual Shell & File-Level DOM Virtualization ---
+
+    isFileSeen(filePath) {
+        return Boolean(this.checkpoint?.seen_files?.[filePath]);
+    }
+
+    discussionsCountForFile(filePath, commitSha) {
+        let count = 0;
+        for (const d of this.discussions) {
+            if (d.file_path !== filePath) continue;
+            if (
+                commitSha !== 'squashed'
+                && d.head_sha
+                && commitSha
+                && d.head_sha !== commitSha
+                && d.head_sha !== this.diffState?.head_sha
+            ) {
+                continue;
+            }
+            count++;
+        }
+        return count;
+    }
+
+    renderDiffShell() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller || !this.mr) return;
+        scroller.textContent = '';
+        this.virtualItems = [];
+        this.virtualByKey = new Map();
+        this.fileAnchors = [];
+
+        if (!this.diffState) return;
+
+        if (this.diffState.error) {
+            const errBox = el('div', 'cr-empty-state');
+            errBox.append(
+                el('strong', '', 'Could not load MR diff'),
+                el('p', 'muted-sm', this.diffState.error),
+            );
+            scroller.appendChild(errBox);
+            return;
+        }
+
+        if (!this.manifest) {
+            const loadingBox = el('div', 'cr-empty-state');
+            loadingBox.appendChild(el('span', 'muted-sm mono-sm', 'Loading diff manifest…'));
+            scroller.appendChild(loadingBox);
+            return;
+        }
+
+        const testPatterns = this.prefs.testPatterns || [];
+        const placement = this.prefs.testPlacement || 'end';
+        const frag = document.createDocumentFragment();
+
+        if (this.diffMode === 'commits') {
+            const commits = this.manifest.commits || [];
+            if (commits.length === 0) {
+                scroller.appendChild(el('div', 'cr-empty-state', 'No commit diffs found for this merge request.'));
+                return;
+            }
+            commits.forEach((commit, idx) => {
+                const section = el('section', 'cr-commit-section');
+                section.dataset.commitSha = commit.sha;
+
+                const boundary = el('div', 'cr-commit-boundary');
+                boundary.dataset.commitSha = commit.sha;
+                boundary.innerHTML = '<div class="cr-commit-line"></div>';
+                const card = el('div', 'cr-commit-card');
+                card.append(
+                    el('span', 'cr-commit-index', `Commit ${(commit.index ?? idx) + 1} of ${commits.length}`),
+                    el('span', 'mono-sha', commit.short_sha || String(commit.sha || '').slice(0, 8)),
+                    el('span', 'cr-commit-title', commit.title || ''),
+                    el('span', 'cr-commit-meta', `${commit.author_name || ''} · +${commit.additions ?? 0} -${commit.deletions ?? 0}`),
+                );
+                boundary.appendChild(card);
+                section.appendChild(boundary);
+
+                const shortSha = commit.short_sha || String(commit.sha || '').slice(0, 8);
+                const ordered = orderCommitFiles(commit.files || [], testPatterns, placement, shortSha);
+
+                for (const fileMeta of ordered.first) {
+                    section.appendChild(this.createVirtualFileShell(commit.sha, fileMeta, ordered.firstIsTest));
+                }
+                if (ordered.separatorLabel) {
+                    const sep = el('div', 'cr-test-separator');
+                    sep.append(
+                        el('span', 'cr-test-sep-line'),
+                        el('span', 'cr-test-sep-pill', ordered.separatorLabel),
+                        el('span', 'cr-test-sep-line'),
+                    );
+                    section.appendChild(sep);
+                }
+                for (const fileMeta of ordered.second) {
+                    section.appendChild(this.createVirtualFileShell(commit.sha, fileMeta, ordered.secondIsTest));
+                }
+
+                frag.appendChild(section);
+            });
+        } else {
+            const files = this.manifest.files || [];
+            const section = el('section', 'cr-commit-section is-squashed');
+            const banner = el('div', 'cr-commit-boundary is-squashed');
+            const badge = el('div', 'cr-commit-card');
+            badge.append(
+                el('span', 'cr-commit-index', 'Squashed MR Diff'),
+                el('span', 'mono-sha', `${String(this.manifest.base_sha || 'base').slice(0, 8)}..${String(this.manifest.head_sha || '').slice(0, 8)}`),
+                el('span', 'cr-commit-title', `Combined diff against ${this.manifest.target_branch || 'master'}`),
+                el('span', 'cr-commit-meta', `+${this.mr.additions ?? 0} -${this.mr.deletions ?? 0}`),
+            );
+            banner.appendChild(badge);
+            section.appendChild(banner);
+
+            if (files.length === 0) {
+                scroller.appendChild(el('div', 'cr-empty-state', 'No file changes in squashed diff.'));
+                return;
+            }
+
+            const ordered = orderCommitFiles(files, testPatterns, placement);
+            for (const fileMeta of ordered.first) {
+                section.appendChild(this.createVirtualFileShell('squashed', fileMeta, ordered.firstIsTest));
+            }
+            if (ordered.separatorLabel) {
+                const sep = el('div', 'cr-test-separator');
+                sep.append(
+                    el('span', 'cr-test-sep-line'),
+                    el('span', 'cr-test-sep-pill', ordered.separatorLabel),
+                    el('span', 'cr-test-sep-line'),
+                );
+                section.appendChild(sep);
+            }
+            for (const fileMeta of ordered.second) {
+                section.appendChild(this.createVirtualFileShell('squashed', fileMeta, ordered.secondIsTest));
+            }
+            frag.appendChild(section);
+        }
+
+        scroller.appendChild(frag);
+        this.refreshItemHeaderBadges();
+        this.updateCheckpointStatusBadge(false);
+    }
+
+    createVirtualFileShell(commitSha, fileMeta, isTest) {
+        const key = `${commitSha}::${fileMeta.path}`;
+        const seen = this.isFileSeen(fileMeta.path);
+        const estimatedHeight = estimateFileBodyHeight(fileMeta, this.diffLayout);
+
+        const card = el('article', `cr-file-card ${seen ? 'is-seen' : ''} ${isTest ? 'is-test-file' : ''}`);
+        card.dataset.fileKey = key;
+        card.dataset.filePath = fileMeta.path;
+        card.dataset.commitSha = commitSha;
+        card.dataset.blobSha = fileMeta.blob_sha || this.diffState?.head_sha || '';
+        card.dataset.virtualState = 'dehydrated';
+
+        const head = el('div', 'cr-file-head');
+        const headLeft = el('div', 'cr-file-head-left');
+        if (isTest) {
+            headLeft.appendChild(el('span', 'file-kind-pill is-test', 'TEST'));
+        }
+        const copyPath = resolveFileCopyPath(fileMeta);
+        const copyFileBtn = el('button', 'note-action-btn cr-file-copy-btn');
+        copyFileBtn.type = 'button';
+        copyFileBtn.title = 'Copy file path';
+        copyFileBtn.setAttribute('aria-label', copyPath ? `Copy file path ${copyPath}` : 'Copy file path');
+        copyFileBtn.dataset.filePath = copyPath;
+        copyFileBtn.innerHTML = NOTE_COPY_SVG;
+        let copyResetTimer = null;
+        copyFileBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const ok = await copyTextToClipboard(copyPath);
+            if (ok) {
+                copyFileBtn.classList.add('is-copied');
+                copyFileBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
+                clearTimeout(copyResetTimer);
+                copyResetTimer = setTimeout(() => {
+                    copyFileBtn.classList.remove('is-copied');
+                    copyFileBtn.innerHTML = NOTE_COPY_SVG;
+                }, 1500);
+            } else {
+                this.deps.onToast('Could not copy file path to clipboard.', 'warn');
+            }
+        });
+
+        headLeft.append(
+            el('span', 'cr-file-path mono-sm', fileMeta.path),
+            copyFileBtn,
+            el('span', 'changes-add mono-sm', `+${fileMeta.additions ?? 0}`),
+            el('span', 'changes-del mono-sm', `-${fileMeta.deletions ?? 0}`),
+        );
+
+        const headRight = el('div', 'cr-file-head-right');
+        const badgesSlot = el('span', 'cr-file-head-badges');
+        const seenLabel = el('label', 'seen-checkbox-label');
+        const seenCb = document.createElement('input');
+        seenCb.type = 'checkbox';
+        seenCb.className = 'seen-checkbox-input';
+        seenCb.checked = seen;
+        seenCb.addEventListener('change', () => {
+            this.toggleFileSeen(fileMeta.path, seenCb.checked, {
+                manual: true,
+                collapseOnSeen: false,
+                blobSha: fileMeta.blob_sha || this.diffState?.head_sha || '',
+            });
+        });
+        const seenText = el('span', 'seen-label-text', seen ? 'Seen ✓' : 'Seen');
+        seenLabel.append(seenCb, seenText);
+        headRight.append(badgesSlot, seenLabel);
+
+        head.append(headLeft, headRight);
+        card.appendChild(head);
+
+        const bodyEl = el('div', 'cr-hunks-host');
+        bodyEl.style.minHeight = `${estimatedHeight}px`;
+        card.appendChild(bodyEl);
+
+        const item = {
+            key,
+            commitSha,
+            path: fileMeta.path,
+            oldPath: fileMeta.old_path || null,
+            blobSha: fileMeta.blob_sha || '',
+            isTest,
+            meta: fileMeta,
+            cardEl: card,
+            bodyEl,
+            badgesSlot,
+            collapsed: false,
+            mounted: false,
+            loadingSkeleton: false,
+            measuredHeight: null,
+            estimatedHeight,
+        };
+
+        this.virtualItems.push(item);
+        this.virtualByKey.set(key, item);
+        this.fileAnchors.push({ el: card, key, path: fileMeta.path, commitSha, blobSha: item.blobSha });
+
+        return card;
+    }
+
+    refreshItemHeaderBadges() {
+        const showCoverage = Boolean(this.coverage && this.coverage.available);
+        for (const item of this.virtualItems) {
+            item.badgesSlot.textContent = '';
+            const discCount = this.discussionsCountForFile(item.path, item.commitSha);
+            if (discCount > 0) {
+                item.badgesSlot.appendChild(
+                    el('span', 'disc-count-pill', `${discCount} ${discCount === 1 ? 'thread' : 'threads'}`),
+                );
+            }
+            if (!item.isTest && showCoverage && this.coverage?.files?.[item.path]) {
+                item.badgesSlot.appendChild(el('span', 'cov-pill', 'Cobertura overlay'));
+            }
+        }
+    }
+
+    syncSeenStateToShell() {
+        for (const item of this.virtualItems) {
+            const seen = this.isFileSeen(item.path);
+            item.cardEl.classList.toggle('is-seen', seen);
+            const cb = item.cardEl.querySelector('.seen-checkbox-input');
+            if (cb) cb.checked = seen;
+            const txt = item.cardEl.querySelector('.seen-label-text');
+            if (txt) txt.textContent = seen ? 'Seen ✓' : 'Seen';
+        }
+        this.scheduleMinimapDraw();
+    }
+
+    scheduleVirtualUpdate() {
+        if (this.virtualRaf !== null) return;
+        this.virtualRaf = requestAnimationFrame(() => {
+            this.virtualRaf = null;
+            this.updateVirtualWindow();
+        });
+    }
+
+    pinnedFileKey() {
+        if (!this.openComposerKey) return null;
+        const parts = this.openComposerKey.split('::');
+        return parts.length >= 2 ? `${parts[0]}::${parts[1]}` : null;
+    }
+
+    updateVirtualWindow() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller || this.virtualItems.length === 0) return;
+
+        const scrollTop = scroller.scrollTop;
+        const viewH = Math.max(300, scroller.clientHeight || 800);
+        const overscan = Math.max(700, Math.round(viewH * 1.4));
+        const pinnedKey = this.pinnedFileKey();
+
+        const measureInput = this.virtualItems.map((item) => ({
+            key: item.key,
+            top: item.cardEl.offsetTop,
+            height: item.cardEl.offsetHeight || (item.measuredHeight || item.estimatedHeight),
+            pinned: item.key === pinnedKey,
+            seen: item.collapsed,
+        }));
+
+        const activeSet = computeVirtualWindow(
+            measureInput,
+            scrollTop,
+            viewH,
+            overscan,
+            DEFAULT_MAX_MOUNTED_FILES,
+        );
+
+        // 1. Dehydrate files leaving the active window (preserves exact measured height -> 0 scroll jump)
+        for (const item of this.virtualItems) {
+            if (!activeSet.has(item.key) && (item.mounted || item.loadingSkeleton)) {
+                this.dehydrateItem(item);
+            }
+        }
+
+        // 2. Hydrate files entering the active window (or enqueue priority fetch if unloaded)
+        let addedPriority = false;
+        for (const item of this.virtualItems) {
+            if (!activeSet.has(item.key)) continue;
+            if (item.collapsed) {
+                item.bodyEl.hidden = true;
+                item.bodyEl.textContent = '';
+                item.bodyEl.style.minHeight = '';
+                item.mounted = false;
+                item.loadingSkeleton = false;
+                item.cardEl.dataset.virtualState = 'collapsed';
+                continue;
+            }
+            if (this.fileDiffCache.has(item.key)) {
+                if (!item.mounted) {
+                    this.mountFileBody(item, scroller);
+                }
+            } else {
+                this.priorityKeys.add(item.key);
+                addedPriority = true;
+                if (!item.loadingSkeleton) {
+                    this.renderLoadingSkeleton(item);
+                }
+            }
+        }
+
+        if (addedPriority && this.diffState && !this.diffState.complete) {
+            this.pumpFetchQueue(this.diffToken);
+        }
+        this.syncMinimapViewport();
+    }
+
+    dehydrateItem(item) {
+        if (!item.collapsed && item.mounted) {
+            const h = item.bodyEl.offsetHeight;
+            if (h > 20) {
+                item.measuredHeight = h;
+            }
+        }
+        item.bodyEl.textContent = '';
+        item.mounted = false;
+        item.loadingSkeleton = false;
+        if (item.collapsed) {
+            item.bodyEl.hidden = true;
+            item.bodyEl.style.minHeight = '';
+            item.cardEl.dataset.virtualState = 'collapsed';
+        } else {
+            item.bodyEl.hidden = false;
+            item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+            item.cardEl.dataset.virtualState = 'dehydrated';
+        }
+    }
+
+    renderLoadingSkeleton(item) {
+        item.bodyEl.hidden = false;
+        item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+        item.bodyEl.textContent = '';
+        const skel = el('div', 'cr-diff-skeleton');
+        const widths = ['62%', '84%', '48%', '76%'];
+        for (const w of widths) {
+            const bar = el('div', 'cr-skel-line');
+            bar.style.width = w;
+            skel.appendChild(bar);
+        }
+        item.bodyEl.appendChild(skel);
+        item.loadingSkeleton = true;
+        item.mounted = false;
+        item.cardEl.dataset.virtualState = 'loading';
+    }
+
+    mountFileBody(item, scroller) {
+        const file = this.fileDiffCache.get(item.key);
+        if (!file) return;
+
+        const showCoverage = !item.isTest && Boolean(this.coverage && this.coverage.available);
+        const beforeHeight = item.cardEl.offsetHeight;
+        const aboveViewport = scroller && (item.cardEl.offsetTop + beforeHeight <= scroller.scrollTop + 4);
+
+        const tableWrap = el('div', `cr-hunks ${this.diffLayout === 'split' ? 'is-split-layout' : 'is-unified-layout'}`);
+        const hunks = file.hunks || [];
+        if (hunks.length === 0) {
+            const emptyNote = el(
+                'div',
+                'diff-hunk-header mono-sm',
+                file.binary ? 'Binary file changed (no text diff)' : 'No text hunks changed (mode/rename only)',
+            );
+            tableWrap.appendChild(emptyNote);
+        } else {
+            hunks.forEach((hunk, hunkIdx) => {
+                tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
+                const highlightedMap = this.getHighlightedHunkMap(item.key, hunkIdx, hunk, file.path);
+                if (this.diffLayout === 'split') {
+                    this.renderSplitHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
+                } else {
+                    this.renderUnifiedHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
+                }
+            });
+        }
+
+        item.bodyEl.hidden = false;
+        item.bodyEl.style.minHeight = '';
+        item.bodyEl.textContent = '';
+        item.bodyEl.appendChild(tableWrap);
+
+        const afterHeight = item.cardEl.offsetHeight;
+        const bodyH = item.bodyEl.offsetHeight;
+        if (bodyH > 20) {
+            item.measuredHeight = bodyH;
+        }
+        if (aboveViewport && afterHeight !== beforeHeight) {
+            scroller.scrollTop += (afterHeight - beforeHeight);
+            this.lastScrollTop = scroller.scrollTop;
+        }
+
+        item.mounted = true;
+        item.loadingSkeleton = false;
+        item.cardEl.dataset.virtualState = 'mounted';
+    }
+
+    rehydrateMountedItems() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+        for (const item of this.virtualItems) {
+            if (item.mounted && this.fileDiffCache.has(item.key) && !item.collapsed) {
+                this.mountFileBody(item, scroller);
+            }
+        }
+        this.syncMinimapViewport();
+    }
+
+    rehydrateSingleItem(fileKey) {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const item = this.virtualByKey.get(fileKey);
+        if (!scroller || !item || !this.fileDiffCache.has(item.key)) return;
+        if (!item.collapsed) {
+            this.mountFileBody(item, scroller);
+        }
+        this.refreshItemHeaderBadges();
+    }
+
+    lookupCoverageHits(filePath, lineNo) {
+        if (!this.coverage || !this.coverage.available || !this.coverage.files || lineNo == null) {
+            return null;
+        }
+        const entry = this.coverage.files[filePath];
+        if (!entry || !entry.lines) return null;
+        const val = entry.lines[String(lineNo)] ?? entry.lines[lineNo];
+        return typeof val === 'number' ? val : null;
+    }
+
+    matchingDiscussionsForLine(filePath, oldNo, newNo, commitSha) {
+        return this.discussions.filter((d) => {
+            if (d.file_path !== filePath) return false;
+            if (commitSha !== 'squashed' && d.head_sha && commitSha && d.head_sha !== commitSha && d.head_sha !== this.diffState?.head_sha) {
+                return false;
+            }
+            if (d.new_line != null) {
+                return newNo != null && d.new_line === newNo;
+            }
+            if (d.old_line != null) {
+                return oldNo != null && d.old_line === oldNo;
+            }
+            return d.line_no != null && (d.line_no === newNo || (newNo == null && d.line_no === oldNo));
+        });
+    }
+
+    getHighlightedHunkMap(fileKey, hunkIdx, hunk, filePath) {
+        const cacheKey = `${fileKey}::${hunkIdx}`;
+        if (this.syntaxCache.has(cacheKey)) {
+            return this.syntaxCache.get(cacheKey);
+        }
+        const lines = hunk.lines || [];
+        const htmlList = highlightHunkLines(lines, filePath);
+        const byLine = new Map();
+        for (let i = 0; i < lines.length; i++) {
+            byLine.set(lines[i], htmlList[i]);
+        }
+        this.syntaxCache.set(cacheKey, byLine);
+        return byLine;
+    }
+
+    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
+        const fileKey = `${commitSha}::${file.path}`;
+        const renderedDiscIds = new Set();
+        for (const line of hunk.lines || []) {
+            const oldNo = line.old_no ?? line.oldNo ?? null;
+            const newNo = line.new_no ?? line.newNo ?? null;
+            const lineNo = newNo ?? oldNo;
+            const row = el('div', `diff-line diff-${line.type}`);
+
+            const covCell = el('span', 'diff-cov');
+            if (showCoverage && !isTest && newNo != null) {
+                const hits = this.lookupCoverageHits(file.path, newNo);
+                if (hits !== null) {
+                    covCell.classList.add(hits > 0 ? 'cov-covered' : 'cov-uncovered');
+                    covCell.title = hits > 0
+                        ? `Covered by tests (${hits} hits)`
+                        : 'Uncovered line (0 hits in Cobertura report)';
+                }
+            }
+
+            const addCommentBtn = el('button', 'diff-comment-trigger', '+');
+            addCommentBtn.type = 'button';
+            addCommentBtn.title = `Add inline comment on line ${lineNo}`;
+            const composerKey = `${commitSha}::${file.path}::${lineNo}`;
+            addCommentBtn.addEventListener('click', () => {
+                this.openComposerKey = this.openComposerKey === composerKey ? null : composerKey;
+                this.rehydrateSingleItem(fileKey);
+            });
+
+            const oldCell = el('span', 'diff-ln mono-sm', oldNo ?? '');
+            const newCell = el('span', 'diff-ln mono-sm', newNo ?? '');
+            const signCell = el('span', 'diff-sign mono-sm', line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ');
+            const codeCell = el('span', 'diff-code mono-sm');
+            const html = highlightedMap ? highlightedMap.get(line) : null;
+            if (html != null) {
+                codeCell.innerHTML = html;
+            } else {
+                codeCell.textContent = line.text;
+            }
+
+            row.append(covCell, addCommentBtn, oldCell, newCell, signCell, codeCell);
+            tableWrap.appendChild(row);
+
+            for (const disc of this.matchingDiscussionsForLine(file.path, oldNo, newNo, commitSha)) {
+                if (renderedDiscIds.has(disc.id)) continue;
+                renderedDiscIds.add(disc.id);
+                tableWrap.appendChild(this.buildInlineDiscussion(disc, fileKey));
+            }
+
+            if (this.openComposerKey === composerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, oldNo, newNo, composerKey, fileKey));
+            }
+        }
+    }
+
+    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
+        const fileKey = `${commitSha}::${file.path}`;
+        const pairs = buildSplitHunkPairs(hunk.lines || []);
+        const renderedDiscIds = new Set();
+
+        for (const pair of pairs) {
+            const row = el('div', 'diff-split-row');
+            if (pair.left && pair.left.type === 'del') row.classList.add('has-del');
+            if (pair.right && pair.right.type === 'add') row.classList.add('has-add');
+
+            const leftOldNo = pair.left ? (pair.left.old_no ?? pair.left.oldNo ?? null) : null;
+            const rightNewNo = pair.right ? (pair.right.new_no ?? pair.right.newNo ?? null) : null;
+
+            const leftCell = el('div', `diff-split-pane diff-split-left ${pair.left ? `diff-${pair.left.type}` : 'diff-empty'}`);
+            if (pair.left) {
+                const leftAddBtn = el('button', 'diff-comment-trigger', '+');
+                leftAddBtn.type = 'button';
+                leftAddBtn.title = `Add inline comment on old line ${leftOldNo}`;
+                const leftKey = `${commitSha}::${file.path}::old:${leftOldNo}`;
+                leftAddBtn.addEventListener('click', () => {
+                    this.openComposerKey = this.openComposerKey === leftKey ? null : leftKey;
+                    this.rehydrateSingleItem(fileKey);
+                });
+                const leftCode = el('span', 'diff-code mono-sm');
+                const leftHtml = highlightedMap ? highlightedMap.get(pair.left) : null;
+                if (leftHtml != null) {
+                    leftCode.innerHTML = leftHtml;
+                } else {
+                    leftCode.textContent = pair.left.text;
+                }
+                leftCell.append(
+                    leftAddBtn,
+                    el('span', 'diff-ln mono-sm', leftOldNo ?? ''),
+                    el('span', 'diff-sign mono-sm', pair.left.type === 'del' ? '-' : ' '),
+                    leftCode,
+                );
+            } else {
+                leftCell.append(
+                    el('span', 'diff-split-spacer'),
+                    el('span', 'diff-ln mono-sm', ''),
+                    el('span', 'diff-sign mono-sm', ''),
+                    el('span', 'diff-code mono-sm', ''),
+                );
+            }
+
+            const rightCell = el('div', `diff-split-pane diff-split-right ${pair.right ? `diff-${pair.right.type}` : 'diff-empty'}`);
+            const covCell = el('span', 'diff-cov');
+            if (pair.right && showCoverage && !isTest && rightNewNo != null) {
+                const hits = this.lookupCoverageHits(file.path, rightNewNo);
+                if (hits !== null) {
+                    covCell.classList.add(hits > 0 ? 'cov-covered' : 'cov-uncovered');
+                    covCell.title = hits > 0
+                        ? `Covered by tests (${hits} hits)`
+                        : 'Uncovered line (0 hits in Cobertura report)';
+                }
+            }
+            if (pair.right) {
+                const rightAddBtn = el('button', 'diff-comment-trigger', '+');
+                rightAddBtn.type = 'button';
+                rightAddBtn.title = `Add inline comment on line ${rightNewNo}`;
+                const rightKey = `${commitSha}::${file.path}::new:${rightNewNo}`;
+                rightAddBtn.addEventListener('click', () => {
+                    this.openComposerKey = this.openComposerKey === rightKey ? null : rightKey;
+                    this.rehydrateSingleItem(fileKey);
+                });
+                const rightCode = el('span', 'diff-code mono-sm');
+                const rightHtml = highlightedMap ? highlightedMap.get(pair.right) : null;
+                if (rightHtml != null) {
+                    rightCode.innerHTML = rightHtml;
+                } else {
+                    rightCode.textContent = pair.right.text;
+                }
+                rightCell.append(
+                    covCell,
+                    rightAddBtn,
+                    el('span', 'diff-ln mono-sm', rightNewNo ?? ''),
+                    el('span', 'diff-sign mono-sm', pair.right.type === 'add' ? '+' : ' '),
+                    rightCode,
+                );
+            } else {
+                rightCell.append(
+                    covCell,
+                    el('span', 'diff-split-spacer'),
+                    el('span', 'diff-ln mono-sm', ''),
+                    el('span', 'diff-sign mono-sm', ''),
+                    el('span', 'diff-code mono-sm', ''),
+                );
+            }
+
+            row.append(leftCell, rightCell);
+            tableWrap.appendChild(row);
+
+            for (const disc of this.matchingDiscussionsForLine(file.path, leftOldNo, rightNewNo, commitSha)) {
+                if (renderedDiscIds.has(disc.id)) continue;
+                renderedDiscIds.add(disc.id);
+                tableWrap.appendChild(this.buildInlineDiscussion(disc, fileKey));
+            }
+
+            const leftComposerKey = `${commitSha}::${file.path}::old:${leftOldNo}`;
+            const rightComposerKey = `${commitSha}::${file.path}::new:${rightNewNo}`;
+            if (leftOldNo != null && this.openComposerKey === leftComposerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, leftOldNo, null, leftComposerKey, fileKey));
+            } else if (rightNewNo != null && this.openComposerKey === rightComposerKey) {
+                tableWrap.appendChild(this.buildNewDiscussionComposer(commitSha, file, null, rightNewNo, rightComposerKey, fileKey));
+            }
+        }
+    }
+
+    buildInlineDiscussion(disc, fileKey) {
+        const collapsed = this.collapsedDiscussions.has(disc.id);
+        const box = el('div', `inline-disc ${disc.resolved ? 'is-resolved' : ''}`);
+        box.dataset.discussionId = String(disc.id);
+
+        const head = el('div', 'inline-disc-head');
+        const toggleBtn = el('button', 'btn btn-ghost btn-xs');
+        toggleBtn.type = 'button';
+        const noteCount = (disc.notes || []).length;
+        toggleBtn.textContent = `${collapsed ? '▸' : '▾'} ${noteCount} ${noteCount === 1 ? 'comment' : 'comments'}`;
+        toggleBtn.addEventListener('click', () => {
+            if (collapsed) this.collapsedDiscussions.delete(disc.id);
+            else this.collapsedDiscussions.add(disc.id);
+            this.rehydrateSingleItem(fileKey);
+        });
+
+        const statusBadge = el('span', `disc-status-pill ${disc.resolved ? 'is-resolved' : 'is-open'}`, disc.resolved ? 'Resolved' : 'Unresolved');
+
+        const resolveBtn = el('button', 'btn btn-secondary btn-xs disc-resolve-btn', disc.resolved ? 'Reopen thread' : 'Resolve thread');
+        resolveBtn.type = 'button';
+        resolveBtn.addEventListener('click', async () => {
+            const pat = this.deps.getPersonalPat();
+            if (!pat) {
+                this.deps.onToast('Personal GitLab PAT required to resolve discussions.', 'warn');
+                if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+                return;
+            }
+            resolveBtn.disabled = true;
+            try {
+                const nextResolved = !disc.resolved;
+                triggerApiShot('gitlab');
+                const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}`, {
+                    method: 'PATCH',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-GitLab-Token': pat,
+                    },
+                    body: JSON.stringify({ resolved: nextResolved }),
+                });
+                const body = await resp.json().catch(() => ({}));
+                if (body.vpn_down && this.deps.onVpnDown) {
+                    this.deps.onVpnDown(body.error || 'GitLab unreachable.');
+                    return;
+                }
+                if (!resp.ok || !body.ok) {
+                    this.deps.onToast(body.error || `Failed (HTTP ${resp.status})`, 'fail');
+                    return;
+                }
+                disc.resolved = nextResolved;
+                this.deps.onToast(nextResolved ? 'Discussion thread resolved' : 'Discussion thread reopened', 'info');
+                this.rehydrateSingleItem(fileKey);
+            } finally {
+                resolveBtn.disabled = false;
+            }
+        });
+
+        head.append(toggleBtn, statusBadge, resolveBtn);
+        box.appendChild(head);
+
+        if (!collapsed) {
+            const notesWrap = el('div', 'inline-disc-notes');
+            const mrWebUrl = (this.mr && this.mr.web_url) || '';
+            for (const note of disc.notes || []) {
+                const authorName = (note.author && note.author.name) || 'Reviewer';
+                const initials = authorName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase() || '?';
+                const item = el('div', 'inline-note');
+                const meta = el('div', 'inline-note-meta');
+                const av = el('span', 'avatar-mini', initials);
+                av.style.background = 'var(--accent)';
+                const ts = (note.created_at || '').slice(0, 16).replace('T', ' ');
+                meta.append(av, el('strong', '', authorName), el('span', 'muted-sm', ts));
+
+                const noteUrl = resolveNoteWebUrl(note, mrWebUrl);
+                if (noteUrl) {
+                    const noteActions = el('div', 'inline-note-actions');
+
+                    const openLink = el('a', 'note-action-btn note-open-gitlab');
+                    openLink.href = noteUrl;
+                    openLink.target = '_blank';
+                    openLink.rel = 'noopener noreferrer';
+                    openLink.title = 'Open note in GitLab';
+                    openLink.setAttribute('aria-label', 'Open note in GitLab');
+                    openLink.innerHTML = NOTE_EXTERNAL_SVG;
+
+                    const copyBtn = el('button', 'note-action-btn note-copy-link');
+                    copyBtn.type = 'button';
+                    copyBtn.title = 'Copy GitLab link';
+                    copyBtn.setAttribute('aria-label', 'Copy GitLab link');
+                    copyBtn.dataset.noteUrl = noteUrl;
+                    copyBtn.innerHTML = NOTE_COPY_SVG;
+                    let resetTimer = null;
+                    copyBtn.addEventListener('click', async () => {
+                        const ok = await copyTextToClipboard(noteUrl);
+                        if (ok) {
+                            copyBtn.classList.add('is-copied');
+                            copyBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
+                            clearTimeout(resetTimer);
+                            resetTimer = setTimeout(() => {
+                                copyBtn.classList.remove('is-copied');
+                                copyBtn.innerHTML = NOTE_COPY_SVG;
+                            }, 1500);
+                        } else {
+                            this.deps.onToast('Could not copy link to clipboard.', 'warn');
+                        }
+                    });
+
+                    noteActions.append(openLink, copyBtn);
+                    meta.appendChild(noteActions);
+                }
+
+                const body = el('div', 'inline-note-body', note.body || '');
+                item.append(meta, body);
+                notesWrap.appendChild(item);
+            }
+
+            const replyForm = el('form', 'inline-reply-form');
+            const input = document.createElement('textarea');
+            input.className = 'text-area inline-reply-textarea';
+            input.rows = 2;
+            input.placeholder = 'Reply to thread (Ctrl+Enter to submit)…';
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    if (!sendBtn.disabled) {
+                        replyForm.requestSubmit();
+                    }
+                }
+            });
+            const replyActions = el('div', 'inline-reply-actions');
+            replyActions.appendChild(el('span', 'inline-composer-hint muted-xs', 'Ctrl+Enter to reply'));
+            const sendBtn = el('button', 'btn btn-primary btn-xs', 'Reply');
+            sendBtn.type = 'submit';
+            sendBtn.title = 'Post reply (Ctrl+Enter)';
+            replyActions.appendChild(sendBtn);
+            replyForm.append(input, replyActions);
+            replyForm.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const text = input.value.trim();
+                if (!text) return;
+                const pat = this.deps.getPersonalPat();
+                if (!pat) {
+                    this.deps.onToast('Personal GitLab PAT required to reply.', 'warn');
+                    if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+                    return;
+                }
+                sendBtn.disabled = true;
+                try {
+                    triggerApiShot('gitlab');
+                    const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}/notes`, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'X-GitLab-Token': pat,
+                        },
+                        body: JSON.stringify({ body: text }),
+                    });
+                    const body = await resp.json().catch(() => ({}));
+                    if (body.vpn_down && this.deps.onVpnDown) {
+                        this.deps.onVpnDown(body.error || 'GitLab unreachable.');
+                        return;
+                    }
+                    if (!resp.ok || !body.ok) {
+                        this.deps.onToast(body.error || `Reply failed (HTTP ${resp.status})`, 'fail');
+                        return;
+                    }
+                    disc.notes = disc.notes || [];
+                    disc.notes.push(body.note || {
+                        id: `n-${Date.now()}`,
+                        body: text,
+                        created_at: new Date().toISOString(),
+                        author: this.deps.getActiveUser() || { id: 0, name: 'You' },
+                    });
+                    this.deps.onToast('Reply posted to inline discussion', 'ok');
+                    this.rehydrateSingleItem(fileKey);
+                } finally {
+                    sendBtn.disabled = false;
+                }
+            });
+
+            notesWrap.appendChild(replyForm);
+            box.appendChild(notesWrap);
+        }
+
+        return box;
+    }
+
+    buildNewDiscussionComposer(commitSha, file, oldLine, newLine, composerKey, fileKey) {
+        const displayLine = newLine ?? oldLine;
+        const form = el('form', 'inline-composer');
+        form.appendChild(el('div', 'inline-composer-title', `New inline discussion on ${file.path}:${displayLine}`));
+
+        const textarea = document.createElement('textarea');
+        textarea.className = 'text-area';
+        textarea.rows = 3;
+        textarea.placeholder = 'Write a review comment (Ctrl+Enter to submit)…';
+        textarea.value = this.composerDrafts.get(composerKey) || '';
+        textarea.addEventListener('input', () => {
+            this.composerDrafts.set(composerKey, textarea.value);
+        });
+        textarea.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                if (!submitBtn.disabled) {
+                    form.requestSubmit();
+                }
+            }
+        });
+
+        const actions = el('div', 'inline-composer-actions');
+        actions.appendChild(el('span', 'inline-composer-hint muted-xs', 'Ctrl+Enter to submit'));
+        const cancelBtn = el('button', 'btn btn-ghost btn-sm', 'Cancel');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+            this.composerDrafts.delete(composerKey);
+            this.openComposerKey = null;
+            this.rehydrateSingleItem(fileKey);
+        });
+        const submitBtn = el('button', 'btn btn-primary btn-sm', 'Start thread');
+        submitBtn.type = 'submit';
+        submitBtn.title = 'Start thread (Ctrl+Enter)';
+        actions.append(cancelBtn, submitBtn);
+        form.append(textarea, actions);
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const text = textarea.value.trim();
+            if (!text) return;
+            const pat = this.deps.getPersonalPat();
+            if (!pat) {
+                this.deps.onToast('Personal GitLab PAT required to post inline comments.', 'warn');
+                if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+                return;
+            }
+            submitBtn.disabled = true;
+            try {
+                triggerApiShot('gitlab');
+                const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-GitLab-Token': pat,
+                    },
+                    body: JSON.stringify({
+                        body: text,
+                        file_path: file.path,
+                        old_path: file.old_path || file.path,
+                        old_line: oldLine,
+                        new_line: newLine,
+                        line_no: displayLine,
+                        head_sha: commitSha === 'squashed' ? (this.diffState?.head_sha || this.mr.head_sha || '') : commitSha,
+                        base_sha: this.diffState?.base_sha || this.mr.head_sha || '',
+                    }),
+                });
+                const body = await resp.json().catch(() => ({}));
+                if (body.vpn_down && this.deps.onVpnDown) {
+                    this.deps.onVpnDown(body.error || 'GitLab unreachable.');
+                    return;
+                }
+                if (!resp.ok || !body.ok) {
+                    this.deps.onToast(body.error || `Failed to create discussion (HTTP ${resp.status})`, 'fail');
+                    return;
+                }
+                if (body.discussion) {
+                    this.discussions.push(body.discussion);
+                }
+                this.composerDrafts.delete(composerKey);
+                this.openComposerKey = null;
+                this.deps.onToast(`Started inline discussion on line ${displayLine}`, 'ok');
+                this.rehydrateSingleItem(fileKey);
+                this.scheduleMinimapDraw();
+            } finally {
+                submitBtn.disabled = false;
+            }
+        });
+
+        requestAnimationFrame(() => textarea.focus());
+        return form;
+    }
+
+    // --- Auto-Saving "Seen" Flags & Scroll-Through Auto-Mark ---
+
+    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = false, blobSha = '' } = {}) {
+        if (!this.mr || !this.checkpoint) return;
+        if (manual) {
+            if (checked) this.manuallyUnchecked.delete(filePath);
+            else this.manuallyUnchecked.add(filePath);
+        }
+
+        const seenFiles = { ...(this.checkpoint.seen_files || {}) };
+        if (checked) {
+            seenFiles[filePath] = blobSha || this.diffState?.head_sha || this.mr.head_sha || 'seen';
+        } else {
+            delete seenFiles[filePath];
+        }
+        this.checkpoint = { ...this.checkpoint, seen_files: seenFiles };
+
+        for (const item of this.virtualItems) {
+            if (item.path !== filePath) continue;
+            item.cardEl.classList.toggle('is-seen', checked);
+            const cb = item.cardEl.querySelector('.seen-checkbox-input');
+            if (cb) cb.checked = checked;
+            const txt = item.cardEl.querySelector('.seen-label-text');
+            if (txt) txt.textContent = checked ? (manual ? 'Seen ✓' : 'Seen · Auto') : 'Seen';
+
+            if (checked && collapseOnSeen) {
+                item.collapsed = true;
+                item.bodyEl.hidden = true;
+                item.bodyEl.textContent = '';
+                item.bodyEl.style.minHeight = '';
+                item.mounted = false;
+                item.loadingSkeleton = false;
+                item.cardEl.dataset.virtualState = 'collapsed';
+            } else if (!checked) {
+                item.collapsed = false;
+                item.bodyEl.hidden = false;
+                item.bodyEl.style.minHeight = `${item.measuredHeight || item.estimatedHeight}px`;
+                item.cardEl.dataset.virtualState = item.mounted ? 'mounted' : 'dehydrated';
+            }
+        }
+
+        if (collapseOnSeen || !checked) {
+            this.updateVirtualWindow();
+        }
+        this.scheduleMinimapDraw();
+        this.persistCheckpointImmediate({ flashSaved: true });
+    }
+
+    checkAutoSeenOnScroll(scroller) {
+        if (!this.mr || !this.checkpoint || this.isRestoringScroll) return;
+        const prevTop = this.lastScrollTop;
+        const curTop = scroller.scrollTop;
+        const delta = curTop - prevTop;
+        this.lastScrollTop = curTop;
+        const viewH = Math.max(300, scroller.clientHeight || 800);
+        // Ignore upward scroll and large teleport jumps (e.g., minimap/scrollbar jumps)
+        if (delta <= 0 || delta > viewH * 2.5) return;
+
+        const seenFiles = this.checkpoint.seen_files || {};
+        for (const item of this.virtualItems) {
+            if (seenFiles[item.path] || this.manuallyUnchecked.has(item.path)) continue;
+            if (!this.fileDiffCache.has(item.key)) continue;
+            const bottom = item.cardEl.offsetTop + item.cardEl.offsetHeight;
+            if (item.cardEl.offsetHeight > 20 && bottom <= curTop + 48) {
+                this.toggleFileSeen(item.path, true, {
+                    manual: false,
+                    collapseOnSeen: false,
+                    blobSha: item.blobSha,
+                });
+            }
+        }
+    }
+
+    // --- Manifest-Driven Sublime Minimap (Zero Layout Thrash) ---
+
+    buildMinimapShell(pos) {
+        const wrap = el('aside', `cr-minimap is-${pos}`);
+        wrap.id = 'cr-minimap';
+        wrap.setAttribute('aria-label', 'Diff minimap navigation');
+        const head = el('div', 'minimap-head', 'MINIMAP');
+        const canvasWrap = el('div', 'minimap-canvas-wrap');
+        const canvas = document.createElement('canvas');
+        canvas.className = 'minimap-canvas';
+        canvas.id = 'cr-minimap-canvas';
+
+        const lens = el('div', 'minimap-lens');
+        lens.id = 'cr-minimap-lens';
+
+        canvasWrap.append(canvas, lens);
+        wrap.append(head, canvasWrap);
+
+        const scrubToClientY = (clientY) => {
+            const rect = canvasWrap.getBoundingClientRect();
+            const scroller = this.root.querySelector('#cr-diff-scroll');
+            if (!scroller || rect.height <= 0) return;
+            const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+            const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            scroller.scrollTop = ratio * maxScroll;
+            this.scheduleVirtualUpdate();
+            this.syncMinimapViewport();
+        };
+
+        let dragging = false;
+        canvasWrap.addEventListener('pointerdown', (e) => {
+            dragging = true;
+            try { canvasWrap.setPointerCapture(e.pointerId); } catch {}
+            scrubToClientY(e.clientY);
+        });
+        canvasWrap.addEventListener('pointermove', (e) => {
+            if (!dragging) return;
+            scrubToClientY(e.clientY);
+        });
+        const stopDrag = (e) => {
+            if (!dragging) return;
+            dragging = false;
+            try { canvasWrap.releasePointerCapture(e.pointerId); } catch {}
+        };
+        canvasWrap.addEventListener('pointerup', stopDrag);
+        canvasWrap.addEventListener('pointercancel', stopDrag);
+
+        return wrap;
+    }
+
+    scheduleMinimapDraw() {
+        if (this.minimapRaf !== null) return;
+        this.minimapRaf = requestAnimationFrame(() => {
+            this.minimapRaf = null;
+            this.drawMinimap();
+            this.syncMinimapViewport();
+        });
+    }
+
+    drawMinimap() {
+        const canvas = this.root.querySelector('#cr-minimap-canvas');
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!canvas || !scroller) return;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(76, Math.round(rect.width || 96));
+        const h = Math.max(200, Math.round(rect.height || 480));
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+            canvas.width = w * dpr;
+            canvas.height = h * dpr;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const totalH = Math.max(1, scroller.scrollHeight);
+        const scaleY = h / totalH;
+
+        scroller.querySelectorAll('.cr-commit-boundary').forEach((node) => {
+            const y = node.offsetTop * scaleY;
+            ctx.fillStyle = 'rgba(88, 157, 246, 0.78)';
+            ctx.fillRect(0, y, w, 2.5);
+        });
+
+        scroller.querySelectorAll('.cr-test-separator').forEach((node) => {
+            const y = node.offsetTop * scaleY;
+            ctx.fillStyle = 'rgba(209, 154, 102, 0.85)';
+            ctx.fillRect(4, y, w - 8, 2);
+        });
+
+        for (const item of this.virtualItems) {
+            const topY = item.cardEl.offsetTop * scaleY;
+            const blockH = Math.max(3, item.cardEl.offsetHeight * scaleY);
+            const loaded = this.fileDiffCache.has(item.key);
+            const seen = this.isFileSeen(item.path);
+
+            if (seen) {
+                ctx.fillStyle = 'rgba(98, 151, 85, 0.28)';
+                ctx.fillRect(4, topY, w - 8, blockH);
+                continue;
+            }
+
+            if (!loaded) {
+                ctx.fillStyle = 'rgba(169, 183, 198, 0.10)';
+                ctx.fillRect(5, topY, w - 10, blockH);
+                ctx.strokeStyle = 'rgba(169, 183, 198, 0.25)';
+                ctx.setLineDash([2, 2]);
+                ctx.strokeRect(5.5, topY + 0.5, w - 11, Math.max(2, blockH - 1));
+                ctx.setLineDash([]);
+                continue;
+            }
+
+            const add = Number(item.meta.additions) || 0;
+            const del = Number(item.meta.deletions) || 0;
+            const totalDelta = Math.max(1, add + del);
+            const addShare = add / totalDelta;
+            const delShare = del / totalDelta;
+
+            ctx.fillStyle = 'rgba(169, 183, 198, 0.16)';
+            ctx.fillRect(6, topY, w - 12, blockH);
+
+            if (add > 0) {
+                ctx.fillStyle = 'rgba(98, 151, 85, 0.72)';
+                ctx.fillRect(8, topY + 1, Math.max(4, (w - 18) * addShare), Math.max(1.5, blockH * 0.45));
+            }
+            if (del > 0) {
+                ctx.fillStyle = 'rgba(204, 102, 110, 0.72)';
+                ctx.fillRect(8, topY + Math.max(2, blockH * 0.5), Math.max(4, (w - 18) * delShare), Math.max(1.5, blockH * 0.4));
+            }
+
+            if (this.discussionsCountForFile(item.path, item.commitSha) > 0) {
+                ctx.fillStyle = '#b388eb';
+                ctx.fillRect(2, topY, 3.5, Math.max(4, blockH));
+            }
+        }
+    }
+
+    syncMinimapViewport() {
+        const lens = this.root.querySelector('#cr-minimap-lens');
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const wrap = this.root.querySelector('.minimap-canvas-wrap');
+        if (!lens || !scroller || !wrap) return;
+
+        const totalH = Math.max(1, scroller.scrollHeight);
+        const viewH = scroller.clientHeight;
+        const mapH = wrap.clientHeight;
+
+        const lensH = Math.max(24, Math.min(mapH, (viewH / totalH) * mapH));
+        const maxScroll = Math.max(1, totalH - viewH);
+        const ratio = scroller.scrollTop / maxScroll;
+        const lensTop = ratio * Math.max(0, mapH - lensH);
+
+        lens.style.height = `${lensH}px`;
+        lens.style.transform = `translateY(${lensTop}px)`;
+    }
+
+    updateActiveFileFromScroll() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller || !this.virtualItems.length) return;
+        const curTop = scroller.scrollTop + 48;
+        let bestIdx = 0;
+        for (let i = 0; i < this.virtualItems.length; i++) {
+            if (this.virtualItems[i].cardEl.offsetTop <= curTop) {
+                bestIdx = i;
+            }
+        }
+        this.activeFileIndex = bestIdx;
+    }
+
+    // --- Vim Keyboard Shortcuts ---
+
+    handleKeydown(e) {
+        if (!this.mr) return;
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        if (document.querySelector('.modal-backdrop:not([hidden])')) return;
+
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+
+        if (e.key === 'Escape') {
+            if (this.showVimHelp) {
+                this.showVimHelp = false;
+                this.renderVimHelpOverlay();
+            } else {
+                this.close();
+            }
+            return;
+        }
+        if (e.key === '?') {
+            e.preventDefault();
+            this.showVimHelp = !this.showVimHelp;
+            this.renderVimHelpOverlay();
+            return;
+        }
+        if (e.key === 'j' && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            scroller.scrollBy({ top: 96, behavior: 'smooth' });
+            return;
+        }
+        if (e.key === 'k' && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            scroller.scrollBy({ top: -96, behavior: 'smooth' });
+            return;
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'd') {
+            e.preventDefault();
+            scroller.scrollBy({ top: Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
+            return;
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'u') {
+            e.preventDefault();
+            scroller.scrollBy({ top: -Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
+            return;
+        }
+        if (e.key === 'n' && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            this.jumpToFile(Math.min(this.virtualItems.length - 1, this.activeFileIndex + 1));
+            return;
+        }
+        if (e.key === 'p' && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            this.jumpToFile(Math.max(0, this.activeFileIndex - 1));
+            return;
+        }
+        if (e.key === 's' && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            const cur = this.virtualItems[this.activeFileIndex];
+            if (cur) {
+                const currentlySeen = this.isFileSeen(cur.path);
+                this.toggleFileSeen(cur.path, !currentlySeen, {
+                    manual: true,
+                    collapseOnSeen: false,
+                    blobSha: cur.blobSha,
+                });
+                this.deps.onToast(`${!currentlySeen ? 'Marked seen' : 'Unmarked'}: ${cur.path}`, 'info');
+            }
+        }
+    }
+
+    jumpToFile(idx) {
+        const target = this.virtualItems[idx];
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!target || !scroller) return;
+        this.activeFileIndex = idx;
+        if (!this.fileDiffCache.has(target.key)) {
+            this.priorityKeys.add(target.key);
+            this.pumpFetchQueue(this.diffToken);
+        }
+        scroller.scrollTop = Math.max(0, target.cardEl.offsetTop - 72);
+        this.updateVirtualWindow();
+        target.cardEl.classList.add('is-vim-flash');
+        setTimeout(() => target.cardEl.classList.remove('is-vim-flash'), 650);
+    }
+
+    renderVimHelpOverlay() {
+        const slot = this.root.querySelector('#vim-help-popover');
+        if (!slot) return;
+        slot.hidden = !this.showVimHelp;
+        if (!this.showVimHelp) return;
+        slot.innerHTML = `
+            <div class="vim-help-head">
+                <strong>CR Viewer Keyboard Shortcuts</strong>
+                <button type="button" class="btn btn-ghost btn-xs" id="vim-help-close">Esc</button>
+            </div>
+            <dl class="vim-help-grid">
+                <dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Smooth scroll down / up</dd>
+                <dt><kbd>Ctrl+d</kbd> / <kbd>Ctrl+u</kbd></dt><dd>Half-page down / up</dd>
+                <dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Jump to next / previous file</dd>
+                <dt><kbd>s</kbd></dt><dd>Toggle "Seen" on current file</dd>
+                <dt><kbd>?</kbd></dt><dd>Toggle this shortcut panel</dd>
+                <dt><kbd>Esc</kbd></dt><dd>Close help / back to board</dd>
+            </dl>
+        `;
+        slot.querySelector('#vim-help-close')?.addEventListener('click', () => {
+            this.showVimHelp = false;
+            this.renderVimHelpOverlay();
+        });
+    }
+}

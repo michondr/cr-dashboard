@@ -7,7 +7,7 @@ namespace App\Tests\Integration;
 use App\Config\AppConfig;
 use App\Kernel;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Tests\Support\TestAppConfig;
 use App\Tests\Support\TestSchema;
 use Doctrine\DBAL\Connection;
@@ -15,10 +15,8 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
 
 use function is_array;
-use function is_file;
 use function json_decode;
 use function time;
-use function unlink;
 
 final class ApiContractTest extends TestCase
 {
@@ -29,15 +27,7 @@ final class ApiContractTest extends TestCase
 
     protected function setUp(): void
     {
-        // The kernel boots against this fixed path, so a previous run's file
-        // would carry an old schema; drop it before the migration runs.
-        foreach (['var/test.sqlite', 'var/test.sqlite-wal', 'var/test.sqlite-shm'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        $this->config = TestAppConfig::create('var/test.sqlite');
+        $this->config = TestAppConfig::create();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
         foreach (
@@ -78,16 +68,16 @@ final class ApiContractTest extends TestCase
         );
         $this->connection->executeStatement(
             'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (101, 2, ?)',
-            [SqliteDateTime::toStorage($now - self::DAY)],
+            [PortableTimestamp::toStorage($now - self::DAY)],
         );
         $this->connection->executeStatement(
             'INSERT INTO discussions (merge_request_id, user_id, created_at) VALUES (101, 1, ?)',
-            [SqliteDateTime::toStorage($now - self::DAY)],
+            [PortableTimestamp::toStorage($now - self::DAY)],
         );
         $this->connection->executeStatement(
             'INSERT INTO commits (merge_request_id, sha, message, committed_date, current, additions, deletions)
-             VALUES (101, ?, ?, ?, 1, ?, ?)',
-            ['abc123', 'first commit', SqliteDateTime::toStorage($now - (2 * self::DAY)), 10, 2],
+             VALUES (101, ?, ?, ?, TRUE, ?, ?)',
+            ['abc123', 'first commit', PortableTimestamp::toStorage($now - (2 * self::DAY)), 10, 2],
         );
 
         $this->insertMr(102, 'merged', $now - (20 * self::DAY), $now - (10 * self::DAY), null, 2, 'Just a fix');
@@ -310,7 +300,7 @@ final class ApiContractTest extends TestCase
         $this->insertMr(104, 'opened', $now - (4 * self::DAY), null, null, 1, 'REC-2001 - Done');
         $this->connection->executeStatement(
             'INSERT INTO approvals (merge_request_id, user_id, created_at) VALUES (104, 2, ?)',
-            [SqliteDateTime::toStorage($now - (2 * self::DAY))],
+            [PortableTimestamp::toStorage($now - (2 * self::DAY))],
         );
 
         // User 1 (Alice): her MRs (101, 104) plus MRs she has not approved (103).
@@ -416,6 +406,11 @@ final class ApiContractTest extends TestCase
         self::fail('MR ' . $id . ' not found in payload.');
     }
 
+    protected function tearDown(): void
+    {
+        $this->connection->close();
+    }
+
     private function insertMr(
         int $id,
         string $state,
@@ -429,7 +424,7 @@ final class ApiContractTest extends TestCase
             'INSERT INTO merge_requests (
                 id, iid, project_id, title, description, author_id, state, draft,
                 created_at, merged_at, closed_at, updated_at, web_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?)',
             [
                 $id,
                 $id,
@@ -438,11 +433,10 @@ final class ApiContractTest extends TestCase
                 'description',
                 $authorId,
                 $state,
-                0,
-                SqliteDateTime::toStorage($createdAt),
-                $mergedAt === null ? null : SqliteDateTime::toStorage($mergedAt),
-                $closedAt === null ? null : SqliteDateTime::toStorage($closedAt),
-                SqliteDateTime::toStorage($createdAt),
+                PortableTimestamp::toStorage($createdAt),
+                $mergedAt === null ? null : PortableTimestamp::toStorage($mergedAt),
+                $closedAt === null ? null : PortableTimestamp::toStorage($closedAt),
+                PortableTimestamp::toStorage($createdAt),
                 'https://gitlab.example.test/group/proj/-/merge_requests/' . $id,
             ],
         );

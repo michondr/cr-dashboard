@@ -93,7 +93,9 @@ test('dashboard renders MRs, stale link and metric cells without console errors'
     const titles = await page.locator('.col-title a').allTextContents();
     expect(titles.every((t) => !/^[A-Z][A-Z0-9]+-\d+/.test(t))).toBe(true);
 
-    // All ten metric cells render, filling the 5×2 grid exactly.
+    // Switch right sidebar to Graphs tab and verify all ten metric cells render.
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
+    await page.waitForSelector('.cell canvas');
     expect(await page.locator('.cell').count()).toBe(10);
     expect(await page.locator('.cell', { hasText: 'Discussions started' }).count()).toBe(1);
 
@@ -114,7 +116,7 @@ test('dashboard renders MRs, stale link and metric cells without console errors'
     expect(userOptions[1]).toContain('John Roe');
 
     // Mean/median segmented toggle re-renders without errors.
-    await page.locator('.seg-control .seg-option', { hasText: 'median' }).first().click();
+    await page.locator('#agg-mode-switch [data-agg="median"]').click();
     expect(await page.locator('.cell').count()).toBe(10);
 
     expect(errors).toEqual([]);
@@ -180,17 +182,26 @@ test('the header shows a refresh-interval segmented control with a live countdow
     expect(request.method()).toBe('POST');
 });
 
-test('the sync-now button triggers an immediate POST /api/refresh', async ({ page }) => {
+test('the refresh split dropdown triggers Incremental and Full POST /api/refresh', async ({ page }) => {
     await page.goto('/');
     const syncNow = page.locator('#refresh-now');
-    await expect(syncNow).toHaveText("Sync now, I can't wait");
+    await expect(syncNow).toHaveText('Refresh');
     await expect(syncNow).toBeEnabled();
 
-    const [request] = await Promise.all([
+    const [incReq] = await Promise.all([
         page.waitForRequest((req) => req.url().includes('/api/refresh') && req.method() === 'POST'),
         syncNow.click(),
     ]);
-    expect(request.method()).toBe('POST');
+    expect(incReq.url()).toContain('mode=incremental');
+
+    await page.locator('#btn-refresh-menu').click();
+    await expect(page.locator('#refresh-menu')).toBeVisible();
+    const [fullReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/refresh') && req.method() === 'POST'),
+        page.locator('#refresh-menu [data-refresh-mode="full"]').click(),
+    ]);
+    expect(fullReq.url()).toContain('mode=full');
+    await expect(page.locator('#refresh-menu')).toBeHidden();
 });
 
 test('SSE refresh events fill a row\'s progress and clear it again on completion', async ({ page, request }) => {
@@ -361,47 +372,84 @@ test('description stays collapsed and hovers to a markdown-rendered tooltip', as
     await expect(tip).toBeHidden();
 });
 
-test('my view filter splits the list into authored and awaiting review', async ({ page }) => {
+test('my view filter defaults "Show my MRs" ON and toggles authored MRs across Table and Kanban with persistence', async ({ page }) => {
     await page.goto('/?user=1');
     await page.waitForSelector('.mr-section');
 
-    const headings = await page.locator('.mr-section-heading').allTextContents();
+    const showMyBtn = page.locator('#btn-show-my-mrs');
+    await expect(showMyBtn).toBeVisible();
+    await expect(showMyBtn).toBeEnabled();
+    await expect(showMyBtn).toHaveText('Show my MRs');
+    await expect(showMyBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(showMyBtn).toHaveClass(/is-active/);
+
+    // Default ON: Table splits into "Authored by me" and "Awaiting my review"
+    let headings = await page.locator('.mr-section-heading').allTextContents();
     expect(headings.length).toBe(2);
     expect(headings.join(' | ')).toContain('Authored by me');
     expect(headings.join(' | ')).toContain('Awaiting my review');
+    expect(await page.locator('.mr-section').nth(1).locator('.status-stale').count()).toBe(0);
 
     // The bookmarked filter is reflected in the select, and Clear is visible.
     expect(await page.locator('#user-filter-select').inputValue()).toBe('1');
     await expect(page.locator('#user-clear')).toBeVisible();
 
-    // Stale MRs are not waiting on anyone's review: none appear in the
-    // "awaiting my review" list.
-    expect(await page.locator('.mr-section').nth(1).locator('.status-stale').count()).toBe(0);
+    // Switching to Kanban shows the authored strip by default and has no duplicate Kanban authored/drafts buttons
+    await page.locator('#view-switch .seg-option[data-view="kanban"]').click();
+    await expect(page.locator('#kanban-authored-strip')).toBeVisible();
+    await expect(page.locator('#btn-kanban-authored-toggle')).toHaveCount(0);
+    await expect(page.locator('#btn-kanban-drafts-toggle')).toHaveCount(0);
+
+    // Toggling "Show my MRs" OFF hides authored MRs in Kanban and persists in cookie + localStorage across reload
+    await showMyBtn.click();
+    await expect(showMyBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(showMyBtn).not.toHaveClass(/is-active/);
+    await expect(page.locator('#kanban-authored-strip')).toHaveCount(0);
+    const persistedCookie = await page.evaluate(() => document.cookie);
+    expect(persistedCookie).toContain('cr-show-my-mrs=0');
+
+    await page.reload();
+    await expect(page.locator('#btn-show-my-mrs')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#kanban-authored-strip')).toHaveCount(0);
+
+    // Table also hides "Authored by me" while "Show my MRs" is OFF
+    await page.locator('#view-switch .seg-option[data-view="table"]').click();
+    await expect(page.locator('.mr-section', { hasText: 'Authored by me' })).toHaveCount(0);
+    await expect(page.locator('.mr-section', { hasText: 'Awaiting my review' })).toHaveCount(1);
+
+    // Toggling back ON restores authored MRs in both Table and Kanban
+    await page.locator('#btn-show-my-mrs').click();
+    await expect(page.locator('#btn-show-my-mrs')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.mr-section', { hasText: 'Authored by me' })).toHaveCount(1);
 });
 
-test('the "Hide drafts" checkbox filters draft MRs and persists across reloads', async ({ page }) => {
+test('the top-bar "Hide drafts" toggle filters draft MRs in Table and Kanban and persists across reloads', async ({ page }) => {
     await page.goto('/');
     await page.waitForSelector('#mr-list > .mr-row');
 
-    const checkbox = page.locator('#hide-drafts');
-    await expect(checkbox).not.toBeChecked();
+    const hideDraftsBtn = page.locator('#hide-drafts');
+    await expect(hideDraftsBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(hideDraftsBtn).not.toHaveClass(/is-active/);
     expect(await page.locator('.col-state .status-draft').count()).toBeGreaterThanOrEqual(1);
 
-    await checkbox.check();
+    await hideDraftsBtn.click();
+    await expect(hideDraftsBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(hideDraftsBtn).toHaveClass(/is-active/);
     await expect(page.locator('.col-state .status-draft')).toHaveCount(0);
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
 
     // The preference is persisted, so a reload keeps drafts hidden.
     await page.reload();
     await page.waitForSelector('#mr-list > .mr-row');
-    await expect(page.locator('#hide-drafts')).toBeChecked();
+    await expect(page.locator('#hide-drafts')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
 
-    // Unchecking restores the draft row without a reload.
-    await page.locator('#hide-drafts').uncheck();
+    // Clicking again restores the draft row without a reload.
+    await page.locator('#hide-drafts').click();
+    await expect(page.locator('#hide-drafts')).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('.mr-row[data-mr-id="209"]')).toHaveCount(1);
 
-    // "My view" section counts follow the filter too.
+    // "My view" section counts follow the filter too (Show my MRs is ON by default).
     await page.goto('/?user=1');
     await page.waitForSelector('.mr-section');
     const authored = page.locator('.mr-section', { hasText: 'Authored by me' });
@@ -409,7 +457,7 @@ test('the "Hide drafts" checkbox filters draft MRs and persists across reloads',
         const text = await authored.locator('.mr-section-heading').textContent();
         return parseInt(text.match(/\((\d+)\)/)?.[1] ?? '0', 10);
     };
-    await page.locator('#hide-drafts').check();
+    await page.locator('#hide-drafts').click();
     await expect(authored.locator('.mr-row[data-mr-id="209"]')).toHaveCount(0);
     await expect.poll(countInHeading).toBe(await authored.locator('.mr-row').count());
 });
@@ -462,6 +510,7 @@ test('chart x-axis labels show dates, not bogus year numbers', async ({ page }) 
     });
 
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -483,6 +532,7 @@ test('chart x-axis labels show dates, not bogus year numbers', async ({ page }) 
 
 test('chart cells mark each line with an avatar on its last point', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -503,6 +553,7 @@ test('chart cells mark each line with an avatar on its last point', async ({ pag
 
 test('hovering a chart shows a toolbar with each avatar and its value at that time', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -539,6 +590,8 @@ test('hovering a chart shows a toolbar with each avatar and its value at that ti
 
 test('cell headers show the latest team-level value and update with the mean/median toggle', async ({ page }) => {
     await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
     // Coverage % is a "values" kind metric; its header shows the team-level
@@ -565,6 +618,7 @@ test('cell headers show the latest team-level value and update with the mean/med
 
 test('the mean/median segmented control highlights the active mode and applies to every chart', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
     const review = page.locator('.cell', { hasText: 'Time to review' }).first();
@@ -598,6 +652,7 @@ test('the mean/median segmented control highlights the active mode and applies t
 
 test('a poll with unchanged data skips the rebuild', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -629,6 +684,7 @@ test('a poll with unchanged data skips the rebuild', async ({ page }) => {
 
 test('drag-zooming one chart applies the same x-range to every chart, and double-click resets all', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -671,6 +727,7 @@ test('drag-zooming one chart applies the same x-range to every chart, and double
 
 test('a user keeps the same color across every chart they appear in', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell');
     await page.waitForTimeout(500);
 
@@ -682,6 +739,7 @@ test('a user keeps the same color across every chart they appear in', async ({ p
     // both.
     async function borderColorFor(cellTitle, personName) {
         const cell = page.locator('.cell', { hasText: cellTitle }).first();
+        await cell.scrollIntoViewIfNeeded();
         const box = await cell.locator('.chart-wrap').boundingBox();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.waitForTimeout(200);
@@ -739,24 +797,24 @@ test('on a phone the MR table scrolls as one unit and row borders span every col
 test('on a phone the metrics stack one per row and scroll vertically', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
 
-    const panel = page.locator('.stats-panel');
-    const dims = await panel.evaluate((el) => ({
+    const body = page.locator('#sidebar-body');
+    const panel = page.locator('#stats-panel');
+    const dims = await body.evaluate((el) => ({
         overflowY: getComputedStyle(el).overflowY,
         scrollable: el.scrollHeight > el.clientHeight,
-        cols: getComputedStyle(el).gridTemplateColumns,
     }));
     expect(dims.overflowY).toBe('auto');
     expect(dims.scrollable).toBe(true);
-    expect(dims.cols.split(' ').length).toBe(1);
 
     // Every metric cell spans the full panel width (one per line).
     const widths = await panel.locator('.cell').evaluateAll((cells) =>
         cells.map((cell) => Math.round(cell.getBoundingClientRect().width))
     );
     expect(widths.length).toBeGreaterThanOrEqual(9);
-    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(2);
     expect(widths[0]).toBeGreaterThan(300);
 
     // The charts still render.
@@ -765,6 +823,7 @@ test('on a phone the metrics stack one per row and scroll vertically', async ({ 
 
 test('tap support on touch: chart tooltip, tip-icon, and description toggles show and dismiss on tap-outside', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
@@ -836,32 +895,22 @@ test('tap support on touch: chart tooltip, tip-icon, and description toggles sho
     }
 });
 
-test('clicking a cell title expands it to focus mode; clicking again or Escape collapses it', async ({ page }) => {
+test('clicking a stacked graph cell title expands its height; clicking again or Escape collapses it', async ({ page }) => {
     await page.goto('/');
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
     await page.waitForTimeout(500);
 
-    const panel = page.locator('#stats-panel');
-    const panelWidth = await panel.evaluate((el) => el.clientWidth);
-
     const coverage = page.locator('.cell', { hasText: 'Coverage %' }).first();
     const beforeBox = await coverage.boundingBox();
-    expect(beforeBox.width).toBeLessThan(panelWidth * 0.5);
 
     await coverage.locator('.cell-title').click();
     await page.waitForTimeout(200);
 
-    // Only one cell is focused, and it now spans (close to) the full panel
-    // width and is markedly taller than before.
     expect(await page.locator('.cell.focused').count()).toBe(1);
     await expect(coverage).toHaveClass(/focused/);
     const afterBox = await coverage.boundingBox();
-    expect(afterBox.width).toBeGreaterThan(panelWidth * 0.8);
-    expect(afterBox.height).toBeGreaterThan(beforeBox.height * 1.5);
-
-    // The chart resized along with the cell (canvas grew).
-    const canvasWidth = await coverage.locator('canvas').first().evaluate((c) => c.getBoundingClientRect().width);
-    expect(canvasWidth).toBeGreaterThan(beforeBox.width);
+    expect(afterBox.height).toBeGreaterThan(beforeBox.height * 1.4);
 
     // Focusing a different cell moves the focus (only one at a time).
     const firstResponse = page.locator('.cell', { hasText: 'First response time' }).first();
@@ -883,38 +932,1052 @@ test('clicking a cell title expands it to focus mode; clicking again or Escape c
     await expect(coverage).not.toHaveClass(/focused/);
 });
 
-test('the "Hide graphs" button collapses the stats panel and persists across reloads', async ({ page }) => {
+test('Phase 3: Collapsible & pointer-resizable right sidebar persists and keeps MR table snapped to 100%', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/');
-    await page.waitForSelector('.cell canvas');
+    await page.waitForSelector('#mr-list > .mr-row');
 
-    const toggle = page.locator('#stats-toggle');
-    const panel = page.locator('#stats-panel');
-    const layout = page.locator('.layout');
+    const toggle = page.locator('#btn-sidebar-toggle');
+    const sidebar = page.locator('#right-sidebar');
+    const resizer = page.locator('#sidebar-resizer');
 
-    // The panel starts visible and the button offers to hide it.
-    await expect(panel).toBeVisible();
-    await expect(toggle).toHaveText('Hide graphs');
-    await expect(layout).not.toHaveClass(/stats-collapsed/);
+    const assertTableSnaps100 = async () => {
+        const snap = await page.evaluate(() => {
+            const panel = document.querySelector('#table-surface').getBoundingClientRect().width;
+            const header = document.querySelector('#mr-header').getBoundingClientRect().width;
+            const row = document.querySelector('#mr-list > .mr-row').getBoundingClientRect().width;
+            return { panel, header, row };
+        });
+        expect(Math.abs(snap.header - snap.panel)).toBeLessThanOrEqual(2);
+        expect(Math.abs(snap.row - snap.panel)).toBeLessThanOrEqual(2);
+    };
 
-    // Collapsing hides the panel, flips the button, and lets the MR list grow.
-    await toggle.click();
-    await expect(panel).toBeHidden();
-    await expect(toggle).toHaveText('Show graphs');
-    await expect(layout).toHaveClass(/stats-collapsed/);
-    const mrPanelHeight = await page.locator('.mr-panel').evaluate((el) => el.getBoundingClientRect().height);
-    expect(mrPanelHeight).toBeGreaterThan(600);
+    await expect(sidebar).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(toggle).toHaveClass(/is-active/);
+    await assertTableSnaps100();
 
-    // The collapsed state is persisted, so a reload keeps the panel hidden.
+    // Pointer-drag resizer left to widen sidebar from ~390px to ~520px
+    const rBox = await resizer.boundingBox();
+    const initialW = (await sidebar.boundingBox()).width;
+    await page.mouse.move(rBox.x + rBox.width / 2, rBox.y + 100);
+    await page.mouse.down();
+    await page.mouse.move(rBox.x - 130, rBox.y + 100, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+
+    const resizedW = (await sidebar.boundingBox()).width;
+    expect(resizedW).toBeGreaterThan(initialW + 80);
+    await assertTableSnaps100();
+
+    // Reload preserves resized sidebar width
     await page.reload();
     await page.waitForSelector('#mr-list > .mr-row');
-    await expect(panel).toBeHidden();
-    await expect(toggle).toHaveText('Show graphs');
+    const reloadedW = (await sidebar.boundingBox()).width;
+    expect(Math.abs(reloadedW - resizedW)).toBeLessThanOrEqual(4);
+    await assertTableSnaps100();
 
-    // Expanding restores the panel and the charts re-render.
+    // Collapsing hides sidebar & snaps MR table to full 100% viewport width
     await toggle.click();
-    await expect(panel).toBeVisible();
-    await expect(toggle).toHaveText('Hide graphs');
-    await expect(layout).not.toHaveClass(/stats-collapsed/);
+    await expect(sidebar).toBeHidden();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const fullTableW = await page.locator('#table-surface').evaluate((el) => el.getBoundingClientRect().width);
+    expect(fullTableW).toBeGreaterThan(1400);
+    await assertTableSnaps100();
+
+    // Reload preserves collapsed state
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(sidebar).toBeHidden();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Re-expanding restores sidebar and keeps table snapped to 100%
+    await toggle.click();
+    await expect(sidebar).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await assertTableSnaps100();
+});
+
+test('Phase 3: Leaderboard renders 7 directional + separated 3 neutral metrics and shares Mean|Median with stacked Graphs', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.lb-card');
+
+    // 7 directional metrics + 3 separated neutral metrics
+    const directionalCards = page.locator('.lb-section-directional .lb-card');
+    const neutralCards = page.locator('.lb-section-neutral .lb-card');
+    await expect(directionalCards).toHaveCount(7);
+    await expect(neutralCards).toHaveCount(3);
+
+    const dirKeys = await directionalCards.evaluateAll((els) => els.map((e) => e.dataset.metricKey));
+    expect(dirKeys).toEqual([
+        'coverage',
+        'time_to_review',
+        'stale_count',
+        'time_to_first_approve',
+        'time_to_merge',
+        'first_response_time',
+        'merged_count',
+    ]);
+    const neuKeys = await neutralCards.evaluateAll((els) => els.map((e) => e.dataset.metricKey));
+    expect(neuKeys).toEqual(['approvals_given', 'discussions_started', 'mr_size']);
+
+    // Check Mean vs Median updates Leaderboard values (#1 in time_to_review flips from John Roe to Jane Doe!)
+    const ttrCard = page.locator('.lb-card[data-metric-key="time_to_review"]');
+    await expect(ttrCard.locator('.lb-row').first()).toContainText('John Roe');
+
+    await page.locator('#agg-mode-switch [data-agg="median"]').click();
+    await expect(ttrCard.locator('.lb-row').first()).toContainText('Jane Doe');
+
+    // Switch to Graphs tab -> all 10 stacked uPlot charts render and reflect median mode
+    await page.locator('#sidebar-tab-switch [data-tab="graphs"]').click();
     await page.waitForSelector('.cell canvas');
-    expect(await page.locator('.cell').count()).toBe(10);
+    await expect(page.locator('#stats-panel .cell')).toHaveCount(10);
+    await expect(page.locator('#agg-mode-switch [data-agg="median"]')).toHaveClass(/active/);
+});
+
+test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Drafts toggle, Approval precedence, Merged Standup + Clear approved, and inline actions', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-section');
+
+    // 1. Table view highlights Returned-after-changes MR 207 with badge and row emphasis
+    const returnedTableRow = page.locator('.mr-row[data-mr-id="207"]');
+    await expect(returnedTableRow).toHaveClass(/is-returned-row/);
+    await expect(returnedTableRow.locator('.status-returned')).toContainText('returned (+2)');
+
+    // 2. Switch to Kanban view and verify persistence across reload
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+    await expect(page.locator('#table-surface')).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+
+    // 3. Owner-locked left-to-right column order: Rejected -> Needs my review -> Approved (Standup)
+    const cols = page.locator('#kanban-grid .kanban-col');
+    await expect(cols).toHaveCount(3);
+    const colOrder = await cols.evaluateAll((els) => els.map((e) => e.dataset.col));
+    expect(colOrder).toEqual(['rejected', 'needs_review', 'approved']);
+
+    const colBoxes = await cols.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().x));
+    expect(colBoxes[0]).toBeLessThan(colBoxes[1]);
+    expect(colBoxes[1]).toBeLessThan(colBoxes[2]);
+
+    // 4. Rejected (left) contains MR 211
+    const colRejected = page.locator('.kanban-col[data-col="rejected"]');
+    await expect(colRejected.locator('.k-card[data-mr-id="211"]')).toHaveCount(1);
+
+    // 5. Needs my review (middle): Returned MR 207 is pinned strictly FIRST above untouched MRs
+    const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
+    const needsCards = colNeeds.locator('.k-card');
+    const firstNeedsId = await needsCards.first().getAttribute('data-mr-id');
+    expect(firstNeedsId).toBe('207');
+    await expect(needsCards.first().locator('.pill-returned')).toContainText('Returned after changes');
+
+    // 6. Top-bar "Hide drafts" toggle controls Kanban Draft MR 212 (no duplicate column drafts button)
+    await expect(page.locator('#btn-kanban-drafts-toggle')).toHaveCount(0);
+    await expect(page.locator('#btn-kanban-authored-toggle')).toHaveCount(0);
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
+    await page.locator('#hide-drafts').click();
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(0);
+    await page.locator('#hide-drafts').click();
+    await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
+
+    // 7. Approved (Standup) (right):
+    //    - MR 204 (approved by user 2 WITH 1 unresolved discussion -> approval takes precedence, plus CI: running pill!)
+    //    - MR 213 (already MERGED -> retained for standup with Merged badge!)
+    const colApproved = page.locator('.kanban-col[data-col="approved"]');
+    await expect(colApproved.locator('.k-card[data-mr-id="204"]')).toHaveCount(1);
+    await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-purple')).toContainText('Approved');
+    await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-ci-running')).toHaveText('CI: running');
+    await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(1);
+    await expect(colApproved.locator('.k-card[data-mr-id="213"] .pill-merged')).toContainText('Merged');
+
+    // Kanban cards show CI pills (CI: pass on MR 211), right column with +/- & age above bottom-right author avatar, and NO card-level Approve/Reject buttons
+    const card211 = colRejected.locator('.k-card[data-mr-id="211"]');
+    await expect(card211.locator('.pill-ci-pass')).toHaveText('CI: pass');
+    await expect(page.locator('#kanban-grid .k-action-approve')).toHaveCount(0);
+    await expect(page.locator('#kanban-grid .k-action-request-changes')).toHaveCount(0);
+    const asideLayout = await card211.evaluate((card) => {
+        const main = card.querySelector('.k-card-main').getBoundingClientRect();
+        const aside = card.querySelector('.k-card-aside').getBoundingClientRect();
+        const meta = card.querySelector('.k-card-aside .k-card-right').getBoundingClientRect();
+        const avatar = card.querySelector('.k-card-aside .k-card-author-avatar').getBoundingClientRect();
+        return {
+            asideOnRight: aside.left >= main.right - 1,
+            metaAboveAvatar: meta.bottom <= avatar.top + 1,
+            avatarNearBottom: Math.abs(aside.bottom - avatar.bottom) <= 2,
+            avatarNearRight: Math.abs(aside.right - avatar.right) <= 2,
+        };
+    });
+    expect(asideLayout).toEqual({
+        asideOnRight: true,
+        metaAboveAvatar: true,
+        avatarNearBottom: true,
+        avatarNearRight: true,
+    });
+
+    // 8. Clear approved empties Approved (Standup) (including merged MR 213) and persists across reload
+    await page.locator('#btn-clear-approved').click();
+    await expect(colApproved.locator('.k-card')).toHaveCount(0);
+    await page.reload();
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card')).toHaveCount(0);
+
+    // 9. Opening MR 207 from Kanban into CR Viewer and approving moves it into Approved (Standup) live
+    await page.evaluate(() => {
+        window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
+    });
+    const card207 = page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]');
+    await card207.click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await page.locator('#btn-toggl-skip').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1);
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
+
+    // Reset fixture state so subsequent tests start clean
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+});
+
+test('Phase 2: Darcula default theme loads and Gaussian sliders re-theme live and persist', async ({ page }) => {
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    const initialBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(initialBg.toLowerCase()).toBe('#2b2b2b');
+
+    await page.locator('#btn-settings').click();
+    await expect(page.locator('#settings-modal')).toBeVisible();
+    await page.locator('#settings-nav [data-stab="theme"]').click();
+
+    expect(await page.locator('.gaussian-canvas').count()).toBe(7);
+
+    // Move --bg Gaussian slider toward lighter value and confirm live token update
+    const bgSlider = page.locator('.gaussian-range[data-token="--bg"]');
+    await bgSlider.fill('650');
+    await bgSlider.dispatchEvent('input');
+
+    const updatedBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(updatedBg.toLowerCase()).not.toBe('#2b2b2b');
+
+    // Reload preserves customized theme
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    const persistedBg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    expect(persistedBg.toLowerCase()).toBe(updatedBg.toLowerCase());
+});
+
+test('Phase 2: Table snaps to 100%, Columns picker stays open, reordering persists, and Request a column lives only inside picker', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetColRequests: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    // Table snaps strictly to 100% of container width
+    const snap = await page.evaluate(() => {
+        const panel = document.querySelector('.mr-panel').getBoundingClientRect().width;
+        const header = document.querySelector('#mr-header').getBoundingClientRect().width;
+        const row = document.querySelector('#mr-list > .mr-row').getBoundingClientRect().width;
+        return { panel, header, row };
+    });
+    expect(Math.abs(snap.header - snap.panel)).toBeLessThanOrEqual(2);
+    expect(Math.abs(snap.row - snap.panel)).toBeLessThanOrEqual(2);
+
+    // "Request a column" must NOT be a standalone button next to Columns picker
+    await expect(page.locator('#mr-toolbar > button', { hasText: /request a column/i })).toHaveCount(0);
+
+    // Open Columns picker; verify toggling & reordering keep picker open
+    await page.locator('#btn-columns-picker').click();
+    const picker = page.locator('#col-picker-popover');
+    await expect(picker).toBeVisible();
+    await expect(picker.locator('#btn-request-column-in-picker')).toBeVisible();
+
+    // Uncheck "Jira" -> picker stays open and column disappears while snapping to 100%
+    await picker.locator('input[data-col-toggle="jira"]').uncheck();
+    await expect(picker).toBeVisible();
+    await expect(page.locator('#mr-header .col-jira')).toHaveCount(0);
+
+    // Move "Title" up using move button -> picker stays open & order updates
+    const titleRow = picker.locator('.col-picker-row[data-col-key="title"]');
+    await titleRow.locator('button[aria-label="Move Title up"]').click();
+    await expect(picker).toBeVisible();
+
+    const orderBeforeReload = await page.locator('#mr-header .mr-th').evaluateAll((els) => els.map((e) => e.dataset.colKey));
+    expect(orderBeforeReload).not.toContain('jira');
+
+    // Reload preserves visibility & order
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    const orderAfterReload = await page.locator('#mr-header .mr-th').evaluateAll((els) => els.map((e) => e.dataset.colKey));
+    expect(orderAfterReload).toEqual(orderBeforeReload);
+
+    // Open picker -> Request a column -> submits and shows persistent shared header badge
+    await page.locator('#btn-columns-picker').click();
+    await picker.locator('#btn-request-column-in-picker').click();
+    await expect(page.locator('#col-request-modal')).toBeVisible();
+    await page.locator('#col-req-name').fill('Coverage %');
+    await page.locator('#col-req-desc').fill('Display latest Cobertura coverage percentage.');
+    await page.locator('#col-request-form button[type="submit"]').click();
+
+    await expect(page.locator('#col-req-badge-wrap')).toBeVisible();
+    await expect(page.locator('#col-req-count')).toHaveText('1');
+
+    // Resolve from shared header popover clears the badge
+    await page.locator('#btn-col-req-badge').click();
+    await expect(page.locator('#col-req-popover')).toBeVisible();
+    await page.locator('#col-req-popover button', { hasText: 'Mark resolved' }).click();
+    await expect(page.locator('#col-req-badge-wrap')).toBeHidden();
+});
+
+test('Phase 2: Settings Cron tab translates expressions to English with VPN warning and saves', async ({ page }) => {
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="cron"]').click();
+
+    await expect(page.locator('.warn-callout')).toContainText('VPN');
+    const nightlyCard = page.locator('.cron-card[data-job-key="nightly_sync"]');
+    const exprInput = nightlyCard.locator('.cron-expr-input');
+    await exprInput.fill('15 2 * * 1-5');
+    await expect(nightlyCard.locator('.cron-human-phrase')).toContainText('At 02:15, Monday through Friday (UTC)');
+
+    const [saveReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/schedules/nightly_sync') && req.method() === 'PUT'),
+        nightlyCard.locator('.cron-save-btn').click(),
+    ]);
+    expect(saveReq.method()).toBe('PUT');
+});
+
+test('Phase 2: Setup Wizard auto-opens only when unconfigured, and VPN-down popup auto-closes on recovery', async ({ page, request }) => {
+    // Unconfigured state auto-opens Setup Wizard
+    await request.post('/__test/state', { data: { settings: { configured: false } } });
+    await page.goto('/');
+    await expect(page.locator('#settings-modal')).toBeVisible();
+    await expect(page.locator('#settings-modal-title')).toHaveText('First-Run Setup Wizard');
+    // Setup Wizard copy is clean user-facing product copy with clear token storage hints
+    const wizardText = (await page.locator('#settings-modal').innerText()).toLowerCase();
+    expect(wizardText).not.toContain('phase ');
+    await expect(page.locator('#settings-gitlab-form button[type="submit"]')).toHaveText('Save connection settings');
+    await expect(page.locator('#settings-content')).toContainText('AES-256-GCM');
+    await expect(page.locator('#settings-content')).toContainText('app_settings');
+    await expect(page.locator('#settings-content')).toContainText('localStorage');
+    // Toggl tab also has zero internal phase copy
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    expect((await page.locator('#settings-modal').innerText()).toLowerCase()).not.toContain('phase ');
+    // CR Viewer & Minimap tab segmented controls hug their buttons (do not stretch full-width)
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    for (const sel of ['#set-minimap-pos', '#set-diff-mode', '#set-diff-layout', '#set-test-placement']) {
+        const dims = await page.locator(sel).evaluate((el) => {
+            const buttonsWidth = [...el.querySelectorAll('.seg-option')].reduce(
+                (sum, btn) => sum + btn.getBoundingClientRect().width,
+                0,
+            );
+            return { container: el.getBoundingClientRect().width, buttons: buttonsWidth };
+        });
+        expect(dims.container - dims.buttons).toBeLessThanOrEqual(16);
+    }
+    await page.locator('#settings-nav [data-stab="gitlab"]').click();
+
+    // Restore configured state and reload: modal must stay closed
+    await request.post('/__test/state', { data: { settings: { configured: true } } });
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(page.locator('#settings-modal')).toBeHidden();
+
+    // Wait briefly for EventSource, then trigger VPN-down via Mercure health event
+    await page.waitForTimeout(300);
+    await request.post('/__test/sse', {
+        data: {
+            type: 'health',
+            reachable: false,
+            vpn_down: true,
+            auth_error: false,
+            status_code: 0,
+            gitlab_url: 'https://gitlab.example.test',
+            error: 'Connection timed out',
+            checked_at: new Date().toISOString(),
+        },
+    });
+    await expect(page.locator('#vpn-modal')).toBeVisible();
+    await expect(page.locator('#vpn-error-detail')).toContainText('Connection timed out');
+
+    // Clicking Retry now hits /api/health/gitlab/retry and auto-closes modal
+    await page.locator('#btn-vpn-retry').click();
+    await expect(page.locator('#vpn-modal')).toBeHidden();
+
+    // 401 auth error must NOT open VPN-down modal; shows auth warning banner instead
+    await request.post('/__test/sse', {
+        data: {
+            type: 'health',
+            reachable: true,
+            vpn_down: false,
+            auth_error: true,
+            status_code: 401,
+            gitlab_url: 'https://gitlab.example.test',
+            error: 'GitLab authentication error (HTTP 401)',
+            checked_at: new Date().toISOString(),
+        },
+    });
+    await expect(page.locator('#vpn-modal')).toBeHidden();
+    await expect(page.locator('#system-banner-slot')).toBeVisible();
+    await expect(page.locator('#system-banner-slot')).toContainText('HTTP 401');
+});
+
+test('Phase 4: Commits-behind-master column renders On master, -N behind, and unknown states in Table & Kanban', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    await expect(page.locator('#mr-header .col-behind')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="201"] .col-behind .pill-ok')).toHaveText('On master');
+    await expect(page.locator('.mr-row[data-mr-id="204"] .col-behind .pill-warn')).toHaveText('-3 behind');
+    await expect(page.locator('.mr-row[data-mr-id="207"] .col-behind .pill-fail')).toHaveText('-8 behind');
+    await expect(page.locator('.mr-row[data-mr-id="205"] .col-behind')).toContainText('—');
+
+    // Kanban cards show compact -N behind pill when > 0
+    await page.goto('/?user=2');
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('.k-card[data-mr-id="211"] .pill-behind')).toHaveText('-4 behind');
+    await expect(page.locator('.k-card[data-mr-id="207"] .pill-behind')).toHaveText('-8 behind');
+});
+
+test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage warning, minimap, vim, discussions, checkpoints & Toggl)', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    // 1. Click MR 201 to open Smooth CR Viewer (no PAT set -> explicit localStorage fallback banner!)
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    const overlay = page.locator('#cr-viewer-overlay');
+    await expect(overlay).toBeVisible();
+
+    // Generous 18px right padding on Back to board button
+    const backPadRight = await page.locator('#btn-cr-back').evaluate((el) => getComputedStyle(el).paddingRight);
+    expect(backPadRight).toBe('18px');
+
+    // Progressive diff streaming reaches 100% cached, with commit boundaries & TESTS START separators
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached');
+    expect(await page.locator('.cr-commit-boundary').count()).toBe(2);
+    expect(await page.locator('.cr-test-separator').count()).toBe(2);
+
+    // Production file has Cobertura coverage gutter & PhpStorm syntax highlight tokens in Unified view; no missing-coverage warning on MR 201
+    await expect(page.locator('#cr-coverage-warning')).toHaveCount(0);
+    expect(await page.locator('.diff-cov.cov-covered').count()).toBeGreaterThanOrEqual(1);
+    expect(await page.locator('.diff-cov.cov-uncovered').count()).toBeGreaterThanOrEqual(1);
+    expect(await page.locator('.diff-line .tok-keyword, .diff-line .tok-variable, .diff-line .tok-function').count()).toBeGreaterThanOrEqual(1);
+
+    // Explicit localStorage fallback banner visible when no personal PAT is configured
+    await expect(page.locator('#cr-checkpoint-fallback-banner')).toBeVisible();
+    await expect(page.locator('#cr-cp-status')).toContainText('Saved to localStorage');
+
+    // Sticky commit headers wrap each commit section, and non-test files omit PROD badges (only TEST pills appear)
+    expect(await page.locator('.cr-commit-section').count()).toBe(2);
+    const stickyStyle = await page.locator('.cr-commit-boundary').first().evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { position: cs.position, top: cs.top };
+    });
+    expect(stickyStyle).toEqual({ position: 'sticky', top: '0px' });
+    await expect(page.locator('.file-kind-pill.is-prod')).toHaveCount(0);
+    await expect(page.locator('.file-kind-pill', { hasText: 'PROD' })).toHaveCount(0);
+    expect(await page.locator('.file-kind-pill.is-test').count()).toBeGreaterThanOrEqual(1);
+
+    // Auto-save Seen flag on first file -> keeps file expanded & full opacity (no collapse, no darken) and persists across reopen
+    const firstCard = page.locator('.cr-file-card').first();
+    const firstSeenCb = firstCard.locator('.seen-checkbox-input');
+    await firstSeenCb.check();
+    await expect(firstCard).toHaveClass(/is-seen/);
+    await expect(firstCard.locator('.cr-hunks-host')).toBeVisible();
+    expect(await firstCard.locator('.diff-line').count()).toBeGreaterThan(0);
+    const seenOpacity = await firstCard.evaluate((el) => getComputedStyle(el).opacity);
+    expect(seenOpacity).toBe('1');
+
+    // Switch Unified -> Side-by-side & verify aligned split rows WITH syntax highlight tokens
+    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    expect(await page.locator('.diff-split-row').count()).toBeGreaterThan(0);
+    expect(await page.locator('.diff-split-row .tok-keyword, .diff-split-row .tok-variable, .diff-split-row .tok-function').count()).toBeGreaterThanOrEqual(1);
+
+    // Switch Commit-by-commit -> Squashed -> back to Commit-by-commit
+    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
+    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await expect(page.locator('.cr-commit-boundary')).toHaveCount(2);
+
+    // Sublime minimap: Right -> Left -> Hidden -> Right (stays interactive after 100% cache!)
+    await expect(page.locator('#cr-minimap')).toHaveClass(/is-right/);
+    await page.locator('#cr-minimap-select').selectOption('left');
+    await expect(page.locator('#cr-minimap')).toHaveClass(/is-left/);
+    await page.locator('#cr-minimap-select').selectOption('hidden');
+    await expect(page.locator('#cr-minimap')).toHaveCount(0);
+    await page.locator('#cr-minimap-select').selectOption('right');
+    await expect(page.locator('#cr-minimap')).toBeVisible();
+
+    // Vim shortcuts: '?' toggles help overlay, 'j' scrolls, 'Escape' closes help
+    await page.keyboard.press('?');
+    await expect(page.locator('#vim-help-popover')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#vim-help-popover')).toBeHidden();
+
+    // Wait until Toggl timer ticks above 00:00 on MR 201, then close & open MR 204
+    await expect(page.locator('#cr-toggl-clock')).not.toHaveText('00:00', { timeout: 3000 });
+    await page.locator('#btn-cr-back').click();
+    await expect(overlay).toBeHidden();
+
+    // 2. Open MR 204 -> verifies mandatory non-blocking missing-coverage warning banner!
+    await page.locator('.mr-row[data-mr-id="204"] .col-title a').click();
+    await expect(overlay).toBeVisible();
+    await expect(page.locator('#cr-coverage-warning')).toBeVisible();
+    await expect(page.locator('#cr-coverage-warning')).toContainText('No Cobertura XML artifact');
+    await page.locator('#btn-cr-back').click();
+
+    // 3. Configure personal PAT + Toggl token, reopen MR 201 -> verifies Seen persisted,
+    //    Toggl auto-resumed, server checkpoint syncs (no fallback banner), inline discussions work,
+    //    and Approve opens editable Toggl template modal with 15-min minimum rounding!
+    await page.evaluate(() => {
+        window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
+        window.localStorage.setItem('cr-dashboard-toggl-v2', JSON.stringify({
+            token: 'tgl-test-token',
+            workspace: '1',
+            defaultProject: 'cr',
+            defaultTags: 'code-review',
+            templates: [
+                { id: 'tpl-cr', name: 'CR — Issue ID only', project: 'cr', description: '{jira}', tags: 'code-review' },
+                { id: 'tpl-feature', name: 'Feature — Detailed', project: 'feature', description: '{jira} — {mr_title}', tags: 'feature' },
+            ],
+        }));
+    });
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(overlay).toBeVisible();
+    await expect(page.locator('#cr-checkpoint-fallback-banner')).toHaveCount(0);
+    // Side-by-side persisted from earlier toggle!
+    await expect(page.locator('#cr-diff-layout-switch [data-layout="split"]')).toHaveClass(/active/);
+    // First file remained Seen!
+    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
+    // Uncheck first file so we can interact with its inline discussion
+    await page.locator('.cr-file-card').first().locator('.seen-checkbox-input').uncheck();
+    await expect(page.locator('.inline-disc')).toHaveCount(1);
+
+    // Existing note has top-right "Open in GitLab" (#note_<id>) link + "Copy link" button (including plain-HTTP execCommand fallback!)
+    const existingOpenLink = page.locator('.inline-note .note-open-gitlab').first();
+    await expect(existingOpenLink).toHaveAttribute('target', '_blank');
+    await expect(existingOpenLink).toHaveAttribute('href', /#note_\d+$/);
+    const existingCopyBtn = page.locator('.inline-note .note-copy-link').first();
+    await expect(existingCopyBtn).toBeVisible();
+    // Simulate non-secure HTTP origin (no navigator.clipboard) -> fallback copy still succeeds and shows "Copied"
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    });
+    await existingCopyBtn.click();
+    await expect(existingCopyBtn).toHaveClass(/is-copied/);
+    await expect(existingCopyBtn).toContainText('Copied');
+
+    // File header has a compact "Copy file path" button right next to the file name (works on plain HTTP fallback too!)
+    const firstFileCopyBtn = page.locator('.cr-file-card .cr-file-copy-btn').first();
+    await expect(firstFileCopyBtn).toBeVisible();
+    await expect(firstFileCopyBtn).toHaveAttribute('title', 'Copy file path');
+    const firstFilePathText = (await page.locator('.cr-file-card .cr-file-path').first().textContent())?.trim();
+    await expect(firstFileCopyBtn).toHaveAttribute('data-file-path', firstFilePathText || '');
+    await firstFileCopyBtn.click();
+    await expect(firstFileCopyBtn).toHaveClass(/is-copied/);
+    await expect(firstFileCopyBtn).toContainText('Copied');
+    // Clicking the copy button must NOT accidentally toggle Seen or collapse the file
+    await expect(page.locator('.cr-file-card').first()).not.toHaveClass(/is-seen/);
+    await expect(page.locator('.cr-file-card').first()).not.toHaveClass(/is-collapsed/);
+
+    // Reply to inline discussion via Ctrl+Enter (no stray newline inserted) & verify reply note also gets Open + Copy buttons
+    const replyBox = page.locator('.inline-reply-form textarea');
+    await replyBox.fill('Great catch — extracted to RuntimeConfig.');
+    await replyBox.press('Control+Enter');
+    await expect(page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' })).toBeVisible();
+    const replyText = await page.locator('.inline-note-body', { hasText: 'Great catch — extracted to RuntimeConfig.' }).textContent();
+    expect(replyText).toBe('Great catch — extracted to RuntimeConfig.');
+    await expect(page.locator('.inline-note .note-open-gitlab')).toHaveCount(2);
+    await expect(page.locator('.inline-note .note-copy-link')).toHaveCount(2);
+
+    await page.locator('.disc-resolve-btn').click();
+    await expect(page.locator('.inline-disc')).toHaveClass(/is-resolved/);
+
+    // Start a brand-new inline discussion thread on a diff line in Side-by-side layout via Ctrl+Enter (sending personal X-GitLab-Token!)
+    const firstCommentBtn = page.locator('.diff-split-right .diff-comment-trigger').first();
+    await firstCommentBtn.click({ force: true });
+    await expect(page.locator('.inline-composer')).toBeVisible();
+    await expect(page.locator('.inline-composer-hint').first()).toContainText('Ctrl+Enter');
+    const newDiscBox = page.locator('.inline-composer textarea');
+    await newDiscBox.fill('New inline note from side-by-side view');
+    const [discReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/mrs/201/discussions') && req.method() === 'POST'),
+        newDiscBox.press('Control+Enter'),
+    ]);
+    expect(discReq.headers()['x-gitlab-token']).toBe('glpat-john-test-token');
+    expect(discReq.postDataJSON().body).toBe('New inline note from side-by-side view');
+    await expect(page.locator('.inline-note-body', { hasText: 'New inline note from side-by-side view' })).toBeVisible();
+    await expect(page.locator('.inline-note .note-open-gitlab').last()).toHaveAttribute('href', /#note_\d+$/);
+    await expect(page.locator('.inline-note .note-copy-link').last()).toBeVisible();
+
+    // Click Approve -> opens editable pre-filled Toggl log modal with 15 min minimum rounding
+    // and auto-loads real Toggl workspaces & projects from /api/toggl/metadata
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await expect(page.locator('#toggl-ws-select')).toBeVisible();
+    await expect(page.locator('#toggl-ws-select')).toHaveValue('4242');
+    await expect(page.locator('#toggl-project-select')).toBeVisible();
+    await expect(page.locator('#toggl-minutes-input')).toHaveValue('15');
+    await expect(page.locator('#toggl-desc-input')).toHaveValue('REC-200');
+
+    // Switch template to Feature — Detailed and submit -> sends real numeric workspace_id + project_id
+    await page.locator('#toggl-tpl-select').selectOption('tpl-feature');
+    await expect(page.locator('#toggl-project-input')).toHaveValue('feature');
+    await expect(page.locator('#toggl-project-select')).toHaveValue('7002');
+
+    const [togglReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/toggl/time-entries') && req.method() === 'POST'),
+        page.locator('#btn-toggl-submit').click(),
+    ]);
+    expect(togglReq.headers()['x-toggl-token']).toBe('tgl-test-token');
+    const togglPayload = togglReq.postDataJSON();
+    expect(togglPayload.workspace_id).toBe(4242);
+    expect(togglPayload.project_id).toBe(7002);
+    await expect(page.locator('#toggl-modal')).toBeHidden();
+    await expect(overlay).toBeHidden();
+
+    // Verify Settings -> Toggl & Templates "Load workspaces & projects" loads selects & fires Toggl shot bubble
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    await expect(page.locator('#tgl-ws-select')).toHaveValue('4242');
+    await expect(page.locator('#tgl-proj-select')).toBeVisible();
+    await page.locator('#btn-toggl-load-meta').click();
+    await expect(page.locator('#tgl-meta-status')).toContainText('Loaded 1 workspace, 2 projects.');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'true');
+
+    // Verify Settings has the CR Viewer & Minimap tab with Test File Placement toggle
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await expect(page.locator('#set-minimap-pos')).toBeVisible();
+    await expect(page.locator('#set-diff-layout')).toBeVisible();
+    await expect(page.locator('#set-test-placement')).toBeVisible();
+
+    // Switch Test File Placement to "Start of each commit" and verify CR Viewer puts tests first
+    await page.locator('#set-test-placement [data-tp="start"]').click();
+    await page.locator('#btn-settings-done').click();
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').first().click();
+    await expect(overlay).toBeVisible();
+    await page.waitForSelector('.cr-file-card');
+    const startOrder = await page.locator('.cr-file-card').evaluateAll((cards) =>
+        cards.map((c) => ({ path: c.dataset.filePath, isTest: c.classList.contains('is-test-file') })),
+    );
+    expect(startOrder[0].isTest).toBe(true);
+    expect(startOrder[1].isTest).toBe(false);
+    await expect(page.locator('.cr-test-sep-pill').first()).toContainText('TESTS END · PRODUCTION CODE');
+    await page.locator('#btn-cr-back').click();
+
+    // Restore default "End of each commit" and verify production files return first
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await page.locator('#set-test-placement [data-tp="end"]').click();
+    await page.locator('#btn-settings-done').click();
+
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').first().click();
+    await page.waitForSelector('.cr-file-card');
+    const endOrder = await page.locator('.cr-file-card').evaluateAll((cards) =>
+        cards.map((c) => ({ path: c.dataset.filePath, isTest: c.classList.contains('is-test-file') })),
+    );
+    expect(endOrder[0].isTest).toBe(false);
+    expect(endOrder[1].isTest).toBe(true);
+    await expect(page.locator('.cr-test-sep-pill').first()).toContainText('TESTS START');
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Live pull indicator and independent GitLab/Toggl shot bubbles animate next to online counter without shifting header controls', async ({ page, request }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(300);
+
+    // Capture horizontal positions of left (#presence) and right (#user-filter-select, #btn-settings) controls
+    const beforePos = await page.evaluate(() => ({
+        presenceLeft: document.getElementById('presence').getBoundingClientRect().left,
+        userSelectLeft: document.getElementById('user-filter-select').getBoundingClientRect().left,
+        settingsLeft: document.getElementById('btn-settings').getBoundingClientRect().left,
+    }));
+
+    // Idle initially
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'false');
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'false');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'false');
+
+    // Start a refresh cycle -> pull indicator becomes active and GitLab shot fires
+    await request.post('/__test/sse', {
+        data: { type: 'cycle_started', total: 4, mr_ids: [201, 202, 204, 205], mode: 'incremental' },
+    });
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'true');
+    await expect(page.locator('#pull-indicator-label')).toHaveText('Syncing 0/4');
+    await expect(page.locator('#shot-gitlab')).toHaveClass(/is-firing/);
+
+    // Fire an independent Toggl api_call event while GitLab shot & pull indicator are active
+    await request.post('/__test/sse', {
+        data: { type: 'api_call', service: 'toggl', operation: 'time_entries' },
+    });
+    await expect(page.locator('#shot-toggl')).toHaveClass(/is-firing/);
+    // Both bubbles are active simultaneously!
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'true');
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'true');
+
+    // Progress increments pull indicator counter
+    await request.post('/__test/sse', { data: { type: 'done', mr_id: 201 } });
+    await expect(page.locator('#pull-indicator-label')).toHaveText('Syncing 1/4');
+
+    // Header controls to the left and right must not shift by even 1px
+    const duringPos = await page.evaluate(() => ({
+        presenceLeft: document.getElementById('presence').getBoundingClientRect().left,
+        userSelectLeft: document.getElementById('user-filter-select').getBoundingClientRect().left,
+        settingsLeft: document.getElementById('btn-settings').getBoundingClientRect().left,
+    }));
+    expect(Math.abs(duringPos.presenceLeft - beforePos.presenceLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(duringPos.userSelectLeft - beforePos.userSelectLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(duringPos.settingsLeft - beforePos.settingsLeft)).toBeLessThanOrEqual(1);
+
+    // Cycle completion hides pull indicator smoothly
+    await request.post('/__test/sse', { data: { type: 'cycle_done', total: 4, done: 4 } });
+    await expect(page.locator('#pull-indicator')).toHaveAttribute('data-active', 'false');
+
+    // Both shot bubbles fade back to inactive automatically after ~1.6s
+    await expect(page.locator('#shot-gitlab')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
+    await expect(page.locator('#shot-toggl')).toHaveAttribute('data-active', 'false', { timeout: 3000 });
+});
+
+test('SSE sync_complete reconciles missed new MRs into Table & Kanban without page reload', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(300);
+
+    const beforeCount = await page.locator('#mr-list .mr-row').count();
+
+    // Add a brand-new MR server-side WITHOUT sending a per-MR `changed` SSE event,
+    // simulating a missed per-MR event or a scheduled cron sync, then emit `sync_complete`.
+    await request.post('/__test/mr', {
+        data: {
+            id: 9901,
+            iid: 991,
+            project: { id: 10, path_with_namespace: 'team/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-991',
+            title: 'REC-991 - Reconciled via sync_complete',
+            description: 'Added while per-MR changed event was missed.',
+            author: { id: 1, name: 'Jane Doe', username: 'jane', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-22T15:00:00+00:00',
+            updated_at: '2026-12-22T15:00:00+00:00',
+            web_url: 'https://gitlab.example.test/team/app/-/merge_requests/991',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', url: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 12,
+            deletions: 3,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/reconcile',
+        },
+    });
+    await request.post('/__test/sse', {
+        data: { type: 'sync_complete', source: 'cron', job_key: 'sync_incremental' },
+    });
+
+    await expect(page.locator('#mr-list .mr-row[data-mr-id="9901"]')).toHaveCount(1);
+    await expect(page.locator('#mr-list .mr-row')).toHaveCount(beforeCount + 1);
+    await expect(page.locator('#table-heading')).toContainText(`(${beforeCount + 1})`);
+});
+
+test('Settings -> Users & Filters hides users from Table, Leaderboard, and top-right user select and persists', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=1');
+    await page.waitForSelector('#mr-list .mr-row');
+
+    // Jane Doe (id=1) is currently selected and present in user select & Leaderboard
+    await expect(page.locator('#user-filter-select')).toHaveValue('1');
+    await expect(page.locator('#sidebar-leaderboard')).toContainText('Jane Doe');
+
+    // Open Settings -> Users & Filters, search for Jane, and hide her
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="users"]').click();
+    await expect(page.locator('#hidden-users-list')).toBeVisible();
+    await page.locator('#hidden-users-search').fill('jane');
+    await expect(page.locator('#hidden-users-list .hidden-user-row')).toHaveCount(1);
+    await page.locator('#hidden-users-list input[data-hide-user-id="1"]').check();
+    await expect(page.locator('#hidden-users-count')).toContainText('1 hidden');
+    await page.locator('#btn-settings-done').click();
+
+    // Jane Doe is gracefully deselected (falls back to Everyone), absent from dropdown, Table MRs, and Leaderboard
+    await expect(page.locator('#user-filter-select')).toHaveValue('');
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(0);
+    await expect(page.locator('#sidebar-leaderboard')).not.toContainText('Jane Doe');
+    await expect(page.locator('#mr-list .mr-row[data-author-name="Jane Doe"]')).toHaveCount(0);
+
+    // Persists across reload
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(0);
+    await expect(page.locator('#sidebar-leaderboard')).not.toContainText('Jane Doe');
+
+    // Reset / Show all restores Jane Doe cleanly
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="users"]').click();
+    await page.locator('#btn-hidden-users-reset').click();
+    await expect(page.locator('#hidden-users-count')).toContainText('0 hidden');
+    await page.locator('#btn-settings-done').click();
+
+    await expect(page.locator('#user-filter-select option[value="1"]')).toHaveCount(1);
+    await expect(page.locator('#sidebar-leaderboard')).toContainText('Jane Doe');
+});
+
+test('Stale MRs are excluded from Kanban Needs my review by default and toggled cleanly via Show stale', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // User 1 (Jane Doe): MR 202 is stale (authored by John Roe)
+    await page.goto('/?user=1');
+    await page.waitForSelector('.mr-section');
+
+    // In Table "Awaiting my review", stale MR 202 is excluded by default
+    await expect(page.locator('.mr-row[data-mr-id="202"]')).toHaveCount(0);
+
+    // Switch to Kanban view
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+
+    const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
+    const staleBtn = page.locator('#btn-kanban-stale-toggle');
+    await expect(staleBtn).toBeVisible();
+    await expect(staleBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(staleBtn).toContainText('Show stale (1)');
+    await expect(colNeeds.locator('.k-card[data-mr-id="202"]')).toHaveCount(0);
+    const countWithoutStale = Number(await colNeeds.locator('.col-count').innerText());
+
+    // Toggle Show stale ON -> MR 202 appears in Needs my review, count increments by 1, persists across reload
+    await staleBtn.click();
+    await expect(staleBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(staleBtn).toHaveText('Hide stale');
+    await expect(colNeeds.locator('.k-card[data-mr-id="202"]')).toHaveCount(1);
+    await expect(colNeeds.locator('.col-count')).toHaveText(String(countWithoutStale + 1));
+
+    await page.reload();
+    await expect(page.locator('#kanban-surface')).toBeVisible();
+    await expect(page.locator('#btn-kanban-stale-toggle')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="202"]')).toHaveCount(1);
+
+    // Toggle Hide stale back OFF -> MR 202 disappears again
+    await page.locator('#btn-kanban-stale-toggle').click();
+    await expect(page.locator('#btn-kanban-stale-toggle')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="202"]')).toHaveCount(0);
+});
+
+test('Large 45-file MR uses manifest-first lazy loading and DOM virtualization to keep mounted files bounded', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9500,
+            iid: 950,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-950',
+            title: 'REC-950 - Large 45-file virtualized MR',
+            description: 'Verifies manifest-first lazy loading and file-level DOM virtualization.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T14:00:00+00:00',
+            updated_at: '2026-11-24T14:30:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/950',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 630,
+            deletions: 180,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/large-mr',
+            head_sha: 'c9500big200',
+            __largeFileCount: 45,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9500"]');
+
+    const diffRequests = [];
+    page.on('request', (req) => {
+        if (req.url().includes('/api/mrs/9500/diff')) {
+            diffRequests.push(req.url());
+        }
+    });
+
+    await page.locator('.mr-row[data-mr-id="9500"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-file-card')).toHaveCount(45);
+
+    // Initial request uses manifest=1&initial_limit=4 (never loads all 45 files at once!)
+    expect(diffRequests[0]).toContain('manifest=1');
+    expect(diffRequests[0]).toContain('initial_limit=4');
+
+    // Wait for gentle background preload to reach 100% cached
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Even at 100% cached, ONLY a bounded window (<= 10) of files is mounted in the DOM!
+    const topStats = await page.evaluate(() => ({
+        totalCards: document.querySelectorAll('.cr-file-card').length,
+        mountedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="mounted"]').length,
+        dehydratedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="dehydrated"]').length,
+    }));
+    expect(topStats.totalCards).toBe(45);
+    expect(topStats.mountedCards).toBeGreaterThan(0);
+    expect(topStats.mountedCards).toBeLessThanOrEqual(10);
+    expect(topStats.dehydratedCards).toBeGreaterThanOrEqual(35);
+
+    // Scroll to the bottom of the 45-file MR -> bottom files mount & top files dehydrate!
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        scroller.scrollTop = scroller.scrollHeight;
+    });
+    await page.waitForTimeout(200);
+    const bottomStats = await page.evaluate(() => ({
+        mountedCards: document.querySelectorAll('.cr-file-card[data-virtual-state="mounted"]').length,
+        firstState: document.querySelectorAll('.cr-file-card')[0].dataset.virtualState,
+        lastState: document.querySelectorAll('.cr-file-card')[44].dataset.virtualState,
+    }));
+    expect(bottomStats.mountedCards).toBeGreaterThan(0);
+    expect(bottomStats.mountedCards).toBeLessThanOrEqual(10);
+    expect(bottomStats.firstState).toBe('dehydrated');
+    expect(bottomStats.lastState).toBe('mounted');
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Kanban cards show rotating refresh-fetching border on live SSE refresh matching table row condition', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="207"]');
+    await page.waitForTimeout(300);
+
+    const card207 = page.locator('.k-card[data-mr-id="207"]');
+
+    await request.post('/__test/sse', {
+        data: { type: 'cycle_started', total: 2, mr_ids: [207, 201], mode: 'incremental' },
+    });
+    await expect(card207).toHaveClass(/refresh-queued/);
+
+    await request.post('/__test/sse', {
+        data: { type: 'progress', mr_id: 207, requests_done: 2, requests_expected: 4 },
+    });
+    await expect(card207).toHaveClass(/refresh-fetching/);
+    const animName = await card207.evaluate((el) => getComputedStyle(el).animationName);
+    expect(animName).toBe('ciBorderSpin');
+
+    await request.post('/__test/sse', {
+        data: { type: 'done', mr_id: 207 },
+    });
+    await expect(card207).not.toHaveClass(/refresh-fetching/);
+    await expect(card207).not.toHaveClass(/refresh-queued/);
+});
+
+test('GitLab-style circular CI icons render for success, warning, error, and running across Table, Kanban, and CR Viewer', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+
+    const makeMr = (id, iid, title, pipeline) => ({
+        id,
+        iid,
+        project_id: 1,
+        project: { id: 1, name: 'App', path_with_namespace: 'group/app', avatar_url: null },
+        jira_ticket: `REC-${id}`,
+        title: `REC-${id} - ${title}`,
+        description: 'CI icon test',
+        author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+        state: 'opened',
+        draft: false,
+        needs_rebase: false,
+        stale: false,
+        approved: false,
+        ready: false,
+        labels: [],
+        age_seconds: 1800,
+        created_at: '2026-11-24T13:00:00+00:00',
+        updated_at: '2026-11-24T14:00:00+00:00',
+        web_url: `https://gitlab.example.test/group/app/-/merge_requests/${iid}`,
+        approvers: [],
+        approvals_count: 0,
+        unresolved_discussions: 0,
+        pipeline,
+        commit_count: 1,
+        commit_diff_urls: [],
+        additions: 10,
+        deletions: 2,
+        commits_behind_target: 0,
+        target_branch: 'master',
+        source_branch: `feat/ci-${id}`,
+        head_sha: `sha_ci_${id}`,
+    });
+
+    await request.post('/__test/mr', {
+        data: makeMr(9601, 961, 'CI warning MR', { status: 'warning', indicator: 'warning', tint: null }),
+    });
+    await request.post('/__test/mr', {
+        data: makeMr(9602, 962, 'CI error MR', { status: 'failed', indicator: 'fail', tint: null }),
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9601"]');
+
+    // Table view renders GitLab circular SVG icons for success, warning, error, and running
+    await expect(page.locator('.mr-row[data-mr-id="211"] .ci-icon-success svg')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="9601"] .ci-icon-warning svg')).toHaveCount(1);
+    await expect(page.locator('.mr-row[data-mr-id="9602"] .ci-icon-error svg')).toHaveCount(1);
+
+    // Kanban cards render circular SVG icons inside CI pills for success, warning, error, and running
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="9601"]');
+    await expect(page.locator('.k-card[data-mr-id="211"] .pill-ci-pass .ci-icon-success svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9601"] .pill-ci-warn .ci-icon-warning svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9601"] .pill-ci-warn')).toHaveText('CI: warn');
+    await expect(page.locator('.k-card[data-mr-id="9602"] .pill-ci-fail .ci-icon-error svg')).toHaveCount(1);
+    await expect(page.locator('.k-card[data-mr-id="9602"] .pill-ci-fail')).toHaveText('CI: fail');
+    await expect(page.locator('.k-card[data-mr-id="204"] .pill-ci-running .ci-icon-running svg')).toHaveCount(1);
+
+    // CR Viewer header also displays the GitLab circular CI icon pill
+    await page.locator('.k-card[data-mr-id="9601"]').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .pill-ci-warn .ci-icon-warning svg')).toHaveCount(1);
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true } });
 });

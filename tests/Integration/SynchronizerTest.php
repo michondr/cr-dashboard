@@ -16,8 +16,8 @@ use App\Review\Infrastructure\Persistence\DbalPipelineRepository;
 use App\Review\Infrastructure\Persistence\DbalProjectRepository;
 use App\Review\Infrastructure\Persistence\DbalUserRepository;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use App\Tests\Support\FakeGitLabClient;
 use App\Tests\Support\TestAppConfig;
@@ -26,11 +26,7 @@ use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\TestCase;
 
 use function array_merge;
-use function is_file;
 use function strtotime;
-use function sys_get_temp_dir;
-use function uniqid;
-use function unlink;
 
 final class SynchronizerTest extends TestCase
 {
@@ -41,9 +37,7 @@ final class SynchronizerTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->config = TestAppConfig::create(
-            sys_get_temp_dir() . '/cr-dashboard-sync-' . uniqid('', true) . '.sqlite',
-        );
+        $this->config = TestAppConfig::create();
         $this->client = new FakeGitLabClient();
         TestSchema::migrate($this->config);
         $this->connection = (new ConnectionFactory($this->config))->create();
@@ -100,7 +94,7 @@ final class SynchronizerTest extends TestCase
         $mrs = $this->rows('SELECT * FROM merge_requests');
         self::assertCount(1, $mrs);
         self::assertSame('opened', $mrs[0]['state']);
-        $createdAt = SqliteDateTime::fromStorage($mrs[0]['created_at']);
+        $createdAt = PortableTimestamp::fromStorage($mrs[0]['created_at']);
         self::assertSame((int) strtotime('2026-08-01T09:00:00+00:00'), $createdAt);
         self::assertSame(1, $this->rowCount('approvals'));
         self::assertSame(1, $this->rowCount('discussions'));
@@ -406,12 +400,12 @@ final class SynchronizerTest extends TestCase
         $this->synchronizer->full($now);
 
         self::assertSame(1, $this->rowCount('merge_requests'));
-        self::assertNull(SqliteRows::value($this->connection, "SELECT value FROM sync_state WHERE key = 'sync_lock'"));
+        self::assertNull(DbRows::value($this->connection, "SELECT value FROM sync_state WHERE key = 'sync_lock'"));
     }
 
     public function testProjectAllowlistRestrictsSyncedMrs(): void
     {
-        $config = TestAppConfig::create($this->config->databasePath, ['gitlabProjects' => ['group/proj']]);
+        $config = TestAppConfig::create($this->config->databaseUrl, ['gitlabProjects' => ['group/proj']]);
         $this->synchronizer = $this->createSynchronizer($config);
 
         $allowedMr = $this->mr(101, 'opened', '2026-08-01T09:00:00+00:00', null, 1);
@@ -531,24 +525,17 @@ final class SynchronizerTest extends TestCase
         self::assertSame(7, $this->value('SELECT mr_count FROM users WHERE id = 1'));
         self::assertSame(3, $this->value('SELECT mr_count FROM users WHERE id = 2'));
         self::assertSame(9, $this->value('SELECT mr_count FROM users WHERE id = 3'));
-        self::assertSame($now, SqliteDateTime::fromStorage($this->value('SELECT ranked_at FROM users WHERE id = 1')));
+        self::assertSame(
+            $now,
+            PortableTimestamp::fromStorage($this->value('SELECT ranked_at FROM users WHERE id = 1')),
+        );
         self::assertSame($now, $this->synchronizer->lastRank());
         self::assertSame(3, $this->client->authorMergeRequestCountCalls);
     }
 
     protected function tearDown(): void
     {
-        foreach (
-            [
-            $this->config->databasePath,
-            $this->config->databasePath . '-wal',
-            $this->config->databasePath . '-shm',
-            ] as $path
-        ) {
-            if (is_file($path)) {
-                unlink($path);
-            }
-        }
+        $this->connection->close();
     }
 
     private function createSynchronizer(AppConfig $config): Synchronizer
@@ -626,7 +613,7 @@ final class SynchronizerTest extends TestCase
 
     private function rowCount(string $table): int
     {
-        return (int) SqliteRows::value($this->connection, 'SELECT COUNT(*) FROM ' . $table);
+        return (int) DbRows::value($this->connection, 'SELECT COUNT(*) FROM ' . $table);
     }
 
     /**
@@ -636,7 +623,7 @@ final class SynchronizerTest extends TestCase
      */
     private function rows(string $sql, array $params = []): array
     {
-        return SqliteRows::list($this->connection, $sql, $params);
+        return DbRows::list($this->connection, $sql, $params);
     }
 
     /**
@@ -644,7 +631,7 @@ final class SynchronizerTest extends TestCase
      */
     private function value(string $sql, array $params = []): null|int|float|string
     {
-        return SqliteRows::value($this->connection, $sql, $params);
+        return DbRows::value($this->connection, $sql, $params);
     }
 
     /**

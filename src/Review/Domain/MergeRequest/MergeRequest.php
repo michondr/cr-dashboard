@@ -63,6 +63,18 @@ class MergeRequest
     #[ORM\Column(type: Types::JSON, options: ['default' => '[]'])]
     private array $labels = [];
 
+    #[ORM\Column(type: Types::STRING, length: 64, nullable: true)]
+    private null|string $headSha = null;
+
+    #[ORM\Column(type: Types::STRING, length: 255, nullable: true)]
+    private null|string $targetBranch = null;
+
+    #[ORM\Column(type: Types::STRING, length: 255, nullable: true)]
+    private null|string $sourceBranch = null;
+
+    #[ORM\Column(type: Types::INTEGER, nullable: true)]
+    private null|int $commitsBehindTarget = null;
+
     /**
      * @param list<string> $labels
      */
@@ -83,6 +95,10 @@ class MergeRequest
         string $mergeStatus = '',
         bool $hasConflicts = false,
         array $labels = [],
+        null|string $headSha = null,
+        null|string $targetBranch = null,
+        null|string $sourceBranch = null,
+        null|int $commitsBehindTarget = null,
     ) {
         $this->id = $id;
         $this->iid = $iid;
@@ -100,6 +116,10 @@ class MergeRequest
         $this->mergeStatus = $mergeStatus;
         $this->hasConflicts = $hasConflicts;
         $this->labels = $labels;
+        $this->headSha = $headSha;
+        $this->targetBranch = $targetBranch;
+        $this->sourceBranch = $sourceBranch;
+        $this->commitsBehindTarget = $commitsBehindTarget;
     }
 
     public function id(): int
@@ -181,5 +201,25 @@ class MergeRequest
     public function labels(): array
     {
         return $this->labels;
+    }
+
+    public function headSha(): null|string
+    {
+        return $this->headSha;
+    }
+
+    public function targetBranch(): null|string
+    {
+        return $this->targetBranch;
+    }
+
+    public function sourceBranch(): null|string
+    {
+        return $this->sourceBranch;
+    }
+
+    public function commitsBehindTarget(): null|int
+    {
+        return $this->commitsBehindTarget;
     }
 }

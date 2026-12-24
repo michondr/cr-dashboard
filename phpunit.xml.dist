@@ -21,6 +21,6 @@
     </source>
     <php>
         <env name="APP_ENV" value="test"/>
-        <env name="DATABASE_PATH" value="var/test.sqlite"/>
+        <env name="DATABASE_URL" value="postgresql://cr:cr@127.0.0.1:5432/cr_dashboard_test?serverVersion=17&amp;charset=utf8"/>
     </php>
 </phpunit>

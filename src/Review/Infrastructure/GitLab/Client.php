@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\GitLab;
 
 use App\Config\AppConfig;
+use App\Config\RuntimeConfig;
+use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
 use RuntimeException;
 
 use function count;
@@ -18,6 +20,7 @@ use function http_build_query;
 use function is_array;
 use function is_string;
 use function json_decode;
+use function json_encode;
 use function max;
 use function microtime;
 use function rawurlencode;
@@ -35,7 +38,10 @@ use function usleep;
  * last page via the `Link: rel="next"` header, and requests are throttled to
  * `GITLAB_RPS` (default 8/s).
  */
-final class Client implements GitLabClientInterface
+final class Client implements
+    GitLabClientInterface,
+    GitLabReviewActionClientInterface,
+    GitLabCredentialProbeInterface
 {
     /**
      * Seconds to wait for any single API request (connection + transfer).
@@ -45,8 +51,11 @@ final class Client implements GitLabClientInterface
 
     private float $lastRequestAt = 0.0;
 
-    public function __construct(private readonly AppConfig $config)
-    {
+    public function __construct(
+        private readonly AppConfig $config,
+        private readonly null|RuntimeConfig $runtimeConfig = null,
+        private readonly null|ApiCallActivityPublisher $activityPublisher = null,
+    ) {
     }
 
     /**
@@ -78,7 +87,10 @@ final class Client implements GitLabClientInterface
      */
     public function mergeRequest(int $projectId, int $iid): array
     {
-        return $this->getMap('projects/' . $projectId . '/merge_requests/' . $iid);
+        return $this->getMap(
+            'projects/' . $projectId . '/merge_requests/' . $iid,
+            ['include_diverged_commits_count' => 'true'],
+        );
     }
 
     /**
@@ -139,7 +151,7 @@ final class Client implements GitLabClientInterface
      */
     public function authorMergeRequestCount(int $authorId): int
     {
-        $path = 'groups/' . rawurlencode($this->config->gitlabGroup) . '/merge_requests';
+        $path = 'groups/' . rawurlencode($this->gitlabGroup()) . '/merge_requests';
         $probe = $this->requestUrl($this->buildUrl($path, [
             'author_id' => $authorId,
             'state' => 'all',
@@ -181,7 +193,7 @@ final class Client implements GitLabClientInterface
         $start = microtime(true);
 
         try {
-            $response = $this->execute($url);
+            $response = $this->execute($url, $this->gitlabToken(), 20);
         } catch (RuntimeException $e) {
             return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
         }
@@ -191,6 +203,247 @@ final class Client implements GitLabClientInterface
             'body' => $response['body'],
             'seconds' => microtime(true) - $start,
         ];
+    }
+
+    /**
+     * Probes an explicit GitLab URL + token without persisting credentials.
+     * Used by Settings connection tests and personal PAT verification.
+     *
+     * @param array<string, int|string> $query
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function probeWithCredentials(
+        string $baseUrl,
+        string $token,
+        string $path,
+        array $query = [],
+        int $timeoutSeconds = 5,
+    ): array {
+        $url = rtrim($baseUrl, '/') . '/api/v4/' . $path;
+        if ($query !== []) {
+            $url .= '?' . http_build_query($query);
+        }
+        $start = microtime(true);
+
+        try {
+            $response = $this->execute($url, $token, $timeoutSeconds);
+        } catch (RuntimeException $e) {
+            return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
+        }
+
+        return [
+            'status' => $response['status'],
+            'body' => $response['body'],
+            'seconds' => microtime(true) - $start,
+        ];
+    }
+
+    /**
+     * Resolves the owner of a personal GitLab PAT via `GET /api/v4/user`
+     * without persisting the token.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function verifyPersonalUser(string $personalToken): array
+    {
+        return $this->probeWithCredentials($this->gitlabUrl(), $personalToken, 'user', [], 10);
+    }
+
+    /**
+     * Approves a merge request using the caller's personal GitLab PAT.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+    {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/approve',
+            $personalToken,
+        );
+    }
+
+    /**
+     * Requests changes on a merge request using the caller's personal GitLab PAT:
+     * unapproves if previously approved (ignoring 404), then submits GitLab's
+     * `/request_changes` note quick-action.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function requestChangesMergeRequest(
+        int $projectId,
+        int $iid,
+        string $personalToken,
+        string $note = '',
+    ): array {
+        $unapprove = $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/unapprove',
+            $personalToken,
+        );
+        if (
+            $unapprove['status'] === 0
+            || $unapprove['status'] >= 500
+            || $unapprove['status'] === 401
+            || $unapprove['status'] === 403
+        ) {
+            return $unapprove;
+        }
+
+        $trimmed = trim($note);
+        $bodyText = $trimmed !== '' ? $trimmed . "\n/request_changes" : '/request_changes';
+
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/notes',
+            $personalToken,
+            ['body' => $bodyText],
+        );
+    }
+
+    public function fetchMergeRequestDiscussions(
+        int $projectId,
+        int $iid,
+        null|string $personalToken = null,
+    ): array {
+        $token = $personalToken !== null && trim($personalToken) !== ''
+            ? trim($personalToken)
+            : $this->gitlabToken();
+
+        return $this->probeWithCredentials(
+            $this->gitlabUrl(),
+            $token,
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions',
+            ['per_page' => 100],
+            15,
+        );
+    }
+
+    public function createInlineDiscussion(
+        int $projectId,
+        int $iid,
+        string $personalToken,
+        array $payload,
+    ): array {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions',
+            $personalToken,
+            $payload,
+        );
+    }
+
+    public function replyToDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        string $body,
+    ): array {
+        return $this->executePersonalWrite(
+            'POST',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId) . '/notes',
+            $personalToken,
+            ['body' => $body],
+        );
+    }
+
+    public function resolveDiscussion(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $personalToken,
+        bool $resolved,
+    ): array {
+        return $this->executePersonalWrite(
+            'PUT',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId),
+            $personalToken,
+            ['resolved' => $resolved],
+        );
+    }
+
+    /**
+     * @param non-empty-string $method
+     * @param null|array<string, mixed> $jsonBody
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    private function executePersonalWrite(
+        string $method,
+        string $path,
+        string $personalToken,
+        null|array $jsonBody = null,
+        int $timeoutSeconds = 15,
+    ): array {
+        $url = rtrim($this->gitlabUrl(), '/') . '/api/v4/' . $path;
+        $start = microtime(true);
+
+        try {
+            $response = $this->executeWithMethod($method, $url, $personalToken, $timeoutSeconds, $jsonBody);
+        } catch (RuntimeException $e) {
+            return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
+        }
+
+        return [
+            'status' => $response['status'],
+            'body' => $response['body'],
+            'seconds' => microtime(true) - $start,
+        ];
+    }
+
+    /**
+     * @param non-empty-string $method
+     * @param null|array<string, mixed> $jsonBody
+     *
+     * @return array{status: int, body: string, headers: list<string>}
+     */
+    private function executeWithMethod(
+        string $method,
+        string $url,
+        string $token,
+        int $timeoutSeconds,
+        null|array $jsonBody = null,
+    ): array {
+        $handle = curl_init($url);
+        if ($handle === false) {
+            throw GitLabException::transportError('Unable to initialize curl for GitLab request.');
+        }
+
+        $headers = [];
+        $requestHeaders = [
+            'PRIVATE-TOKEN: ' . $token,
+            'Accept: application/json',
+        ];
+        curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($handle, CURLOPT_CONNECTTIMEOUT, $timeoutSeconds);
+        curl_setopt($handle, CURLOPT_TIMEOUT, $timeoutSeconds);
+        curl_setopt($handle, CURLOPT_CUSTOMREQUEST, $method);
+
+        if ($jsonBody !== null) {
+            $encoded = json_encode($jsonBody);
+            $requestHeaders[] = 'Content-Type: application/json';
+            curl_setopt($handle, CURLOPT_POSTFIELDS, $encoded === false ? '{}' : $encoded);
+        }
+
+        curl_setopt($handle, CURLOPT_HTTPHEADER, $requestHeaders);
+        curl_setopt($handle, CURLOPT_HEADERFUNCTION, static function ($handle, string $header) use (&$headers): int {
+            $headers[] = $header;
+
+            return strlen($header);
+        });
+
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_GITLAB, $method);
+        $body = curl_exec($handle);
+        if (!is_string($body)) {
+            throw GitLabException::transportError('GitLab request failed: ' . curl_error($handle));
+        }
+        $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+
+        return ['status' => $status, 'body' => $body, 'headers' => $headers];
     }
 
     /**
@@ -243,7 +496,7 @@ final class Client implements GitLabClientInterface
      */
     private function buildUrl(string $path, array $query = []): string
     {
-        $url = rtrim($this->config->gitlabUrl, '/') . '/api/v4/' . $path;
+        $url = rtrim($this->gitlabUrl(), '/') . '/api/v4/' . $path;
         if ($query !== []) {
             $url .= '?' . http_build_query($query);
         }
@@ -257,41 +510,44 @@ final class Client implements GitLabClientInterface
     private function requestUrl(string $url): array
     {
         $this->throttle();
-        $response = $this->execute($url);
+        $response = $this->execute($url, $this->gitlabToken(), self::TIMEOUT_SECONDS);
 
         $status = $response['status'];
         if ($status < 200 || $status >= 300) {
-            throw new GitLabException(sprintf(
-                'GitLab API error %d for %s: %s',
+            throw GitLabException::httpError(
                 $status,
-                $url,
-                $this->clipBody($response['body']),
-            ));
+                sprintf(
+                    'GitLab API error %d for %s: %s',
+                    $status,
+                    $url,
+                    $this->clipBody($response['body']),
+                ),
+            );
         }
 
         return $response;
     }
 
     /**
-     * Runs a single curl request with the global timeout. Returns the status,
+     * Runs a single curl request with the given timeout. Returns the status,
      * body and headers even for non-2xx responses; only transport-level failures
      * (timeout, DNS, connection refused) throw.
      *
      * @return array{status: int, body: string, headers: list<string>}
      */
-    private function execute(string $url): array
+    private function execute(string $url, string $token, int $timeoutSeconds): array
     {
         $handle = curl_init($url);
         if ($handle === false) {
-            throw new RuntimeException('Unable to initialize curl for GitLab request.');
+            throw GitLabException::transportError('Unable to initialize curl for GitLab request.');
         }
 
         $headers = [];
         curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($handle, CURLOPT_CONNECTTIMEOUT, self::TIMEOUT_SECONDS);
-        curl_setopt($handle, CURLOPT_TIMEOUT, self::TIMEOUT_SECONDS);
+        curl_setopt($handle, CURLOPT_CONNECTTIMEOUT, $timeoutSeconds);
+        curl_setopt($handle, CURLOPT_TIMEOUT, $timeoutSeconds);
         curl_setopt($handle, CURLOPT_HTTPHEADER, [
-            'PRIVATE-TOKEN: ' . $this->config->gitlabToken,
+            'PRIVATE-TOKEN: ' . $token,
             'Accept: application/json',
         ]);
         curl_setopt($handle, CURLOPT_HEADERFUNCTION, static function ($handle, string $header) use (&$headers): int {
@@ -300,9 +556,10 @@ final class Client implements GitLabClientInterface
             return strlen($header);
         });
 
+        $this->activityPublisher?->recordCall(ApiCallActivityPublisher::SERVICE_GITLAB, 'GET');
         $body = curl_exec($handle);
         if (!is_string($body)) {
-            throw new RuntimeException('GitLab request failed: ' . curl_error($handle));
+            throw GitLabException::transportError('GitLab request failed: ' . curl_error($handle));
         }
         $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 
@@ -347,11 +604,31 @@ final class Client implements GitLabClientInterface
 
     private function throttle(): void
     {
-        $interval = 1.0 / max(0.1, $this->config->gitlabRps);
+        $interval = 1.0 / max(0.1, $this->gitlabRps());
         $elapsed = microtime(true) - $this->lastRequestAt;
         $sleepSeconds = $interval - $elapsed;
         if ($sleepSeconds > 0.0) {
             usleep((int) ($sleepSeconds * 1_000_000));
         }
+    }
+
+    private function gitlabUrl(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabUrl() : $this->config->gitlabUrl;
+    }
+
+    private function gitlabGroup(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabGroup() : $this->config->gitlabGroup;
+    }
+
+    private function gitlabToken(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabToken() : $this->config->gitlabToken;
+    }
+
+    private function gitlabRps(): float
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->gitlabRps() : $this->config->gitlabRps;
     }
 }

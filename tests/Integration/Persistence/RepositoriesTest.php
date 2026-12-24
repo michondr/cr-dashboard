@@ -14,6 +14,7 @@ use App\Review\Infrastructure\Persistence\DbalProjectRepository;
 use App\Review\Infrastructure\Persistence\DbalUserRepository;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
 use App\Tests\Support\TestAppConfig;
+use App\Tests\Support\TestSchema;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -24,8 +25,8 @@ use PHPUnit\Framework\TestCase;
 use function array_column;
 use function array_merge;
 use function dirname;
+use function is_bool;
 use function sys_get_temp_dir;
-use function uniqid;
 
 use const CASE_LOWER;
 
@@ -41,10 +42,9 @@ final class RepositoriesTest extends TestCase
 
     protected function setUp(): void
     {
-        $config = TestAppConfig::create(
-            sys_get_temp_dir() . '/cr-dashboard-repos-' . uniqid('', true) . '.sqlite',
-        );
+        $config = TestAppConfig::create();
         $this->connection = (new ConnectionFactory($config))->create();
+        TestSchema::reset($this->connection);
 
         $ormConfig = ORMSetup::createAttributeMetadataConfig([dirname(__DIR__, 3) . '/src/Review/Domain'], true);
         $ormConfig->setNamingStrategy(new UnderscoreNamingStrategy(CASE_LOWER));
@@ -177,7 +177,7 @@ final class RepositoriesTest extends TestCase
         self::assertSame(2, (int) $this->scalar('SELECT COUNT(*) FROM commits'));
 
         $repo->markAllNonCurrent(1);
-        self::assertSame(0, (int) $this->scalar('SELECT COUNT(*) FROM commits WHERE current = 1'));
+        self::assertSame(0, (int) $this->scalar('SELECT COUNT(*) FROM commits WHERE current = TRUE'));
 
         // Re-push of `def` refreshes the same row and flips it back current.
         $repo->upsert(1, 'def', [
@@ -189,7 +189,7 @@ final class RepositoriesTest extends TestCase
         self::assertSame(2, (int) $this->scalar('SELECT COUNT(*) FROM commits'));
         self::assertSame('second v2', $this->scalar('SELECT message FROM commits WHERE sha = \'def\''));
         self::assertSame(1, (int) $this->scalar('SELECT current FROM commits WHERE sha = \'def\''));
-        self::assertSame(1, (int) $this->scalar('SELECT COUNT(*) FROM commits WHERE current = 1'));
+        self::assertSame(1, (int) $this->scalar('SELECT COUNT(*) FROM commits WHERE current = TRUE'));
     }
 
     public function testPipelineUpsertsJobsAndTracksRunningPipelines(): void
@@ -279,9 +279,17 @@ final class RepositoriesTest extends TestCase
 
     private function scalar(string $sql): null|int|float|string
     {
-        $value = $this->connection->fetchOne($sql);
-        if ($value === false || $value === null) {
+        $row = $this->connection->fetchNumeric($sql);
+        if ($row === false) {
             return null;
+        }
+
+        $value = $row[0] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (is_bool($value)) {
+            return $value ? 1 : 0;
         }
 
         /** @var int|float|string $value */

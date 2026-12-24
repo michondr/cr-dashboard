@@ -92,7 +92,7 @@ final class PaginationTest extends TestCase
 
     public function testListAllFollowsLinkHeadersToCompletion(): void
     {
-        $config = TestAppConfig::create('/tmp/cr-dashboard-pagination.sqlite', [
+        $config = TestAppConfig::create(null, [
             'gitlabUrl' => 'http://127.0.0.1:' . self::$port,
             'gitlabGroup' => 'group',
         ]);

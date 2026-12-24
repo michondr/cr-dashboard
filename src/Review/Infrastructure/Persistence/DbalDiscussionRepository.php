@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Persistence;
 
 use App\Review\Domain\Discussion\DiscussionRepository;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 use Throwable;
 
 /**
@@ -30,8 +31,14 @@ final class DbalDiscussionRepository implements DiscussionRepository
                     [
                         $mrId,
                         $discussion['user_id'],
-                        SqliteDateTime::toStorage($discussion['created_at']),
-                        $discussion['resolved'] ? 1 : 0,
+                        PortableTimestamp::toStorage($discussion['created_at']),
+                        $discussion['resolved'],
+                    ],
+                    [
+                        ParameterType::INTEGER,
+                        ParameterType::INTEGER,
+                        ParameterType::STRING,
+                        ParameterType::BOOLEAN,
                     ],
                 );
             }

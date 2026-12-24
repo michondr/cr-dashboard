@@ -15,7 +15,7 @@ final readonly class AppConfig
     public const LOCK_TIMEOUT_SECONDS = 1800;
 
     public function __construct(
-        public string $databasePath,
+        public string $databaseUrl,
         public string $gitlabUrl,
         public string $gitlabGroup,
         public string $gitlabToken,
@@ -29,6 +29,12 @@ final readonly class AppConfig
         public string $slackChannel,
         public string $appUrl,
         public string $projectRoot,
+        public string $gitReposDir = '/var/lib/cr-dashboard/repos',
     ) {
+    }
+
+    public function gitReposDir(): string
+    {
+        return $this->gitReposDir !== '' ? $this->gitReposDir : '/var/lib/cr-dashboard/repos';
     }
 }

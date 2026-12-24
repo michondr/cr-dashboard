@@ -25,6 +25,28 @@ final class PipelineIndicatorTest extends TestCase
         );
     }
 
+    public function testExplicitWarningStatusYieldsWarning(): void
+    {
+        self::assertSame(
+            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            PipelineIndicator::compute([['id' => 1, 'status' => 'warning']], []),
+        );
+    }
+
+    public function testSuccessWithAllowedFailureWarningJobYieldsWarning(): void
+    {
+        self::assertSame(
+            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            PipelineIndicator::compute(
+                [['id' => 10, 'status' => 'success']],
+                [
+                    ['pipeline_id' => 10, 'status' => 'success'],
+                    ['pipeline_id' => 10, 'status' => 'warning'],
+                ],
+            ),
+        );
+    }
+
     public function testFailedYieldsFail(): void
     {
         self::assertSame(

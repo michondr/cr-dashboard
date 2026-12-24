@@ -8,6 +8,7 @@ use App\Review\Infrastructure\Persistence\RefreshQueueStore;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use App\Tests\Support\TestAppConfig;
+use App\Tests\Support\TestSchema;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -18,7 +19,6 @@ use PHPUnit\Framework\TestCase;
 use function dirname;
 use function gmdate;
 use function sys_get_temp_dir;
-use function uniqid;
 
 use const CASE_LOWER;
 
@@ -34,10 +34,9 @@ final class InfrastructureStoresTest extends TestCase
 
     protected function setUp(): void
     {
-        $config = TestAppConfig::create(
-            sys_get_temp_dir() . '/cr-dashboard-stores-' . uniqid('', true) . '.sqlite',
-        );
+        $config = TestAppConfig::create();
         $this->connection = (new ConnectionFactory($config))->create();
+        TestSchema::reset($this->connection);
 
         $ormConfig = ORMSetup::createAttributeMetadataConfig([dirname(__DIR__, 3) . '/src/Review/Domain'], true);
         $ormConfig->setNamingStrategy(new UnderscoreNamingStrategy(CASE_LOWER));
@@ -55,11 +54,41 @@ final class InfrastructureStoresTest extends TestCase
         $this->connection->executeStatement(
             'CREATE TABLE refresh_queue (
                 mr_id INTEGER PRIMARY KEY,
-                is_new INTEGER NOT NULL DEFAULT 0,
+                is_new BOOLEAN NOT NULL DEFAULT FALSE,
                 state TEXT NOT NULL DEFAULT \'queued\',
                 requests_done INTEGER NOT NULL DEFAULT 0,
                 requests_expected INTEGER NOT NULL DEFAULT 4,
-                enqueued_at INTEGER NOT NULL
+                enqueued_at BIGINT NOT NULL,
+                fetching_started_at BIGINT NULL
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE active_watchers (
+                client_id VARCHAR(64) PRIMARY KEY,
+                user_id INTEGER NULL,
+                username VARCHAR(128) NULL,
+                hidden_users_json TEXT NOT NULL DEFAULT \'[]\',
+                last_seen_at BIGINT NOT NULL
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE user_review_states (
+                merge_request_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                requested_changes_at TIMESTAMP NULL,
+                requested_changes_sha VARCHAR(64) NULL,
+                discussion_at TIMESTAMP NULL,
+                discussion_sha VARCHAR(64) NULL,
+                approved_at TIMESTAMP NULL,
+                updated_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (merge_request_id, user_id)
+            )',
+        );
+        $this->connection->executeStatement(
+            'CREATE TABLE standup_clears (
+                user_id INTEGER PRIMARY KEY,
+                cleared_at TIMESTAMP NOT NULL,
+                cleared_mr_ids TEXT NOT NULL DEFAULT \'[]\'
             )',
         );
     }

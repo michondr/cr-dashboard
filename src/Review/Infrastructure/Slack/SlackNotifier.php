@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace App\Review\Infrastructure\Slack;
 
 use App\Config\AppConfig;
-use App\Shared\Infrastructure\Persistence\SqliteDateTime;
-use App\Shared\Infrastructure\Persistence\SqliteRows;
+use App\Config\RuntimeConfig;
+use App\Shared\Infrastructure\Persistence\DbRows;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Doctrine\DBAL\Connection;
 
@@ -31,6 +32,7 @@ final class SlackNotifier
         private readonly Connection $connection,
         private readonly SyncStateStore $syncState,
         private readonly AppConfig $config,
+        private readonly null|RuntimeConfig $runtimeConfig = null,
     ) {
     }
 
@@ -43,11 +45,11 @@ final class SlackNotifier
      */
     public function notifyNewMr(int $mrId): void
     {
-        if ($this->config->slackToken === '' || $this->config->slackChannel === '') {
+        if ($this->slackToken() === '' || $this->slackChannel() === '') {
             return;
         }
 
-        $row = SqliteRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$mrId]);
+        $row = DbRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$mrId]);
         if ($row === null) {
             return;
         }
@@ -55,7 +57,7 @@ final class SlackNotifier
         $mr = $this->decorateMr($row);
         $this->post($this->formatNewMrs([$mr]));
 
-        $createdAt = (int) $row['created_at'];
+        $createdAt = PortableTimestamp::fromStorage($row['created_at']) ?? 0;
         $lastNotify = $this->getLastNotify($createdAt);
         if ($createdAt > $lastNotify) {
             $this->setLastNotify($createdAt);
@@ -64,7 +66,7 @@ final class SlackNotifier
 
     public function notify(int $now, null|string $syncFailure = null): void
     {
-        if ($this->config->slackToken === '' || $this->config->slackChannel === '') {
+        if ($this->slackToken() === '' || $this->slackChannel() === '') {
             return;
         }
 
@@ -124,10 +126,10 @@ final class SlackNotifier
      */
     private function newMrsSince(int $lastNotify): array
     {
-        $rows = SqliteRows::list(
+        $rows = DbRows::list(
             $this->connection,
             'SELECT * FROM merge_requests WHERE created_at > ?',
-            [SqliteDateTime::toStorage($lastNotify)],
+            [PortableTimestamp::toStorage($lastNotify)],
         );
         $result = [];
         foreach ($rows as $row) {
@@ -143,14 +145,14 @@ final class SlackNotifier
     private function staleMrsSince(int $lastNotify, int $now): array
     {
         $staleSeconds = AppConfig::STALE_DAYS * 86400;
-        $rows = SqliteRows::list(
+        $rows = DbRows::list(
             $this->connection,
             'SELECT * FROM merge_requests
              WHERE state = ? AND created_at > ? AND created_at <= ?',
             [
                 'opened',
-                SqliteDateTime::toStorage($lastNotify - $staleSeconds),
-                SqliteDateTime::toStorage($now - $staleSeconds),
+                PortableTimestamp::toStorage($lastNotify - $staleSeconds),
+                PortableTimestamp::toStorage($now - $staleSeconds),
             ],
         );
         $result = [];
@@ -169,8 +171,8 @@ final class SlackNotifier
     private function decorateMr(array $row): array
     {
         $authorId = (int) $row['author_id'];
-        $authorName = SqliteRows::value($this->connection, 'SELECT name FROM users WHERE id = ?', [$authorId]);
-        $approvals = (int) SqliteRows::value(
+        $authorName = DbRows::value($this->connection, 'SELECT name FROM users WHERE id = ?', [$authorId]);
+        $approvals = (int) DbRows::value(
             $this->connection,
             'SELECT COUNT(*) FROM approvals WHERE merge_request_id = ?',
             [(int) $row['id']],
@@ -180,7 +182,7 @@ final class SlackNotifier
             'title' => (string) $row['title'],
             'author' => $authorName === null ? 'unknown' : (string) $authorName,
             'url' => (string) ($row['web_url'] ?? ''),
-            'needed' => max(0, $this->config->requiredApprovals - $approvals),
+            'needed' => max(0, $this->requiredApprovals() - $approvals),
         ];
     }
 
@@ -199,8 +201,9 @@ final class SlackNotifier
                 $mr['needed'],
             );
         }
-        if ($this->config->appUrl !== '') {
-            $lines[] = 'Dashboard: ' . $this->config->appUrl;
+        $appUrl = $this->appUrl();
+        if ($appUrl !== '') {
+            $lines[] = 'Dashboard: ' . $appUrl;
         }
 
         return implode("\n", $lines);
@@ -212,10 +215,11 @@ final class SlackNotifier
     private function formatStaleMrs(array $mrs): string
     {
         $lines = [];
+        $appUrl = $this->appUrl();
         foreach ($mrs as $mr) {
             $line = sprintf('%s by %s turned stale — %s', $mr['title'], $mr['author'], $mr['url']);
-            if ($this->config->appUrl !== '') {
-                $line .= ' — Dashboard: ' . $this->config->appUrl;
+            if ($appUrl !== '') {
+                $line .= ' — Dashboard: ' . $appUrl;
             }
             $lines[] = $line;
         }
@@ -226,7 +230,7 @@ final class SlackNotifier
     private function post(string $text): void
     {
         $payload = json_encode(
-            ['channel' => $this->config->slackChannel, 'text' => $text],
+            ['channel' => $this->slackChannel(), 'text' => $text],
             JSON_THROW_ON_ERROR,
         );
 
@@ -239,9 +243,31 @@ final class SlackNotifier
         curl_setopt($handle, CURLOPT_POST, true);
         curl_setopt($handle, CURLOPT_POSTFIELDS, $payload);
         curl_setopt($handle, CURLOPT_HTTPHEADER, [
-            'Authorization: Bearer ' . $this->config->slackToken,
+            'Authorization: Bearer ' . $this->slackToken(),
             'Content-Type: application/json',
         ]);
         curl_exec($handle);
+    }
+
+    private function slackToken(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->slackToken() : $this->config->slackToken;
+    }
+
+    private function slackChannel(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->slackChannel() : $this->config->slackChannel;
+    }
+
+    private function appUrl(): string
+    {
+        return $this->runtimeConfig !== null ? $this->runtimeConfig->appUrl() : $this->config->appUrl;
+    }
+
+    private function requiredApprovals(): int
+    {
+        return $this->runtimeConfig !== null
+            ? $this->runtimeConfig->requiredApprovals()
+            : $this->config->requiredApprovals;
     }
 }
