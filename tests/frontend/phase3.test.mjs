@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeCiState } from '../../public/ci-status.js';
+import {
+    normalizeCiState,
+    renderCiPill,
+    renderCiStatusIcon,
+    resolvePipelineUrl,
+} from '../../public/ci-status.js';
 import {
     KANBAN_COLUMN_ORDER,
     VIEW_TABLE,
@@ -142,6 +147,126 @@ test('formatCiPill and normalizeCiState map success, warning, error, running, pe
         cls: 'pill-ci-muted',
         running: false,
     });
+});
+
+function createMinimalDom() {
+    const makeNode = (tag) => {
+        const attrs = new Map();
+        const listeners = new Map();
+        const node = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            dataset: {},
+            children: [],
+            textContent: '',
+            title: '',
+            href: '',
+            target: '',
+            rel: '',
+            setAttribute(k, v) {
+                attrs.set(k, String(v));
+                if (k === 'title') node.title = String(v);
+            },
+            getAttribute(k) {
+                if (k === 'title') return node.title || null;
+                return attrs.has(k) ? attrs.get(k) : null;
+            },
+            removeAttribute(k) {
+                attrs.delete(k);
+                if (k === 'title') node.title = '';
+            },
+            appendChild(child) {
+                node.children.push(child);
+                return child;
+            },
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(fn);
+            },
+            dispatchEvent(type, event) {
+                for (const fn of listeners.get(type) || []) fn(event);
+            },
+        };
+        return node;
+    };
+    return {
+        createElement: (tag) => makeNode(tag),
+        createElementNS: (_ns, tag) => makeNode(tag),
+    };
+}
+
+test('resolvePipelineUrl accepts valid HTTP(S) URLs and rejects unsafe or missing values', () => {
+    assert.equal(
+        resolvePipelineUrl({ url: 'https://gitlab.example.test/g/p/-/pipelines/10' }),
+        'https://gitlab.example.test/g/p/-/pipelines/10',
+    );
+    assert.equal(
+        resolvePipelineUrl({ pipeline_url: '  http://gitlab.local/g/p/-/pipelines/11  ' }),
+        'http://gitlab.local/g/p/-/pipelines/11',
+    );
+    assert.equal(
+        resolvePipelineUrl({ status: 'success' }, 'https://gitlab.example.test/g/p/-/pipelines/12'),
+        'https://gitlab.example.test/g/p/-/pipelines/12',
+    );
+    assert.equal(resolvePipelineUrl({ url: 'javascript:alert(1)' }), null);
+    assert.equal(resolvePipelineUrl({ url: '' }, ''), null);
+    assert.equal(resolvePipelineUrl(null, null), null);
+});
+
+test('renderCiStatusIcon and renderCiPill render clickable <a> links with stopPropagation when URL exists and <span> fallback when absent', () => {
+    const prevDoc = globalThis.document;
+    globalThis.document = createMinimalDom();
+    try {
+        const url = 'https://gitlab.example.test/group/app/-/pipelines/777';
+
+        // Table icon with link: true and URL -> <a> that stops propagation
+        const linkedIcon = renderCiStatusIcon(
+            { status: 'success', indicator: 'check', url },
+            { size: 18, includePipeClasses: true, link: true },
+        );
+        assert.equal(linkedIcon.tagName, 'A');
+        assert.equal(linkedIcon.href, url);
+        assert.equal(linkedIcon.target, '_blank');
+        assert.equal(linkedIcon.rel, 'noopener noreferrer');
+        assert.match(linkedIcon.className, /\bci-icon-link\b/);
+        assert.match(linkedIcon.title, /open pipeline in GitLab/);
+        assert.equal(linkedIcon.getAttribute('role'), null);
+        let stopped = false;
+        linkedIcon.dispatchEvent('click', { stopPropagation: () => { stopped = true; } });
+        assert.equal(stopped, true);
+
+        // Table icon without URL -> non-clickable <span>
+        const plainIcon = renderCiStatusIcon(
+            { status: 'failed', indicator: 'fail', url: null },
+            { size: 18, includePipeClasses: true, link: true },
+        );
+        assert.equal(plainIcon.tagName, 'SPAN');
+        assert.equal(plainIcon.href, '');
+        assert.equal(plainIcon.getAttribute('role'), 'img');
+
+        // Pill with URL (including running animated class) -> <a> wrapping a <span> icon (never nested <a>)
+        const linkedPill = renderCiPill(
+            { status: 'running', indicator: 'spinner', tint: null },
+            { iconSize: 13, fallbackUrl: url },
+        );
+        assert.equal(linkedPill.tagName, 'A');
+        assert.equal(linkedPill.href, url);
+        assert.equal(linkedPill.target, '_blank');
+        assert.equal(linkedPill.rel, 'noopener noreferrer');
+        assert.match(linkedPill.className, /\bpill-ci-running\b/);
+        assert.match(linkedPill.className, /\bpill-ci-link\b/);
+        assert.equal(linkedPill.children[0].tagName, 'SPAN');
+        let pillStopped = false;
+        linkedPill.dispatchEvent('click', { stopPropagation: () => { pillStopped = true; } });
+        assert.equal(pillStopped, true);
+
+        // Pill without URL -> non-clickable <span>
+        const plainPill = renderCiPill({ status: 'success', indicator: 'check', url: null });
+        assert.equal(plainPill.tagName, 'SPAN');
+        assert.equal(plainPill.href, '');
+    } finally {
+        globalThis.document = prevDoc;
+    }
 });
 
 test('Workspace view, Show my MRs, and Hide drafts preferences persist cleanly', () => {

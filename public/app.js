@@ -1694,9 +1694,9 @@ function hideDescTip() {
     }
 }
 
-function renderPipeline(p) {
+function renderPipeline(p, fallbackUrl = null) {
     const cell = el('span', 'pipe-cell');
-    const icon = renderCiStatusIcon(p, { size: 18, includePipeClasses: true });
+    const icon = renderCiStatusIcon(p, { size: 18, includePipeClasses: true, link: true, fallbackUrl });
     if (icon) {
         cell.appendChild(icon);
     }
@@ -1873,7 +1873,7 @@ function renderMrCell(colKey, mr) {
         }
         case 'pipe': {
             const pipe = el('span', 'col-pipe');
-            pipe.appendChild(renderPipeline(mr.pipeline));
+            pipe.appendChild(renderPipeline(mr.pipeline, mr.pipeline_url || null));
             return pipe;
         }
         case 'commits': {
