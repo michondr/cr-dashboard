@@ -29,18 +29,23 @@ class Pipeline
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     private null|DateTimeImmutable $updatedAt = null;
 
+    #[ORM\Column(type: Types::STRING, length: 500, nullable: true)]
+    private null|string $webUrl = null;
+
     public function __construct(
         int $id,
         int $mergeRequestId,
         string $status,
         null|DateTimeImmutable $createdAt = null,
         null|DateTimeImmutable $updatedAt = null,
+        null|string $webUrl = null,
     ) {
         $this->id = $id;
         $this->mergeRequestId = $mergeRequestId;
         $this->status = $status;
         $this->createdAt = $createdAt;
         $this->updatedAt = $updatedAt;
+        $this->webUrl = $webUrl;
     }
 
     public function id(): int
@@ -66,5 +71,10 @@ class Pipeline
     public function updatedAt(): null|DateTimeImmutable
     {
         return $this->updatedAt;
+    }
+
+    public function webUrl(): null|string
+    {
+        return $this->webUrl;
     }
 }

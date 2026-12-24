@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace App\Metrics;
 
 use function in_array;
+use function is_string;
+use function ltrim;
+use function preg_replace;
+use function rtrim;
+use function trim;
 use function usort;
 
 /**
@@ -23,19 +28,18 @@ final class PipelineIndicator
     ];
 
     /**
-     * @param list<array{id: int, status: string}> $pipelines
+     * @param list<array{id: int, status: string, web_url?: string|null}> $pipelines
      * @param list<array{pipeline_id: int, status: string}> $jobs
      *
      * @return array{status: string, indicator: string, tint: string|null}
      */
     public static function compute(array $pipelines, array $jobs): array
     {
-        if ($pipelines === []) {
+        $latest = self::latest($pipelines);
+        if ($latest === null) {
             return ['status' => '', 'indicator' => 'none', 'tint' => null];
         }
 
-        usort($pipelines, static fn (array $a, array $b): int => $b['id'] <=> $a['id']);
-        $latest = $pipelines[0];
         $status = $latest['status'];
 
         if (
@@ -56,6 +60,62 @@ final class PipelineIndicator
         $tint = $indicator === 'spinner' ? self::spinnerTint($jobs, $latest['id']) : null;
 
         return ['status' => $status, 'indicator' => $indicator, 'tint' => $tint];
+    }
+
+    /**
+     * Returns the latest pipeline (highest GitLab id) or null when none exist.
+     *
+     * @param list<array{id: int, status: string, web_url?: string|null}> $pipelines
+     *
+     * @return null|array{id: int, status: string, web_url?: string|null}
+     */
+    public static function latest(array $pipelines): null|array
+    {
+        if ($pipelines === []) {
+            return null;
+        }
+
+        usort($pipelines, static fn (array $a, array $b): int => $b['id'] <=> $a['id']);
+
+        return $pipelines[0];
+    }
+
+    /**
+     * Resolves a direct GitLab pipeline URL. Uses `$storedWebUrl` when persisted,
+     * falling back to deriving `<project_url>/-/pipelines/<id>` from `$mrWebUrl`
+     * (so already-synced database rows immediately get clickable pipeline links),
+     * and finally `<gitlabUrl>/<projectPath>/-/pipelines/<id>` when available.
+     */
+    public static function deriveUrl(
+        null|string $storedWebUrl,
+        string $mrWebUrl,
+        int $pipelineId,
+        string $gitlabUrl = '',
+        string $projectPath = '',
+    ): null|string {
+        if ($pipelineId <= 0) {
+            return null;
+        }
+
+        if ($storedWebUrl !== null && trim($storedWebUrl) !== '') {
+            return trim($storedWebUrl);
+        }
+
+        $trimmedMrUrl = trim($mrWebUrl);
+        if ($trimmedMrUrl !== '') {
+            $projectBase = preg_replace('#/-/merge_requests/\d+.*$#', '', $trimmedMrUrl);
+            if (is_string($projectBase) && $projectBase !== '' && $projectBase !== $trimmedMrUrl) {
+                return rtrim($projectBase, '/') . '/-/pipelines/' . $pipelineId;
+            }
+        }
+
+        $trimmedGitlabUrl = rtrim(trim($gitlabUrl), '/');
+        $trimmedProjectPath = ltrim(trim($projectPath), '/');
+        if ($trimmedGitlabUrl !== '' && $trimmedProjectPath !== '') {
+            return $trimmedGitlabUrl . '/' . $trimmedProjectPath . '/-/pipelines/' . $pipelineId;
+        }
+
+        return null;
     }
 
     /**

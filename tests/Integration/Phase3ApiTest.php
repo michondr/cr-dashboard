@@ -40,6 +40,7 @@ use Symfony\Component\HttpFoundation\Request;
 
 use function array_column;
 use function gmdate;
+use function is_int;
 use function is_string;
 use function json_decode;
 use function json_encode;
@@ -448,16 +449,150 @@ final class Phase3ApiTest extends TestCase
         $mr701 = $this->apiBuilder->buildMr(701, $now);
         self::assertNotNull($mr701);
         self::assertSame(
-            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            [
+                'id' => 9101,
+                'status' => 'warning',
+                'indicator' => 'warning',
+                'tint' => null,
+                'url' => 'https://gitlab.example.test/group/app/-/pipelines/9101',
+            ],
             $mr701['pipeline'],
         );
+        self::assertSame('https://gitlab.example.test/group/app/-/pipelines/9101', $mr701['pipeline_url']);
 
         $mr702 = $this->apiBuilder->buildMr(702, $now);
         self::assertNotNull($mr702);
         self::assertSame(
-            ['status' => 'warning', 'indicator' => 'warning', 'tint' => null],
+            [
+                'id' => 9102,
+                'status' => 'warning',
+                'indicator' => 'warning',
+                'tint' => null,
+                'url' => 'https://gitlab.example.test/group/app/-/pipelines/9102',
+            ],
             $mr702['pipeline'],
         );
+        self::assertSame('https://gitlab.example.test/group/app/-/pipelines/9102', $mr702['pipeline_url']);
+    }
+
+    public function testPipelineUrlExposedAcrossDataMrAndKanbanForStoredAndLegacyNullRows(): void
+    {
+        $now = time();
+        $client = new FakeGitLabClient();
+        $client->projects = [
+            ['id' => 1, 'path_with_namespace' => 'team/service', 'name' => 'Service'],
+        ];
+        $client->mergeRequests['opened'] = [
+            [
+                'id' => 801,
+                'iid' => 81,
+                'project_id' => 1,
+                'title' => 'MR with stored pipeline web_url',
+                'description' => 'desc',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice'],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => gmdate('c', $now - 7200),
+                'updated_at' => gmdate('c', $now - 300),
+                'web_url' => 'https://gitlab.custom.test/team/service/-/merge_requests/81',
+                'diff_refs' => ['head_sha' => 'sha_801'],
+            ],
+            [
+                'id' => 802,
+                'iid' => 82,
+                'project_id' => 1,
+                'title' => 'MR with legacy NULL pipeline web_url',
+                'description' => 'desc',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice'],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => gmdate('c', $now - 7200),
+                'updated_at' => gmdate('c', $now - 300),
+                'web_url' => 'https://gitlab.custom.test/team/service/-/merge_requests/82',
+                'diff_refs' => ['head_sha' => 'sha_802'],
+            ],
+            [
+                'id' => 803,
+                'iid' => 83,
+                'project_id' => 1,
+                'title' => 'MR without any pipeline',
+                'description' => 'desc',
+                'author' => ['id' => 1, 'name' => 'Alice', 'username' => 'alice'],
+                'state' => 'opened',
+                'draft' => false,
+                'created_at' => gmdate('c', $now - 7200),
+                'updated_at' => gmdate('c', $now - 300),
+                'web_url' => 'https://gitlab.custom.test/team/service/-/merge_requests/83',
+                'diff_refs' => ['head_sha' => 'sha_803'],
+            ],
+        ];
+        $client->pipelinesByIid[81] = [
+            [
+                'id' => 9201,
+                'status' => 'success',
+                'web_url' => 'https://gitlab.custom.test/fork/service/-/pipelines/9201',
+                'created_at' => gmdate('c', $now - 600),
+            ],
+        ];
+        $client->pipelinesByIid[82] = [
+            [
+                'id' => 9202,
+                'status' => 'running',
+                'created_at' => gmdate('c', $now - 600),
+            ],
+        ];
+
+        $sync = $this->createSynchronizer($client);
+        $sync->full($now);
+
+        // Simulate pre-existing live DB row with NULL web_url
+        $this->connection->executeStatement('UPDATE pipelines SET web_url = NULL WHERE id = 9202');
+
+        // 1. /api/mr/{id}
+        $mr801 = $this->apiBuilder->buildMr(801, $now);
+        $mr802 = $this->apiBuilder->buildMr(802, $now);
+        $mr803 = $this->apiBuilder->buildMr(803, $now);
+        self::assertNotNull($mr801);
+        self::assertNotNull($mr802);
+        self::assertNotNull($mr803);
+        self::assertSame('https://gitlab.custom.test/fork/service/-/pipelines/9201', $mr801['pipeline_url']);
+        /** @var array{id: int|null, status: string, indicator: string, tint: string|null, url: string|null} $p801 */
+        $p801 = $mr801['pipeline'];
+        self::assertSame('https://gitlab.custom.test/fork/service/-/pipelines/9201', $p801['url']);
+
+        self::assertSame('https://gitlab.custom.test/team/service/-/pipelines/9202', $mr802['pipeline_url']);
+        /** @var array{id: int|null, status: string, indicator: string, tint: string|null, url: string|null} $p802 */
+        $p802 = $mr802['pipeline'];
+        self::assertSame('https://gitlab.custom.test/team/service/-/pipelines/9202', $p802['url']);
+
+        self::assertNull($mr803['pipeline_url']);
+        /** @var array{id: int|null, status: string, indicator: string, tint: string|null, url: string|null} $p803 */
+        $p803 = $mr803['pipeline'];
+        self::assertNull($p803['url']);
+        self::assertNull($p803['id']);
+
+        // 2. /api/data and /api/kanban
+        $data = $this->apiBuilder->build('day', $now, 2);
+        /** @var list<array<string, mixed>> $mrs */
+        $mrs = $data['mrs'];
+        $byId = [];
+        foreach ($mrs as $row) {
+            $idValue = $row['id'] ?? 0;
+            $byId[is_int($idValue) ? $idValue : 0] = $row;
+        }
+        self::assertSame('https://gitlab.custom.test/fork/service/-/pipelines/9201', $byId[801]['pipeline_url']);
+        self::assertSame('https://gitlab.custom.test/team/service/-/pipelines/9202', $byId[802]['pipeline_url']);
+        self::assertNull($byId[803]['pipeline_url']);
+
+        $kanban = $this->apiBuilder->buildKanban(2, $now);
+        $kanbanById = [];
+        foreach ($kanban['needs_review'] as $row) {
+            $idValue = $row['id'] ?? 0;
+            $kanbanById[is_int($idValue) ? $idValue : 0] = $row;
+        }
+        self::assertSame('https://gitlab.custom.test/fork/service/-/pipelines/9201', $kanbanById[801]['pipeline_url']);
+        self::assertSame('https://gitlab.custom.test/team/service/-/pipelines/9202', $kanbanById[802]['pipeline_url']);
+        self::assertNull($kanbanById[803]['pipeline_url']);
     }
 
     protected function tearDown(): void

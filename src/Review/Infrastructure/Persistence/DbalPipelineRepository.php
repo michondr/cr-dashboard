@@ -9,6 +9,9 @@ use App\Shared\Infrastructure\Persistence\DbRows;
 use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Doctrine\DBAL\Connection;
 
+use function is_string;
+use function trim;
+
 /**
  * DBAL-backed {@see PipelineRepository} for both `pipelines` and `jobs`.
  */
@@ -28,17 +31,23 @@ final class DbalPipelineRepository implements PipelineRepository
      */
     public function upsertPipeline(array $pipeline): void
     {
+        $webUrl = $pipeline['web_url'] ?? null;
+        $normalizedWebUrl = is_string($webUrl) && trim($webUrl) !== '' ? trim($webUrl) : null;
+
         $this->connection->executeStatement(
-            'INSERT INTO pipelines (id, merge_request_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+            'INSERT INTO pipelines (id, merge_request_id, status, created_at, updated_at, web_url)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
                 merge_request_id = excluded.merge_request_id, status = excluded.status,
-                created_at = excluded.created_at, updated_at = excluded.updated_at',
+                created_at = excluded.created_at, updated_at = excluded.updated_at,
+                web_url = COALESCE(excluded.web_url, pipelines.web_url)',
             [
                 (int) ($pipeline['id'] ?? 0),
                 (int) ($pipeline['merge_request_id'] ?? 0),
                 (string) ($pipeline['status'] ?? ''),
                 $this->nullableTimestamp($pipeline, 'created_at'),
                 $this->nullableTimestamp($pipeline, 'updated_at'),
+                $normalizedWebUrl,
             ],
         );
     }
