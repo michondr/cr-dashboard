@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
     roundBillableMinutes,
     formatTimerClock,
@@ -482,4 +485,30 @@ test('resolveNoteWebUrl builds #note_<id> links and copyTextToClipboard supports
     );
     assert.equal(resolveFileCopyPath({ old_path: 'src/Deleted.php' }), 'src/Deleted.php');
     assert.equal(resolveFileCopyPath(null), '');
+});
+
+test('nginx serves Cache-Control: no-cache for HTML/CSS/JS and index.html busts cached CSS and ES modules', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const nginxConf = fs.readFileSync(path.join(repoRoot, 'docker/nginx.conf'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(repoRoot, 'public/index.html'), 'utf8');
+
+    assert.match(nginxConf, /location\s*=\s*\/index\.html\s*\{[^}]*Cache-Control\s+"no-cache"/s);
+    assert.match(nginxConf, /location\s*~\*\s*\\\.\(\?:css\|js\)\$\s*\{[^}]*Cache-Control\s+"no-cache"/s);
+
+    assert.match(indexHtml, /href="style\.css\?v=[a-zA-Z0-9._-]+"/);
+    assert.match(indexHtml, /src="app\.js\?v=[a-zA-Z0-9._-]+"/);
+
+    const importMapMatch = indexHtml.match(/<script type="importmap">([\s\S]*?)<\/script>/);
+    assert.ok(importMapMatch, 'index.html should define an ES module importmap for cache busting');
+    const importMap = JSON.parse(importMapMatch[1]);
+    const publicJsFiles = fs.readdirSync(path.join(repoRoot, 'public'))
+        .filter((f) => f.endsWith('.js') && f !== 'app.js');
+    for (const file of publicJsFiles) {
+        const key = `./${file}`;
+        assert.match(
+            importMap.imports[key] || '',
+            new RegExp(`^\\./${file.replace('.', '\\.')}\\?v=[a-zA-Z0-9._-]+$`),
+            `importmap should cache-bust ${key}`,
+        );
+    }
 });

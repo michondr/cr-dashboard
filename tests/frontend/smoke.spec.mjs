@@ -2163,8 +2163,41 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     expect(squashedUnified.firstRowTop).toBeLessThan(squashedUnified.headBottom);
     expect(squashedUnified.hitInsideFileHead).toBe(true);
 
-    // Restore default mode/layout & clean fixture state
+    // Restore default mode/layout & verify real mouse-wheel scroll + IndexedDB cache reopen keeps sticky file headers intact
     await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await page.locator('#btn-cr-back').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
+
+    // Reopen MR (served from IndexedDB cache) and scroll via real mouse wheel
+    await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-file-card[data-virtual-state="mounted"]').first()).toBeVisible();
+    await page.evaluate(() => {
+        document.getElementById('cr-diff-scroll').scrollTop = 0;
+    });
+    const scrollerBox = await page.locator('#cr-diff-scroll').boundingBox();
+    await page.mouse.move(scrollerBox.x + scrollerBox.width / 2, scrollerBox.y + scrollerBox.height / 2);
+    await page.mouse.wheel(0, 260);
+    await page.waitForTimeout(200);
+    const wheelMetrics = await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const firstCard = scroller.querySelector('.cr-file-card');
+        const commitRect = firstCard.closest('.cr-commit-section').querySelector('.cr-commit-boundary').getBoundingClientRect();
+        const headRect = firstCard.querySelector('.cr-file-head').getBoundingClientRect();
+        return {
+            scrollTop: scroller.scrollTop,
+            commitTop: commitRect.top,
+            commitBottom: commitRect.bottom,
+            headTop: headRect.top,
+            scrollerTop: scroller.getBoundingClientRect().top,
+        };
+    });
+    expect(wheelMetrics.scrollTop).toBeGreaterThan(100);
+    expect(Math.abs(wheelMetrics.commitTop - wheelMetrics.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(wheelMetrics.headTop - wheelMetrics.commitBottom).toBeGreaterThanOrEqual(-0.5);
+    expect(wheelMetrics.headTop - wheelMetrics.commitBottom).toBeLessThanOrEqual(1);
+
     await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
