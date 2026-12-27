@@ -476,6 +476,8 @@ final class GitMirrorService
                 'sha' => $sha,
                 'short_sha' => $meta['short_sha'],
                 'title' => $meta['title'],
+                'description' => $meta['description'],
+                'body' => $meta['description'],
                 'author_name' => $meta['author_name'],
                 'author_email' => $meta['author_email'],
                 'committed_at' => $meta['committed_at'],
@@ -708,6 +710,7 @@ final class GitMirrorService
      *   sha: string,
      *   short_sha: string,
      *   title: string,
+     *   description: string,
      *   author_name: string,
      *   author_email: string,
      *   committed_at: string
@@ -719,7 +722,7 @@ final class GitMirrorService
             '--git-dir=' . $repoPath,
             'log',
             '--reverse',
-            '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI',
+            '--format=%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%cI%x1e',
             $range,
         ]);
         if (!$logRes->isSuccess()) {
@@ -730,22 +733,28 @@ final class GitMirrorService
         }
 
         $commitHeaders = [];
-        foreach (explode("\n", str_replace("\r\n", "\n", $logRes->stdout)) as $line) {
-            $trimmed = trim($line);
-            if ($trimmed === '') {
+        $normalized = str_replace("\r\n", "\n", $logRes->stdout);
+        foreach (explode("\x1e", $normalized) as $record) {
+            $trimmedRecord = trim($record, "\n\r");
+            if ($trimmedRecord === '') {
                 continue;
             }
-            $parts = explode("\x1f", $trimmed);
-            if (count($parts) < 6) {
+            $parts = explode("\x1f", $trimmedRecord);
+            if (count($parts) < 7) {
+                continue;
+            }
+            $sha = trim($parts[0]);
+            if ($sha === '') {
                 continue;
             }
             $commitHeaders[] = [
-                'sha' => $parts[0],
-                'short_sha' => $parts[1],
-                'title' => $parts[2],
-                'author_name' => $parts[3],
-                'author_email' => $parts[4],
-                'committed_at' => $parts[5],
+                'sha' => $sha,
+                'short_sha' => trim($parts[1]),
+                'title' => trim($parts[2]),
+                'description' => trim($parts[3]),
+                'author_name' => trim($parts[4]),
+                'author_email' => trim($parts[5]),
+                'committed_at' => trim($parts[6]),
             ];
         }
 
@@ -847,38 +856,7 @@ final class GitMirrorService
         array $testPatterns,
     ): array {
         $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $headSha) : $headSha;
-        $logRes = $this->runner->run([
-            '--git-dir=' . $repoPath,
-            'log',
-            '--reverse',
-            '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI',
-            $range,
-        ]);
-        if (!$logRes->isSuccess()) {
-            throw new RuntimeException(
-                'Failed to list commits for diff: ' . self::redactSecrets(trim($logRes->stderr), $this->gitlabToken()),
-            );
-        }
-
-        $commitHeaders = [];
-        foreach (explode("\n", str_replace("\r\n", "\n", $logRes->stdout)) as $line) {
-            $trimmed = trim($line);
-            if ($trimmed === '') {
-                continue;
-            }
-            $parts = explode("\x1f", $trimmed);
-            if (count($parts) < 6) {
-                continue;
-            }
-            $commitHeaders[] = [
-                'sha' => $parts[0],
-                'short_sha' => $parts[1],
-                'title' => $parts[2],
-                'author_name' => $parts[3],
-                'author_email' => $parts[4],
-                'committed_at' => $parts[5],
-            ];
-        }
+        $commitHeaders = $this->listCommitHeaders($repoPath, $range);
 
         $total = count($commitHeaders);
         $effectiveLimit = $limit > 0 ? $limit : max(1, $total);
@@ -924,6 +902,8 @@ final class GitMirrorService
                 'sha' => $sha,
                 'short_sha' => $meta['short_sha'],
                 'title' => $meta['title'],
+                'description' => $meta['description'],
+                'body' => $meta['description'],
                 'author_name' => $meta['author_name'],
                 'author_email' => $meta['author_email'],
                 'committed_at' => $meta['committed_at'],

@@ -14,6 +14,7 @@
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
 import { highlightHunkLines } from './syntax.js';
+import { renderMarkdown } from './markdown.js';
 import {
     loadViewerPrefs,
     saveViewerPrefs,
@@ -128,6 +129,95 @@ class DiffBlockCache {
 const NOTE_EXTERNAL_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7 9"/><path d="M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"/></svg>';
 const NOTE_COPY_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v1"/></svg>';
 const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
+const COMMIT_CHEVRON_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.8 6 4.2 9.5"/></svg>';
+
+/**
+ * Builds a piecewise-linear mapping between document scroll Y and minimap
+ * canvas Y that inserts a clean visual separation gap between commit sections
+ * in Commit-by-commit mode while keeping viewport lens & click/scrub accurate.
+ */
+export function computeMinimapLayout(totalH, canvasH, commitSections = [], { minGapPx = 4, maxGapPx = 14 } = {}) {
+    const safeTotalH = Math.max(1, Number(totalH) || 1);
+    const safeCanvasH = Math.max(1, Number(canvasH) || 1);
+    const commits = Array.isArray(commitSections)
+        ? [...commitSections].sort((a, b) => (a.docTop || 0) - (b.docTop || 0))
+        : [];
+    const n = commits.length;
+    const gapCount = n > 1 ? n - 1 : 0;
+    const gapPx = gapCount > 0
+        ? Math.max(minGapPx, Math.min(maxGapPx, Math.floor((safeCanvasH * 0.35) / gapCount)))
+        : 0;
+    const availH = Math.max(1, safeCanvasH - gapCount * gapPx);
+    const scaleY = availH / safeTotalH;
+
+    const docYToCanvasY = (docY) => {
+        const clamped = Math.max(0, Math.min(safeTotalH, Number(docY) || 0));
+        let gapsBefore = 0;
+        for (let k = 1; k < n; k++) {
+            if (clamped >= commits[k].docTop) {
+                gapsBefore++;
+            } else {
+                break;
+            }
+        }
+        return clamped * scaleY + gapsBefore * gapPx;
+    };
+
+    const canvasYToDocY = (canvasY) => {
+        const clamped = Math.max(0, Math.min(safeCanvasH, Number(canvasY) || 0));
+        if (gapCount === 0) {
+            return (clamped / safeCanvasH) * safeTotalH;
+        }
+        for (let k = 1; k < n; k++) {
+            const gapStart = commits[k].docTop * scaleY + (k - 1) * gapPx;
+            const gapEnd = gapStart + gapPx;
+            if (clamped < gapStart) {
+                return Math.max(0, Math.min(safeTotalH, (clamped - (k - 1) * gapPx) / scaleY));
+            }
+            if (clamped <= gapEnd) {
+                return commits[k].docTop;
+            }
+        }
+        return Math.max(0, Math.min(safeTotalH, (clamped - gapCount * gapPx) / scaleY));
+    };
+
+    const commitBlocks = commits.map((c, k) => {
+        const mapTop = c.docTop * scaleY + k * gapPx;
+        const nextDocTop = k + 1 < n ? commits[k + 1].docTop : safeTotalH;
+        const mapBottom = nextDocTop * scaleY + k * gapPx;
+        const gapTop = k > 0 ? mapTop - gapPx : mapTop;
+        return {
+            ...c,
+            mapTop,
+            mapBottom,
+            gapTop,
+            hitTop: k === 0 ? Math.min(mapTop, 0) : gapTop,
+            hitBottom: k + 1 < n ? mapBottom : safeCanvasH,
+        };
+    });
+
+    const hitTestCommit = (canvasY) => {
+        if (commitBlocks.length === 0) return null;
+        const y = Math.max(0, Math.min(safeCanvasH, Number(canvasY) || 0));
+        for (const block of commitBlocks) {
+            if (y >= block.hitTop && y <= block.hitBottom) {
+                return block;
+            }
+        }
+        return commitBlocks[commitBlocks.length - 1];
+    };
+
+    return {
+        totalH: safeTotalH,
+        canvasH: safeCanvasH,
+        gapPx,
+        scaleY,
+        commitBlocks,
+        docYToCanvasY,
+        canvasYToDocY,
+        hitTestCommit,
+    };
+}
 
 /**
  * Resolves the canonical file path to copy from a CR Viewer file header
@@ -227,6 +317,11 @@ export class CrViewerController {
         this.virtualRaf = null;
         this.minimapRaf = null;
         this.commitHeaderObserver = null;
+        this.mrDescription = '';
+        this.descriptionCollapsed = false;
+        this.expandedCommitShas = new Set();
+        this.minimapLayout = null;
+        this.hoveredCommitSha = null;
 
         this.coverage = null;
         this.discussions = [];
@@ -299,6 +394,11 @@ export class CrViewerController {
         this.composerDrafts = new Map();
         this.showVimHelp = false;
         this.collapsedDiscussions = new Set();
+        this.mrDescription = typeof mr.description === 'string' ? mr.description : '';
+        this.descriptionCollapsed = false;
+        this.expandedCommitShas = new Set();
+        this.minimapLayout = null;
+        this.hoveredCommitSha = null;
         this.resetDiffRuntimeState(mr);
 
         this.coverage = null;
@@ -356,6 +456,7 @@ export class CrViewerController {
         this.openToken++;
         this.diffToken++;
         this.disconnectCommitHeaderObserver();
+        this.hideMinimapCommitPopover();
         if (this.virtualRaf !== null) {
             cancelAnimationFrame(this.virtualRaf);
             this.virtualRaf = null;
@@ -390,7 +491,7 @@ export class CrViewerController {
     // --- Backend Data Loading (Manifest-First + Lazy Per-File Chunk Queue) ---
 
     diffCacheKey(mrId, headSha, mode) {
-        return `mr:${mrId}:${headSha || 'latest'}:${mode}:manifest-v2`;
+        return `mr:${mrId}:${headSha || 'latest'}:${mode}:manifest-v3`;
     }
 
     async loadDiffManifestAndStream(mr, token) {
@@ -400,6 +501,9 @@ export class CrViewerController {
 
         if (cached && cached.manifest && cached.complete && cached.filesByKey) {
             this.manifest = cached.manifest;
+            if (typeof cached.manifest.description === 'string') {
+                this.mrDescription = cached.manifest.description;
+            }
             this.fileDiffCache = new Map(Object.entries(cached.filesByKey));
             const totalFiles = Math.max(0, Number(this.manifest.total_files) || this.fileDiffCache.size);
             this.diffState = {
@@ -459,11 +563,15 @@ export class CrViewerController {
             return;
         }
 
+        if (typeof body.description === 'string') {
+            this.mrDescription = body.description;
+        }
         this.manifest = {
             mode: body.mode || this.diffMode,
             head_sha: body.head_sha || mr.head_sha || '',
             base_sha: body.base_sha ?? null,
             target_branch: body.target_branch || mr.target_branch || 'master',
+            description: this.mrDescription,
             total_files: Math.max(0, Number(body.total_files ?? body.total_blocks) || 0),
             commits: Array.isArray(body.commits) ? body.commits : [],
             files: Array.isArray(body.files) ? body.files : [],
@@ -1187,6 +1295,12 @@ export class CrViewerController {
         this.root.appendChild(vimSlot);
         this.renderVimHelpOverlay();
 
+        const minimapPopover = el('div', 'minimap-commit-popover');
+        minimapPopover.id = 'cr-minimap-commit-popover';
+        minimapPopover.hidden = true;
+        minimapPopover.setAttribute('role', 'tooltip');
+        this.root.appendChild(minimapPopover);
+
         this.updateCachePill();
         this.updateCheckpointStatusBadge(false);
         this.updateTimerDisplay();
@@ -1325,10 +1439,58 @@ export class CrViewerController {
         return h > 0 ? h : 0;
     }
 
+    buildMrDescriptionSection() {
+        const raw = typeof this.mrDescription === 'string' ? this.mrDescription : '';
+        const trimmed = raw.trim();
+
+        if (trimmed === '') {
+            const emptySection = el('section', 'cr-mr-desc is-empty');
+            emptySection.id = 'cr-mr-desc';
+            emptySection.setAttribute('aria-label', 'Merge request description');
+            emptySection.append(
+                el('span', 'cr-mr-desc-label', 'MR Description'),
+                el('span', 'muted-sm', 'No description provided.'),
+            );
+            return emptySection;
+        }
+
+        const section = el('section', `cr-mr-desc ${this.descriptionCollapsed ? 'is-collapsed' : ''}`);
+        section.id = 'cr-mr-desc';
+        section.setAttribute('aria-label', 'Merge request description');
+
+        const head = el('div', 'cr-mr-desc-head');
+        const label = el('span', 'cr-mr-desc-label', 'MR Description');
+        const toggle = el('button', 'btn btn-ghost btn-xs cr-mr-desc-toggle', this.descriptionCollapsed ? 'Expand' : 'Collapse');
+        toggle.id = 'btn-cr-desc-toggle';
+        toggle.type = 'button';
+        toggle.setAttribute('aria-expanded', String(!this.descriptionCollapsed));
+        toggle.setAttribute('aria-controls', 'cr-mr-desc-body');
+
+        const body = el('div', 'cr-mr-desc-body');
+        body.id = 'cr-mr-desc-body';
+        body.hidden = this.descriptionCollapsed;
+        body.innerHTML = renderMarkdown(raw, { externalLinks: true });
+
+        toggle.addEventListener('click', () => {
+            this.descriptionCollapsed = !this.descriptionCollapsed;
+            body.hidden = this.descriptionCollapsed;
+            section.classList.toggle('is-collapsed', this.descriptionCollapsed);
+            toggle.textContent = this.descriptionCollapsed ? 'Expand' : 'Collapse';
+            toggle.setAttribute('aria-expanded', String(!this.descriptionCollapsed));
+            this.scheduleVirtualUpdate();
+            this.scheduleMinimapDraw();
+        });
+
+        head.append(label, toggle);
+        section.append(head, body);
+        return section;
+    }
+
     renderDiffShell() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller || !this.mr) return;
         this.disconnectCommitHeaderObserver();
+        this.hideMinimapCommitPopover();
         scroller.textContent = '';
         this.virtualItems = [];
         this.virtualByKey = new Map();
@@ -1356,27 +1518,82 @@ export class CrViewerController {
         const testPatterns = this.prefs.testPatterns || [];
         const placement = this.prefs.testPlacement || 'end';
         const frag = document.createDocumentFragment();
+        frag.appendChild(this.buildMrDescriptionSection());
 
         if (this.diffMode === 'commits') {
             const commits = this.manifest.commits || [];
             if (commits.length === 0) {
+                scroller.appendChild(frag);
                 scroller.appendChild(el('div', 'cr-empty-state', 'No commit diffs found for this merge request.'));
                 return;
             }
             commits.forEach((commit, idx) => {
                 const section = el('section', 'cr-commit-section');
                 section.dataset.commitSha = commit.sha;
+                section.dataset.commitIndex = String(idx);
+
+                const commitDesc = String(commit.description ?? commit.body ?? '').trim();
+                const hasDesc = commitDesc !== '';
+                const isExpanded = this.expandedCommitShas.has(commit.sha);
+                const descPanelId = `cr-commit-desc-${idx}`;
 
                 const boundary = el('div', 'cr-commit-boundary');
                 boundary.dataset.commitSha = commit.sha;
                 boundary.innerHTML = '<div class="cr-commit-line"></div>';
-                const card = el('div', 'cr-commit-card');
-                card.append(
+
+                const card = el('div', `cr-commit-card ${hasDesc ? 'has-description' : ''} ${isExpanded ? 'is-expanded' : ''}`);
+                const toggle = el('button', 'cr-commit-card-toggle');
+                toggle.type = 'button';
+                toggle.setAttribute('aria-expanded', String(isExpanded));
+                toggle.setAttribute('aria-controls', descPanelId);
+                toggle.title = hasDesc
+                    ? 'Click to toggle full commit title and description'
+                    : 'Click to view full commit message';
+
+                const chevron = el('span', 'cr-commit-chevron');
+                chevron.innerHTML = COMMIT_CHEVRON_SVG;
+
+                toggle.append(
+                    chevron,
                     el('span', 'cr-commit-index', `Commit ${(commit.index ?? idx) + 1} of ${commits.length}`),
                     el('span', 'mono-sha', commit.short_sha || String(commit.sha || '').slice(0, 8)),
                     el('span', 'cr-commit-title', commit.title || ''),
+                );
+                if (hasDesc) {
+                    const descBadge = el('span', 'cr-commit-desc-badge', '⋯');
+                    descBadge.title = 'Commit has description';
+                    toggle.appendChild(descBadge);
+                }
+                toggle.appendChild(
                     el('span', 'cr-commit-meta', `${commit.author_name || ''} · +${commit.additions ?? 0} -${commit.deletions ?? 0}`),
                 );
+
+                const descPanel = el('div', 'cr-commit-desc-panel');
+                descPanel.id = descPanelId;
+                descPanel.hidden = !isExpanded;
+                descPanel.appendChild(el('div', 'cr-commit-desc-full-title', commit.title || ''));
+                if (hasDesc) {
+                    descPanel.appendChild(el('div', 'cr-commit-desc-body', commitDesc));
+                } else {
+                    descPanel.appendChild(el('div', 'cr-commit-desc-empty muted-xs', 'No additional commit description.'));
+                }
+
+                toggle.addEventListener('click', (e) => {
+                    if (e.target.closest('a, input, [data-no-commit-toggle]')) return;
+                    const nextExpanded = !this.expandedCommitShas.has(commit.sha);
+                    if (nextExpanded) {
+                        this.expandedCommitShas.add(commit.sha);
+                    } else {
+                        this.expandedCommitShas.delete(commit.sha);
+                    }
+                    descPanel.hidden = !nextExpanded;
+                    toggle.setAttribute('aria-expanded', String(nextExpanded));
+                    card.classList.toggle('is-expanded', nextExpanded);
+                    this.updateCommitStickyHeight(section, boundary);
+                    this.scheduleMinimapDraw();
+                });
+
+                card.append(toggle, descPanel);
                 boundary.appendChild(card);
                 section.appendChild(boundary);
 
@@ -2337,9 +2554,16 @@ export class CrViewerController {
             const rect = canvasWrap.getBoundingClientRect();
             const scroller = this.root.querySelector('#cr-diff-scroll');
             if (!scroller || rect.height <= 0) return;
-            const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+            const localY = Math.max(0, Math.min(rect.height, clientY - rect.top));
             const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-            scroller.scrollTop = ratio * maxScroll;
+            if (this.minimapLayout && this.minimapLayout.gapPx > 0) {
+                const docY = this.minimapLayout.canvasYToDocY(localY);
+                const centered = docY - scroller.clientHeight * 0.2;
+                scroller.scrollTop = Math.max(0, Math.min(maxScroll, centered));
+            } else {
+                const ratio = localY / rect.height;
+                scroller.scrollTop = ratio * maxScroll;
+            }
             this.scheduleVirtualUpdate();
             this.syncMinimapViewport();
         };
@@ -2347,12 +2571,21 @@ export class CrViewerController {
         let dragging = false;
         canvasWrap.addEventListener('pointerdown', (e) => {
             dragging = true;
+            this.hideMinimapCommitPopover();
             try { canvasWrap.setPointerCapture(e.pointerId); } catch {}
             scrubToClientY(e.clientY);
         });
         canvasWrap.addEventListener('pointermove', (e) => {
-            if (!dragging) return;
-            scrubToClientY(e.clientY);
+            if (dragging) {
+                scrubToClientY(e.clientY);
+                return;
+            }
+            this.updateMinimapCommitHover(e, canvasWrap, wrap);
+        });
+        canvasWrap.addEventListener('pointerleave', () => {
+            if (!dragging) {
+                this.hideMinimapCommitPopover();
+            }
         });
         const stopDrag = (e) => {
             if (!dragging) return;
@@ -2363,6 +2596,73 @@ export class CrViewerController {
         canvasWrap.addEventListener('pointercancel', stopDrag);
 
         return wrap;
+    }
+
+    hideMinimapCommitPopover() {
+        this.hoveredCommitSha = null;
+        const pop = this.root.querySelector('#cr-minimap-commit-popover');
+        if (pop) {
+            pop.hidden = true;
+        }
+    }
+
+    updateMinimapCommitHover(e, canvasWrap, minimapWrap) {
+        const pop = this.root.querySelector('#cr-minimap-commit-popover');
+        if (!pop || this.diffMode !== 'commits' || !this.minimapLayout || this.minimapLayout.commitBlocks.length === 0) {
+            this.hideMinimapCommitPopover();
+            return;
+        }
+        const wrapRect = canvasWrap.getBoundingClientRect();
+        if (wrapRect.height <= 0) {
+            this.hideMinimapCommitPopover();
+            return;
+        }
+        const localY = e.clientY - wrapRect.top;
+        const block = this.minimapLayout.hitTestCommit(localY);
+        if (!block) {
+            this.hideMinimapCommitPopover();
+            return;
+        }
+
+        if (this.hoveredCommitSha !== block.sha) {
+            this.hoveredCommitSha = block.sha;
+            pop.textContent = '';
+
+            const head = el('div', 'minimap-pop-head');
+            head.append(
+                el('span', 'cr-commit-index', `Commit ${block.index + 1} of ${block.totalCommits}`),
+                el('span', 'mono-sha', block.shortSha || String(block.sha || '').slice(0, 8)),
+                el('span', 'muted-xs mono-sm', `${block.fileCount} ${block.fileCount === 1 ? 'file' : 'files'}`),
+            );
+
+            const meta = el('div', 'minimap-pop-meta muted-xs');
+            const dateStr = block.committedAt ? String(block.committedAt).slice(0, 16).replace('T', ' ') : '';
+            const authorParts = [block.authorName || 'Author'];
+            if (dateStr) authorParts.push(dateStr);
+            meta.append(
+                el('span', '', authorParts.join(' · ')),
+                el('span', 'changes-add mono-xs', `+${block.additions}`),
+                el('span', 'changes-del mono-xs', `-${block.deletions}`),
+            );
+
+            const titleEl = el('div', 'minimap-pop-title', block.title || '(no commit title)');
+            pop.append(head, meta, titleEl);
+
+            if (block.description) {
+                pop.appendChild(el('div', 'minimap-pop-body', block.description));
+            }
+        }
+
+        pop.hidden = false;
+        const minimapRect = minimapWrap.getBoundingClientRect();
+        const popRect = pop.getBoundingClientRect();
+        const isLeft = (this.prefs.minimapPosition || 'right') === 'left';
+        const left = isLeft
+            ? Math.min(window.innerWidth - popRect.width - 12, minimapRect.right + 10)
+            : Math.max(12, minimapRect.left - popRect.width - 10);
+        const top = Math.max(12, Math.min(window.innerHeight - popRect.height - 12, e.clientY - 24));
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
     }
 
     scheduleMinimapDraw() {
@@ -2393,23 +2693,70 @@ export class CrViewerController {
         ctx.clearRect(0, 0, w, h);
 
         const totalH = Math.max(1, scroller.scrollHeight);
-        const scaleY = h / totalH;
+        const manifestCommits = this.diffMode === 'commits' && this.manifest && Array.isArray(this.manifest.commits)
+            ? this.manifest.commits
+            : [];
+        const commitSections = [];
+        if (manifestCommits.length > 0) {
+            const sectionNodes = [...scroller.querySelectorAll('.cr-commit-section:not(.is-squashed)')];
+            sectionNodes.forEach((secNode, idx) => {
+                const c = manifestCommits[idx];
+                if (!c) return;
+                commitSections.push({
+                    sha: c.sha,
+                    shortSha: c.short_sha || String(c.sha || '').slice(0, 8),
+                    index: c.index ?? idx,
+                    totalCommits: manifestCommits.length,
+                    title: c.title || '',
+                    description: String(c.description ?? c.body ?? '').trim(),
+                    authorName: c.author_name || '',
+                    committedAt: c.committed_at || '',
+                    fileCount: Array.isArray(c.files) ? c.files.length : 0,
+                    additions: Number(c.additions) || 0,
+                    deletions: Number(c.deletions) || 0,
+                    docTop: secNode.offsetTop,
+                    docBottom: secNode.offsetTop + secNode.offsetHeight,
+                });
+            });
+        }
 
-        scroller.querySelectorAll('.cr-commit-boundary').forEach((node) => {
-            const y = node.offsetTop * scaleY;
-            ctx.fillStyle = 'rgba(88, 157, 246, 0.78)';
-            ctx.fillRect(0, y, w, 2.5);
-        });
+        const layout = computeMinimapLayout(totalH, h, commitSections);
+        this.minimapLayout = layout;
+
+        // Subtle muted band for the MR Description panel at the top
+        const descNode = scroller.querySelector('#cr-mr-desc');
+        if (descNode && descNode.offsetHeight > 0) {
+            const descTop = layout.docYToCanvasY(descNode.offsetTop);
+            const descBot = layout.docYToCanvasY(descNode.offsetTop + descNode.offsetHeight);
+            ctx.fillStyle = 'rgba(169, 183, 198, 0.14)';
+            ctx.fillRect(4, descTop, w - 8, Math.max(2, descBot - descTop));
+        }
+
+        // Draw commit blocks & generous visual commit separation bands
+        for (let k = 0; k < layout.commitBlocks.length; k++) {
+            const block = layout.commitBlocks[k];
+            if (k > 0 && layout.gapPx > 0) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
+                ctx.fillRect(0, block.gapTop, w, layout.gapPx);
+                const dividerY = block.mapTop - 2;
+                ctx.fillStyle = 'rgba(88, 157, 246, 0.92)';
+                ctx.fillRect(0, dividerY, w, 2.5);
+            } else {
+                ctx.fillStyle = 'rgba(88, 157, 246, 0.85)';
+                ctx.fillRect(0, block.mapTop, w, 2.5);
+            }
+        }
 
         scroller.querySelectorAll('.cr-test-separator').forEach((node) => {
-            const y = node.offsetTop * scaleY;
+            const y = layout.docYToCanvasY(node.offsetTop);
             ctx.fillStyle = 'rgba(209, 154, 102, 0.85)';
             ctx.fillRect(4, y, w - 8, 2);
         });
 
         for (const item of this.virtualItems) {
-            const topY = item.cardEl.offsetTop * scaleY;
-            const blockH = Math.max(3, item.cardEl.offsetHeight * scaleY);
+            const topY = layout.docYToCanvasY(item.cardEl.offsetTop);
+            const botY = layout.docYToCanvasY(item.cardEl.offsetTop + item.cardEl.offsetHeight);
+            const blockH = Math.max(3, botY - topY);
             const loaded = this.fileDiffCache.has(item.key);
             const seen = this.isFileSeen(item.path);
 
@@ -2464,10 +2811,20 @@ export class CrViewerController {
         const viewH = scroller.clientHeight;
         const mapH = wrap.clientHeight;
 
-        const lensH = Math.max(24, Math.min(mapH, (viewH / totalH) * mapH));
-        const maxScroll = Math.max(1, totalH - viewH);
-        const ratio = scroller.scrollTop / maxScroll;
-        const lensTop = ratio * Math.max(0, mapH - lensH);
+        let lensTop;
+        let lensH;
+        if (this.minimapLayout && this.minimapLayout.canvasH > 0) {
+            const topY = this.minimapLayout.docYToCanvasY(scroller.scrollTop);
+            const botY = this.minimapLayout.docYToCanvasY(scroller.scrollTop + viewH);
+            const scaleToWrap = mapH / this.minimapLayout.canvasH;
+            lensH = Math.max(24, Math.min(mapH, (botY - topY) * scaleToWrap));
+            lensTop = Math.max(0, Math.min(mapH - lensH, topY * scaleToWrap));
+        } else {
+            lensH = Math.max(24, Math.min(mapH, (viewH / totalH) * mapH));
+            const maxScroll = Math.max(1, totalH - viewH);
+            const ratio = scroller.scrollTop / maxScroll;
+            lensTop = ratio * Math.max(0, mapH - lensH);
+        }
 
         lens.style.height = `${lensH}px`;
         lens.style.transform = `translateY(${lensTop}px)`;

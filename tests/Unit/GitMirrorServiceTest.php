@@ -73,7 +73,13 @@ final class GitMirrorServiceTest extends TestCase
             "<?php\nclass App { public function run(): int { return 2; } }\n",
         );
         $this->git($workDir, ['add', '.']);
-        $this->git($workDir, ['commit', '-m', 'feat: return 2 and add test']);
+        $this->git($workDir, [
+            'commit',
+            '-m',
+            'feat: return 2 and add test',
+            '-m',
+            "Explain why return value changed.\n\n- Updates App::run()\n- Adds AppTest coverage",
+        ]);
         $commit1 = trim($this->git($workDir, ['rev-parse', 'HEAD']));
 
         file_put_contents($workDir . '/src/Helper.spec.ts', "test('helper', () => expect(true).toBe(true));\n");
@@ -134,11 +140,19 @@ final class GitMirrorServiceTest extends TestCase
         self::assertCount(1, $chunk0['commits']);
         self::assertTrue($chunk0['has_more']);
         self::assertSame($commit1, $chunk0['commits'][0]['sha']);
+        self::assertSame('feat: return 2 and add test', $chunk0['commits'][0]['title']);
+        self::assertSame(
+            "Explain why return value changed.\n\n- Updates App::run()\n- Adds AppTest coverage",
+            $chunk0['commits'][0]['description'],
+        );
+        self::assertSame($chunk0['commits'][0]['description'], $chunk0['commits'][0]['body']);
 
         $chunk1 = $service->extractDiff(42, $commit2, 'master', 'commits', 1, 1);
         self::assertCount(1, $chunk1['commits']);
         self::assertFalse($chunk1['has_more']);
         self::assertSame($commit2, $chunk1['commits'][0]['sha']);
+        self::assertSame('', $chunk1['commits'][0]['description']);
+        self::assertSame('', $chunk1['commits'][0]['body']);
 
         // Squashed diff: production files strictly before test files
         $squashed = $service->extractDiff(42, $commit2, 'master', 'squashed');
@@ -165,6 +179,12 @@ final class GitMirrorServiceTest extends TestCase
         self::assertSame(4, $manifestCommits['total_files']);
         self::assertCount(2, $manifestCommits['commits']);
         self::assertCount(2, $manifestCommits['initial_files']);
+        self::assertSame(
+            "Explain why return value changed.\n\n- Updates App::run()\n- Adds AppTest coverage",
+            $manifestCommits['commits'][0]['description'],
+        );
+        self::assertSame($manifestCommits['commits'][0]['description'], $manifestCommits['commits'][0]['body']);
+        self::assertSame('', $manifestCommits['commits'][1]['description']);
         /** @var list<array<string, mixed>> $mc0Files */
         $mc0Files = $manifestCommits['commits'][0]['files'];
         self::assertArrayNotHasKey('hunks', $mc0Files[0]);

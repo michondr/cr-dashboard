@@ -37,23 +37,37 @@ function safeHref(url) {
     return null;
 }
 
+function anchorAttrs(href, externalLinks) {
+    const escaped = escapeHtml(href);
+    if (externalLinks && /^https?:/i.test(href)) {
+        return `href="${escaped}" target="_blank" rel="noopener noreferrer"`;
+    }
+
+    return `href="${escaped}"`;
+}
+
 // Inline transforms over a single (raw, unescaped) line. Order matters: code
 // spans and links are protected first so emphasis never touches them.
-function inline(raw) {
+function inline(raw, { externalLinks = false } = {}) {
     let out = escapeHtml(raw);
+    const protectedTokens = [];
+    const protect = (markup) => {
+        const idx = protectedTokens.push(markup) - 1;
+        return `\u0000TOK${idx}\u0000`;
+    };
 
     // Inline code first; its content is already escaped and never re-parsed.
-    out = out.replace(/`([^`\n]+)`/g, (_, code) => `<code>${code}</code>`);
+    out = out.replace(/`([^`\n]+)`/g, (_, code) => protect(`<code>${code}</code>`));
 
-    // Images become links (tooltips must not embed remote images), links are
-    // validated so only safe schemes survive.
+    // Images become links (tooltips/panels must not embed remote images), links
+    // are validated so only safe schemes survive.
     out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
         const href = safeHref(url);
         if (!href) {
             return `![${alt}](${url})`;
         }
 
-        return `<a href="${escapeHtml(href)}">${escapeHtml(alt) || escapeHtml(href)}</a>`;
+        return protect(`<a ${anchorAttrs(href, externalLinks)}>${escapeHtml(alt) || escapeHtml(href)}</a>`);
     });
     out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
         const href = safeHref(url);
@@ -61,8 +75,26 @@ function inline(raw) {
             return `[${label}](${url})`;
         }
 
-        return `<a href="${escapeHtml(href)}">${label}</a>`;
+        return protect(`<a ${anchorAttrs(href, externalLinks)}>${label}</a>`);
     });
+
+    if (externalLinks) {
+        // Auto-link bare http(s):// URLs outside code and existing anchors.
+        out = out.replace(/(^|[\s(])(https?:\/\/[^\s<>"')]+)/g, (_, lead, rawUrl) => {
+            let trimmed = rawUrl;
+            let trailing = '';
+            while (/[.,;:!?]$/.test(trimmed)) {
+                trailing = trimmed.slice(-1) + trailing;
+                trimmed = trimmed.slice(0, -1);
+            }
+            const href = safeHref(trimmed);
+            if (!href) {
+                return `${lead}${rawUrl}`;
+            }
+
+            return `${lead}${protect(`<a ${anchorAttrs(href, true)}>${escapeHtml(href)}</a>`)}${trailing}`;
+        });
+    }
 
     // Bold, then italic, then strikethrough. Underscores only count as emphasis
     // when they sit on a word boundary, so `snake_case` is left alone.
@@ -71,16 +103,16 @@ function inline(raw) {
     out = out.replace(/(^|[\s([{`>])_([^_\n]+)_/g, '$1<em>$2</em>');
     out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-    return out;
+    return out.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => protectedTokens[Number(idx)] ?? '');
 }
 
 // A run of consecutive (already split) lines rendered as a paragraph; a single
 // newline becomes a line break, matching GitLab's description rendering.
-function paragraph(lines) {
-    return inline(lines.join('\n')).replace(/\n/g, '<br>');
+function paragraph(lines, opts) {
+    return inline(lines.join('\n'), opts).replace(/\n/g, '<br>');
 }
 
-function renderBlocks(lines) {
+function renderBlocks(lines, opts) {
     const html = [];
     let i = 0;
 
@@ -111,7 +143,7 @@ function renderBlocks(lines) {
         const heading = /^(#{1,6})\s+(.*)$/.exec(line);
         if (heading) {
             const level = heading[1].length;
-            html.push(`<h${level}>${inline(heading[2])}</h${level}>`);
+            html.push(`<h${level}>${inline(heading[2], opts)}</h${level}>`);
             i++;
             continue;
         }
@@ -123,7 +155,7 @@ function renderBlocks(lines) {
                 buffer.push(lines[i].replace(/^>\s?/, ''));
                 i++;
             }
-            html.push(`<blockquote>${paragraph(buffer)}</blockquote>`);
+            html.push(`<blockquote>${paragraph(buffer, opts)}</blockquote>`);
             continue;
         }
 
@@ -141,10 +173,10 @@ function renderBlocks(lines) {
                     const rest = item.replace(/^\[[ xX]\]\s+/, '');
                     const box = `<input type="checkbox" disabled${checked ? ' checked' : ''}>`;
 
-                    return `<li>${box}${inline(rest)}</li>`;
+                    return `<li class="md-task-item">${box}<span>${inline(rest, opts)}</span></li>`;
                 }
 
-                return `<li>${inline(item)}</li>`;
+                return `<li>${inline(item, opts)}</li>`;
             }).join('');
             html.push(`<ul>${items}</ul>`);
             continue;
@@ -157,7 +189,7 @@ function renderBlocks(lines) {
                 buffer.push(lines[i].replace(/^\s*\d+[.)]\s+/, ''));
                 i++;
             }
-            const items = buffer.map((item) => `<li>${inline(item)}</li>`).join('');
+            const items = buffer.map((item) => `<li>${inline(item, opts)}</li>`).join('');
             html.push(`<ol>${items}</ol>`);
             continue;
         }
@@ -171,16 +203,16 @@ function renderBlocks(lines) {
         while (i < lines.length && lines[i].trim() === '') {
             i++;
         }
-        html.push(`<p>${paragraph(buffer)}</p>`);
+        html.push(`<p>${paragraph(buffer, opts)}</p>`);
     }
 
     return html.join('\n');
 }
 
-export function renderMarkdown(source) {
+export function renderMarkdown(source, opts = {}) {
     if (!source) {
         return '';
     }
 
-    return renderBlocks(String(source).replace(/\r\n/g, '\n').split('\n'));
+    return renderBlocks(String(source).replace(/\r\n/g, '\n').split('\n'), opts);
 }

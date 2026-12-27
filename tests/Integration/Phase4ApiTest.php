@@ -10,6 +10,7 @@ use App\Config\SecretCipher;
 use App\Config\SettingsStore;
 use App\Controller\CheckpointController;
 use App\Controller\CoverageController;
+use App\Controller\DiffController;
 use App\Controller\DiscussionController;
 use App\Controller\TogglController;
 use App\Metrics\LeaderboardCalculator;
@@ -17,9 +18,12 @@ use App\Metrics\MetricCalculator;
 use App\ReadModel\ApiBuilder;
 use App\ReadModel\Dataset;
 use App\ReadModel\DbalDatasetRepository;
+use App\ReadModel\KanbanClassifier;
 use App\Review\Application\Sync\Synchronizer;
 use App\Review\Infrastructure\Coverage\CoverageCacheStore;
 use App\Review\Infrastructure\Coverage\CoverageService;
+use App\Review\Infrastructure\Git\GitMirrorService;
+use App\Review\Infrastructure\Git\ProcessGitCommandRunner;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use App\Review\Infrastructure\GitLab\GitLabHealthService;
 use App\Review\Infrastructure\GitLab\GitLabReviewActionClientInterface;
@@ -45,13 +49,18 @@ use Symfony\Component\HttpFoundation\Request;
 
 use function array_column;
 use function count;
+use function file_put_contents;
 use function gzencode;
 use function is_array;
 use function json_decode;
 use function json_encode;
+use function mkdir;
 use function str_contains;
 use function str_ends_with;
+use function sys_get_temp_dir;
 use function time;
+use function trim;
+use function uniqid;
 
 final class Phase4ApiTest extends TestCase
 {
@@ -786,6 +795,80 @@ final class Phase4ApiTest extends TestCase
         self::assertStringContainsString('[REDACTED]', $body['error']);
     }
 
+    public function testDiffManifestLazilyBackfillsNullDescriptionAndDoesNotRefetchEmpty(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/cr-diff-desc-test-' . uniqid('', true);
+        $workDir = $tmpDir . '/work';
+        $reposDir = $tmpDir . '/repos';
+        mkdir($workDir, 0775, true);
+        mkdir($reposDir, 0775, true);
+
+        $runner = new ProcessGitCommandRunner();
+
+        $this->runGit($runner, $workDir, ['init', '-b', 'master']);
+        $this->runGit($runner, $workDir, ['config', 'user.name', 'Test Author']);
+        $this->runGit($runner, $workDir, ['config', 'user.email', 'test@example.test']);
+        file_put_contents($workDir . '/app.php', "<?php\nreturn 1;\n");
+        $this->runGit($runner, $workDir, ['add', '.']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'chore: init']);
+        $this->runGit($runner, $workDir, ['checkout', '-b', 'feat/desc']);
+        file_put_contents($workDir . '/app.php', "<?php\nreturn 2;\n");
+        $this->runGit($runner, $workDir, ['add', '.']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'feat: bump return value']);
+        $headSha = trim($this->runGit($runner, $workDir, ['rev-parse', 'HEAD']));
+        $this->runGit($runner, $tmpDir, ['clone', '--bare', $workDir, $reposDir . '/10.git']);
+
+        $this->seedMr(831, 10, 83, $headSha);
+        $this->seedMr(832, 10, 84, $headSha);
+        $this->seedMr(833, 10, 85, $headSha);
+        $this->connection->executeStatement('UPDATE merge_requests SET description = NULL WHERE id IN (831, 832, 833)');
+
+        $fakeClient = new FakeGitLabClient();
+        $fakeClient->mergeRequestByIid[83] = ['id' => 831, 'iid' => 83, 'description' => "## Hello\nBackfilled!"];
+        $fakeClient->mergeRequestByIid[84] = ['id' => 832, 'iid' => 84, 'description' => ''];
+        // MR 85 intentionally missing in FakeGitLabClient -> throws GitLabException (offline resilience!)
+
+        $mirrorConfig = TestAppConfig::create(null, ['gitReposDir' => $reposDir]);
+        $controller = new DiffController(
+            new DbalMergeRequestRepository($this->connection),
+            new DbalDatasetRepository($this->connection),
+            new GitMirrorService($mirrorConfig, null, $runner),
+            new KanbanClassifier(),
+            $fakeClient,
+        );
+
+        // 1. MR 831: NULL in DB -> fetched once from GitLab, returned & saved in Postgres
+        $resp1 = $controller->diff(831, Request::create('/api/mrs/831/diff?manifest=1&mode=commits'));
+        self::assertSame(200, $resp1->getStatusCode());
+        $body1 = $this->decodeJson($resp1->getContent());
+        self::assertSame("## Hello\nBackfilled!", $body1['description']);
+        self::assertSame(1, $fakeClient->mergeRequestCalls);
+
+        // Second call hits DB without calling GitLab again
+        $resp1Again = $controller->diff(831, Request::create('/api/mrs/831/diff?manifest=1&mode=commits'));
+        self::assertSame("## Hello\nBackfilled!", $this->decodeJson($resp1Again->getContent())['description']);
+        self::assertSame(1, $fakeClient->mergeRequestCalls);
+
+        // 2. MR 832: empty description from GitLab -> stored as '' (not NULL) so never re-fetched!
+        $resp2 = $controller->diff(832, Request::create('/api/mrs/832/diff?manifest=1&mode=commits'));
+        self::assertSame('', $this->decodeJson($resp2->getContent())['description']);
+        self::assertSame(2, $fakeClient->mergeRequestCalls);
+        $stored832 = (new DbalMergeRequestRepository($this->connection))->findById(832);
+        self::assertNotNull($stored832);
+        self::assertSame('', $stored832['description']);
+
+        $resp2Again = $controller->diff(832, Request::create('/api/mrs/832/diff?manifest=1&mode=commits'));
+        self::assertSame('', $this->decodeJson($resp2Again->getContent())['description']);
+        self::assertSame(2, $fakeClient->mergeRequestCalls);
+
+        // 3. MR 833: GitLab error during lazy backfill never breaks diff loading!
+        $resp3 = $controller->diff(833, Request::create('/api/mrs/833/diff?manifest=1&mode=commits'));
+        self::assertSame(200, $resp3->getStatusCode());
+        $body3 = $this->decodeJson($resp3->getContent());
+        self::assertSame('', $body3['description']);
+        self::assertSame(1, $body3['total_files']);
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();
@@ -931,6 +1014,19 @@ final class Phase4ApiTest extends TestCase
                 return ['status' => 200, 'body' => '{"id":"' . $discussionId . '"}', 'seconds' => 0.01];
             }
         };
+    }
+
+    /**
+     * @param list<string> $args
+     */
+    private function runGit(ProcessGitCommandRunner $runner, string $cwd, array $args): string
+    {
+        $res = $runner->run($args, $cwd);
+        if (!$res->isSuccess()) {
+            self::fail('git failed: ' . $res->stderr);
+        }
+
+        return $res->stdout;
     }
 
     /**

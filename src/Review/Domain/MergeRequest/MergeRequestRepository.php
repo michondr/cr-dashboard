@@ -18,6 +18,12 @@ interface MergeRequestRepository
     public function upsert(array $mr): void;
 
     /**
+     * Persists a lazily backfilled MR description (storing empty string when
+     * the MR has no description so subsequent opens do not re-fetch it).
+     */
+    public function updateDescription(int $id, string $description): void;
+
+    /**
      * @return array<string, int|float|string|null>|null
      */
     public function findById(int $id): null|array;

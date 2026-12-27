@@ -9,6 +9,7 @@ use App\ReadModel\KanbanClassifier;
 use App\Review\Domain\MergeRequest\MergeRequestRepository;
 use App\Review\Infrastructure\Git\GitDiffParser;
 use App\Review\Infrastructure\Git\GitMirrorService;
+use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
@@ -37,6 +38,7 @@ final class DiffController
         private readonly DatasetRepository $datasetRepository,
         private readonly GitMirrorService $gitMirror,
         private readonly KanbanClassifier $kanbanClassifier = new KanbanClassifier(),
+        private readonly null|GitLabClientInterface $gitlabClient = null,
     ) {
     }
 
@@ -158,13 +160,50 @@ final class DiffController
         }
 
         $commitsBehind = $this->gitMirror->commitsBehindTarget($projectId, $headSha, $targetBranch);
+        $description = $this->resolveDescription($id, $mr, $projectId, $manifestOnly);
 
         return new JsonResponse([
             'mr_id' => $id,
             'project_id' => $projectId,
             'commits_behind_target' => $commitsBehind,
+            'description' => $description,
             ...$diff,
         ]);
+    }
+
+    /**
+     * Returns the MR's cached description, lazily backfilling once from GitLab
+     * when the manifest is opened for an MR whose stored description is NULL
+     * (persisting `''` when empty so empty descriptions are not re-fetched).
+     *
+     * @param array<string, int|float|string|null> $mr
+     */
+    private function resolveDescription(int $id, array $mr, int $projectId, bool $manifestOnly): string
+    {
+        $stored = $mr['description'] ?? null;
+        if ($stored !== null) {
+            return (string) $stored;
+        }
+        if (!$manifestOnly || $this->gitlabClient === null) {
+            return '';
+        }
+
+        $iid = (int) ($mr['iid'] ?? 0);
+        if ($iid <= 0) {
+            return '';
+        }
+
+        try {
+            $remote = $this->gitlabClient->mergeRequest($projectId, $iid);
+            $raw = $remote['description'] ?? null;
+            $description = is_string($raw) ? $raw : '';
+            $this->mergeRequests->updateDescription($id, $description);
+
+            return $description;
+        } catch (Throwable) {
+            // Never break diff loading if GitLab is unreachable or returns an error.
+            return '';
+        }
     }
 
     /**

@@ -73,3 +73,26 @@ test('renders blockquotes and horizontal rules', () => {
     assert.ok(html.includes('<blockquote>quoted text</blockquote>'));
     assert.ok(html.includes('<hr>'));
 });
+
+test('externalLinks option adds target=_blank rel=noopener noreferrer and safely auto-links bare URLs without touching code or XSS', () => {
+    const md = [
+        '## MR Notes',
+        '',
+        'See [Design doc](https://docs.example.test/spec?a=1&b=2) or https://gitlab.example.test/issues/42.',
+        'Keep `https://code.example.test/ignored` literal and block [bad](javascript:alert(1)).',
+        '',
+        '- [x] Verified `<script>alert("xss")</script>` is escaped',
+        '- [ ] Follow-up check',
+    ].join('\n');
+
+    const html = renderMarkdown(md, { externalLinks: true });
+    assert.ok(html.includes('<h2>MR Notes</h2>'));
+    assert.ok(html.includes('<a href="https://docs.example.test/spec?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Design doc</a>'));
+    assert.ok(html.includes('<a href="https://gitlab.example.test/issues/42" target="_blank" rel="noopener noreferrer">https://gitlab.example.test/issues/42</a>.'));
+    assert.ok(html.includes('<code>https://code.example.test/ignored</code>'));
+    assert.ok(!html.includes('href="javascript:'));
+    assert.ok(!html.includes('<script>'));
+    assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
+    assert.ok(html.includes('<input type="checkbox" disabled checked>'));
+    assert.ok(html.includes('<input type="checkbox" disabled>'));
+});

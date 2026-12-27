@@ -514,7 +514,9 @@ final class Synchronizer
             'iid' => $this->intValue($mr, 'iid'),
             'project_id' => $projectId,
             'title' => $this->stringValue($mr, 'title'),
-            'description' => $this->nullableStringValue($mr, 'description'),
+            'description' => array_key_exists('description', $mr)
+                ? (is_string($mr['description']) ? $mr['description'] : '')
+                : null,
             'author_id' => $authorId,
             'state' => $state,
             'draft' => $this->boolValue($mr, 'draft') ? 1 : 0,

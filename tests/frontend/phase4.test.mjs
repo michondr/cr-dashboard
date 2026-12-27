@@ -50,6 +50,7 @@ import {
     resolveNoteWebUrl,
     resolveFileCopyPath,
     copyTextToClipboard,
+    computeMinimapLayout,
 } from '../../public/cr-viewer.js';
 
 function memoryStorage() {
@@ -559,4 +560,39 @@ test('nginx serves Cache-Control: no-cache for HTML/CSS/JS and index.html busts 
             `importmap should cache-bust ${key}`,
         );
     }
+});
+
+test('computeMinimapLayout inserts clear visual gaps between commits with accurate bi-directional mapping and hit-testing', () => {
+    const layout = computeMinimapLayout(4000, 400, [
+        { sha: 'c1', shortSha: 'c1', index: 0, totalCommits: 3, title: 'Commit 1', description: 'Body 1', docTop: 200, docBottom: 1500 },
+        { sha: 'c2', shortSha: 'c2', index: 1, totalCommits: 3, title: 'Commit 2', description: 'Body 2', docTop: 1500, docBottom: 2800 },
+        { sha: 'c3', shortSha: 'c3', index: 2, totalCommits: 3, title: 'Commit 3', description: '', docTop: 2800, docBottom: 4000 },
+    ]);
+
+    assert.equal(layout.gapPx, 14);
+    assert.equal(layout.commitBlocks.length, 3);
+    assert.equal(layout.docYToCanvasY(0), 0);
+    assert.ok(Math.abs(layout.docYToCanvasY(4000) - 400) < 0.001);
+
+    // Visual gap between end of commit 0 and start of commit 1 equals gapPx
+    const beforeC2 = layout.docYToCanvasY(1499.999);
+    const atC2 = layout.docYToCanvasY(1500);
+    assert.ok(atC2 - beforeC2 >= 13.5);
+
+    // Clicking inside the gap before commit 2 snaps cleanly to commit 2's docTop
+    const midGapY = layout.commitBlocks[1].gapTop + layout.gapPx / 2;
+    assert.equal(layout.canvasYToDocY(midGapY), 1500);
+    assert.equal(layout.hitTestCommit(midGapY).sha, 'c2');
+
+    // Round-trip doc -> canvas -> doc inside commit 3 stays exact
+    const c3CanvasY = layout.docYToCanvasY(3400);
+    assert.ok(Math.abs(layout.canvasYToDocY(c3CanvasY) - 3400) < 0.5);
+    assert.equal(layout.hitTestCommit(c3CanvasY).sha, 'c3');
+
+    // Squashed mode (0 commits) uses clean linear mapping with 0 gap
+    const squashed = computeMinimapLayout(2000, 500, []);
+    assert.equal(squashed.gapPx, 0);
+    assert.equal(squashed.docYToCanvasY(1000), 250);
+    assert.equal(squashed.canvasYToDocY(250), 1000);
+    assert.equal(squashed.hitTestCommit(250), null);
 });

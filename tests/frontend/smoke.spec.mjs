@@ -2433,3 +2433,196 @@ test('Settings -> Toggl & Templates supports Up/Down and drag reordering, persis
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR Viewer renders MR description above diffs, minimap commit separation + hover popup (Left & Right), and clickable sticky commit bar expand/collapse', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9850,
+            iid: 985,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-985',
+            title: 'REC-985 - Rich MR description and multi-line commits',
+            description: [
+                '## Overview',
+                '',
+                'Implements **safe rendering** with `renderMarkdown()` and link [RFC](https://docs.example.test/rfc).',
+                '',
+                '- [x] Rendered above first commit',
+                '- [ ] Follow-up cleanup <script>alert("xss")</script>',
+                '',
+                '```php',
+                'return true;',
+                '```',
+            ].join('\n'),
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:30:00+00:00',
+            updated_at: '2026-11-24T15:35:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/985',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 168,
+            deletions: 48,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/mr-desc-and-minimap',
+            head_sha: 'c9850big200',
+            __largeFileCount: 12,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9850"]');
+    await page.locator('.mr-row[data-mr-id="9850"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // 1. MR Description panel renders ABOVE the first commit with XSS-safe Markdown
+    const descPanel = page.locator('#cr-mr-desc');
+    await expect(descPanel).toBeVisible();
+    await expect(descPanel.locator('h2')).toHaveText('Overview');
+    await expect(descPanel.locator('strong')).toHaveText('safe rendering');
+    await expect(descPanel.locator('code').first()).toHaveText('renderMarkdown()');
+    await expect(descPanel.locator('pre code')).toHaveText('return true;');
+    const rfcLink = descPanel.locator('a', { hasText: 'RFC' });
+    await expect(rfcLink).toHaveAttribute('href', 'https://docs.example.test/rfc');
+    await expect(rfcLink).toHaveAttribute('target', '_blank');
+    await expect(rfcLink).toHaveAttribute('rel', 'noopener noreferrer');
+    await expect(descPanel.locator('input[type="checkbox"][checked]')).toHaveCount(1);
+    await expect(descPanel.locator('input[type="checkbox"]:not([checked])')).toHaveCount(1);
+    expect(await descPanel.locator('script').count()).toBe(0);
+    await expect(descPanel).toContainText('<script>alert("xss")</script>');
+
+    const aboveDiffs = await page.evaluate(() => {
+        const descRect = document.getElementById('cr-mr-desc').getBoundingClientRect();
+        const firstCommitRect = document.querySelector('.cr-commit-section').getBoundingClientRect();
+        return descRect.bottom <= firstCommitRect.top + 2;
+    });
+    expect(aboveDiffs).toBe(true);
+
+    // Collapse & re-expand MR description toggle
+    await page.locator('#btn-cr-desc-toggle').click();
+    await expect(page.locator('#btn-cr-desc-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#cr-mr-desc-body')).toBeHidden();
+    await page.locator('#btn-cr-desc-toggle').click();
+    await expect(page.locator('#btn-cr-desc-toggle')).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('#cr-mr-desc-body')).toBeVisible();
+
+    // 2. Scroll past MR Description into file 0 -> sticky commit bar + sticky file header pin flush;
+    //    clicking sticky commit bar expands full commit title + multi-line body while keeping file header flush!
+    const measureFlush = () => page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = scroller.querySelector('.cr-file-card');
+        const section = card.closest('.cr-commit-section');
+        const boundary = section.querySelector('.cr-commit-boundary');
+        const head = card.querySelector('.cr-file-head');
+        const bRect = boundary.getBoundingClientRect();
+        const hRect = head.getBoundingClientRect();
+        return {
+            commitHeight: bRect.height,
+            commitBottom: bRect.bottom,
+            headTop: hRect.top,
+            gap: hRect.top - bRect.bottom,
+        };
+    });
+
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = scroller.querySelector('.cr-file-card');
+        scroller.scrollTop = card.offsetTop + 180;
+    });
+    await page.waitForTimeout(100);
+    const beforeExpand = await measureFlush();
+    expect(beforeExpand.gap).toBeGreaterThanOrEqual(-0.5);
+    expect(beforeExpand.gap).toBeLessThanOrEqual(1);
+
+    const firstCommitToggle = page.locator('.cr-commit-section').first().locator('.cr-commit-card-toggle');
+    await expect(firstCommitToggle).toHaveAttribute('aria-expanded', 'false');
+    await firstCommitToggle.click();
+    await expect(firstCommitToggle).toHaveAttribute('aria-expanded', 'true');
+    const expandedPanel = page.locator('.cr-commit-section').first().locator('.cr-commit-desc-panel');
+    await expect(expandedPanel).toBeVisible();
+    await expect(expandedPanel.locator('.cr-commit-desc-full-title')).toContainText('feat: large refactor across core modules');
+    await expect(expandedPanel.locator('.cr-commit-desc-body')).toContainText('Splits monolithic handlers into focused services.');
+    await expect(expandedPanel.locator('.cr-commit-desc-body')).toContainText('Preserves API payload compatibility');
+
+    await page.waitForTimeout(100);
+    const whileExpanded = await measureFlush();
+    expect(whileExpanded.commitHeight).toBeGreaterThan(beforeExpand.commitHeight + 25);
+    expect(whileExpanded.gap).toBeGreaterThanOrEqual(-0.5);
+    expect(whileExpanded.gap).toBeLessThanOrEqual(1);
+
+    // Collapse sticky commit description again -> file header snaps flush back up
+    await firstCommitToggle.click();
+    await expect(expandedPanel).toBeHidden();
+    await page.waitForTimeout(100);
+    const afterCollapse = await measureFlush();
+    expect(Math.abs(afterCollapse.commitHeight - beforeExpand.commitHeight)).toBeLessThanOrEqual(1);
+    expect(afterCollapse.gap).toBeGreaterThanOrEqual(-0.5);
+    expect(afterCollapse.gap).toBeLessThanOrEqual(1);
+
+    // 3. Minimap hover popup (Right minimap -> popup to the LEFT of minimap, pointer-events: none)
+    const canvasWrap = page.locator('.minimap-canvas-wrap');
+    const minimapBox = await page.locator('#cr-minimap').boundingBox();
+    const wrapBox = await canvasWrap.boundingBox();
+    const pop = page.locator('#cr-minimap-commit-popover');
+
+    // Hover top commit block in Right minimap
+    await page.mouse.move(wrapBox.x + wrapBox.width / 2, wrapBox.y + 40);
+    await expect(pop).toBeVisible();
+    await expect(pop.locator('.minimap-pop-title')).toContainText('feat: large refactor across core modules');
+    await expect(pop.locator('.minimap-pop-body')).toContainText('Splits monolithic handlers into focused services.');
+    const rightPopGeom = await pop.evaluate((el) => ({
+        rect: el.getBoundingClientRect().toJSON(),
+        pointerEvents: getComputedStyle(el).pointerEvents,
+        viewportH: window.innerHeight,
+    }));
+    expect(rightPopGeom.pointerEvents).toBe('none');
+    expect(rightPopGeom.rect.right).toBeLessThanOrEqual(minimapBox.x + 1);
+    expect(rightPopGeom.rect.top).toBeGreaterThanOrEqual(0);
+    expect(rightPopGeom.rect.bottom).toBeLessThanOrEqual(rightPopGeom.viewportH);
+
+    // Hover lower commit block -> updates to Commit 2 title & description
+    await page.mouse.move(wrapBox.x + wrapBox.width / 2, wrapBox.y + wrapBox.height - 40);
+    await expect(pop.locator('.minimap-pop-title')).toContainText('feat: secondary batch of module updates & tests');
+    await expect(pop.locator('.minimap-pop-body')).toContainText('Completes migration of remaining module boundaries');
+
+    // Switch minimap to Left -> hover displays popup to the RIGHT of the minimap
+    await page.locator('#cr-minimap-select').selectOption('left');
+    await expect(page.locator('#cr-minimap')).toHaveClass(/is-left/);
+    const leftMinimapBox = await page.locator('#cr-minimap').boundingBox();
+    const leftWrapBox = await page.locator('.minimap-canvas-wrap').boundingBox();
+    await page.mouse.move(leftWrapBox.x + leftWrapBox.width / 2, leftWrapBox.y + 40);
+    await expect(pop).toBeVisible();
+    const leftPopRect = await pop.boundingBox();
+    expect(leftPopRect.x).toBeGreaterThanOrEqual(leftMinimapBox.x + leftMinimapBox.width - 1);
+
+    // Moving cursor away hides popup
+    await page.mouse.move(leftMinimapBox.x + leftMinimapBox.width + 260, leftWrapBox.y + 40);
+    await expect(pop).toBeHidden();
+
+    // Restore minimap to Right and verify empty-description MR (MR 212) shows compact muted bar
+    await page.locator('#cr-minimap-select').selectOption('right');
+    await page.locator('#btn-cr-back').click();
+    await page.locator('.mr-row[data-mr-id="212"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-mr-desc')).toHaveClass(/is-empty/);
+    await expect(page.locator('#cr-mr-desc')).toContainText('No description provided.');
+    await expect(page.locator('#btn-cr-desc-toggle')).toHaveCount(0);
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
