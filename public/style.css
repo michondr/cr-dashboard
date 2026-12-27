@@ -2330,6 +2330,31 @@ a.ci-icon-link:focus-visible {
     background: color-mix(in srgb, var(--ok) 14%, var(--bg));
     color: var(--ok);
 }
+.cr-commit-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 4px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+}
+.cr-commit-nav-btn {
+    min-height: 22px;
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+}
+.cr-commit-counter {
+    padding: 0 6px;
+    color: var(--text-dim);
+    white-space: nowrap;
+}
+.cr-commit-card.is-vim-flash {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
+}
 
 .cr-banners {
     display: flex;
@@ -3139,12 +3164,57 @@ a.ci-icon-link:focus-visible {
     right: 22px;
     bottom: 22px;
     z-index: 70;
-    width: 280px;
+    width: 340px;
+    max-height: calc(100vh - 64px);
+    overflow-y: auto;
     padding: 12px 14px;
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-pop);
+}
+
+/* Settings -> Keyboard Shortcuts */
+.shortcut-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.shortcut-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+}
+.shortcut-row.is-recording {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+}
+.shortcut-label-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.shortcut-action-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+}
+.shortcut-keys-col {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+.shortcut-actions-col {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
 }
 .vim-help-head {
     display: flex;

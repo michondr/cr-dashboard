@@ -27,6 +27,16 @@ import {
 } from './toggl.js';
 import { loadViewerPrefs, saveViewerPrefs } from './viewer-prefs.js';
 import { loadHiddenUsers, saveHiddenUsers, isUserHidden, toggleHiddenUser } from './hidden-users.js';
+import {
+    CR_SHORTCUT_ACTIONS,
+    DEFAULT_CR_SHORTCUTS,
+    eventToKeyCombo,
+    loadShortcuts,
+    saveShortcuts,
+    resetShortcuts,
+    findShortcutConflicts,
+    formatKeyCombo,
+} from './shortcuts.js';
 import { setPullActivity, triggerApiShot } from './activity.js';
 
 const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
@@ -76,6 +86,7 @@ export class Phase2UiController {
         onTriggerRefresh,
         onSettingsSaved,
         onViewerPrefsChanged,
+        onShortcutsChanged,
         getActiveUserName,
         getAllUsers,
         onHiddenUsersChanged,
@@ -84,6 +95,7 @@ export class Phase2UiController {
         this.onTriggerRefresh = onTriggerRefresh || (() => {});
         this.onSettingsSaved = onSettingsSaved || (() => {});
         this.onViewerPrefsChanged = onViewerPrefsChanged || (() => {});
+        this.onShortcutsChanged = onShortcutsChanged || (() => {});
         this.getActiveUserName = getActiveUserName || (() => '');
         this.getAllUsers = getAllUsers || (() => []);
         this.onHiddenUsersChanged = onHiddenUsersChanged || (() => {});
@@ -92,6 +104,10 @@ export class Phase2UiController {
         this.togglConfig = loadTogglConfig();
         this.viewerPrefs = loadViewerPrefs();
         this.hiddenUsers = loadHiddenUsers();
+        this.shortcuts = loadShortcuts();
+        this.recordingShortcutAction = null;
+        this.shortcutConflictWarning = null;
+        this.boundShortcutCapture = null;
         this.hiddenUsersQuery = '';
         this.serverSettings = null;
         this.schedules = [];
@@ -135,6 +151,7 @@ export class Phase2UiController {
 
         document.querySelectorAll('#settings-nav .settings-tab').forEach((btn) => {
             btn.addEventListener('click', () => {
+                this.stopShortcutRecording();
                 this.settingsTab = btn.dataset.stab || 'gitlab';
                 this.renderSettingsModal();
             });
@@ -195,6 +212,7 @@ export class Phase2UiController {
         }
 
         document.addEventListener('keydown', (e) => {
+            if (this.recordingShortcutAction) return;
             if (e.key === 'Escape') {
                 const settingsModal = document.getElementById('settings-modal');
                 if (settingsModal && !settingsModal.hidden && !this.wizardMode) {
@@ -283,6 +301,7 @@ export class Phase2UiController {
     }
 
     closeSettingsModal() {
+        this.stopShortcutRecording();
         const modal = document.getElementById('settings-modal');
         if (modal) modal.hidden = true;
         this.wizardMode = false;
@@ -308,6 +327,8 @@ export class Phase2UiController {
             this.renderSettingsTheme(content);
         } else if (this.settingsTab === 'viewer') {
             this.renderSettingsViewer(content);
+        } else if (this.settingsTab === 'shortcuts') {
+            this.renderSettingsShortcuts(content);
         } else if (this.settingsTab === 'users') {
             this.renderSettingsUsers(content);
         } else if (this.settingsTab === 'toggl') {
@@ -1866,6 +1887,167 @@ export class Phase2UiController {
             bar.append(msg, retryBtn, dismissBtn);
             slot.appendChild(bar);
         }
+    }
+
+    stopShortcutRecording() {
+        if (this.boundShortcutCapture) {
+            window.removeEventListener('keydown', this.boundShortcutCapture, true);
+            this.boundShortcutCapture = null;
+        }
+        this.recordingShortcutAction = null;
+    }
+
+    startShortcutRecording(actionId) {
+        this.stopShortcutRecording();
+        this.recordingShortcutAction = actionId;
+        this.shortcutConflictWarning = null;
+
+        this.boundShortcutCapture = (e) => {
+            if (!this.recordingShortcutAction) return;
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+                this.stopShortcutRecording();
+                this.renderSettingsModal();
+                return;
+            }
+
+            const combo = eventToKeyCombo(e);
+            if (!combo) return; // Ignore bare modifier presses
+
+            const currentAction = this.recordingShortcutAction;
+            const conflicts = findShortcutConflicts(this.shortcuts, currentAction, combo);
+            const nextMap = { ...this.shortcuts };
+
+            // Keep ArrowDown/ArrowUp smooth companion when binding a letter for scrollDown/scrollUp
+            if (currentAction === 'scrollDown' && combo !== 'ArrowDown') {
+                nextMap[currentAction] = [combo, 'ArrowDown'];
+            } else if (currentAction === 'scrollUp' && combo !== 'ArrowUp') {
+                nextMap[currentAction] = [combo, 'ArrowUp'];
+            } else {
+                nextMap[currentAction] = [combo];
+            }
+
+            this.shortcuts = saveShortcuts(nextMap);
+            this.stopShortcutRecording();
+            if (conflicts.length > 0) {
+                const names = conflicts.map((c) => c.label).join(', ');
+                this.shortcutConflictWarning = `Key "${formatKeyCombo(combo)}" is also bound to: ${names}.`;
+            } else {
+                this.shortcutConflictWarning = null;
+            }
+            this.onShortcutsChanged(this.shortcuts);
+            this.renderSettingsModal();
+        };
+
+        window.addEventListener('keydown', this.boundShortcutCapture, true);
+        this.renderSettingsModal();
+    }
+
+    renderSettingsShortcuts(container) {
+        this.shortcuts = loadShortcuts();
+
+        const wrap = el('div', 'settings-section');
+        const topRow = el('div', 'settings-head-row');
+        const headingGroup = el('div', '');
+        headingGroup.append(
+            el('h3', 'settings-h3', 'CR Viewer Keyboard Shortcuts'),
+            el('p', 'muted-sm', 'Click Record on any action and press a key or modifier combo (e.g. Ctrl+d, Shift+n). Press Esc to cancel recording. Stored in this browser.'),
+        );
+        const resetAllBtn = el('button', 'btn btn-secondary btn-xs', 'Reset to defaults');
+        resetAllBtn.id = 'btn-shortcuts-reset';
+        resetAllBtn.type = 'button';
+        resetAllBtn.addEventListener('click', () => {
+            this.stopShortcutRecording();
+            this.shortcutConflictWarning = null;
+            this.shortcuts = resetShortcuts();
+            this.onShortcutsChanged(this.shortcuts);
+            this.renderSettingsModal();
+            showToast('Keyboard shortcuts reset to defaults.', 'info');
+        });
+        topRow.append(headingGroup, resetAllBtn);
+        wrap.appendChild(topRow);
+
+        if (this.shortcutConflictWarning) {
+            const warn = el('div', 'cr-banner is-warn');
+            warn.id = 'shortcut-conflict-warning';
+            warn.setAttribute('role', 'alert');
+            warn.textContent = this.shortcutConflictWarning;
+            wrap.appendChild(warn);
+        }
+
+        const list = el('div', 'shortcut-list');
+        list.id = 'settings-shortcut-list';
+
+        for (const action of CR_SHORTCUT_ACTIONS) {
+            const isRecording = this.recordingShortcutAction === action.id;
+            const boundKeys = Array.isArray(this.shortcuts[action.id]) ? this.shortcuts[action.id] : [];
+            const row = el('div', `shortcut-row ${isRecording ? 'is-recording' : ''}`);
+            row.dataset.shortcutAction = action.id;
+
+            const labelCol = el('div', 'shortcut-label-col');
+            labelCol.appendChild(el('span', 'shortcut-label', action.label));
+            const defaultLabel = action.defaults.map(formatKeyCombo).join(' / ');
+            labelCol.appendChild(el('span', 'muted-xs mono-xs', `Default: ${defaultLabel}`));
+
+            const keysCol = el('div', 'shortcut-keys-col');
+            if (isRecording) {
+                keysCol.appendChild(el('span', 'shortcut-recording-pill mono-xs', 'Press key… (Esc cancels)'));
+            } else if (boundKeys.length === 0) {
+                keysCol.appendChild(el('span', 'muted-xs', 'Unbound'));
+            } else {
+                boundKeys.forEach((combo, idx) => {
+                    if (idx > 0) keysCol.appendChild(el('span', 'muted-xs', '/'));
+                    const kbd = document.createElement('kbd');
+                    kbd.textContent = formatKeyCombo(combo);
+                    keysCol.appendChild(kbd);
+                });
+            }
+
+            const actionsCol = el('div', 'shortcut-actions-col');
+            const recBtn = el('button', `btn ${isRecording ? 'btn-primary' : 'btn-secondary'} btn-xs`, isRecording ? 'Cancel' : 'Record…');
+            recBtn.type = 'button';
+            recBtn.dataset.recordAction = action.id;
+            recBtn.addEventListener('click', () => {
+                if (isRecording) {
+                    this.stopShortcutRecording();
+                    this.renderSettingsModal();
+                } else {
+                    this.startShortcutRecording(action.id);
+                }
+            });
+
+            const clearBtn = el('button', 'btn btn-ghost btn-xs', 'Clear');
+            clearBtn.type = 'button';
+            clearBtn.disabled = boundKeys.length === 0;
+            clearBtn.addEventListener('click', () => {
+                this.stopShortcutRecording();
+                this.shortcutConflictWarning = null;
+                this.shortcuts = saveShortcuts({ ...this.shortcuts, [action.id]: [] });
+                this.onShortcutsChanged(this.shortcuts);
+                this.renderSettingsModal();
+            });
+
+            const defBtn = el('button', 'btn btn-ghost btn-xs', 'Default');
+            defBtn.type = 'button';
+            const isDefault = JSON.stringify(boundKeys) === JSON.stringify(DEFAULT_CR_SHORTCUTS[action.id]);
+            defBtn.disabled = isDefault;
+            defBtn.addEventListener('click', () => {
+                this.stopShortcutRecording();
+                this.shortcutConflictWarning = null;
+                this.shortcuts = saveShortcuts({ ...this.shortcuts, [action.id]: [...action.defaults] });
+                this.onShortcutsChanged(this.shortcuts);
+                this.renderSettingsModal();
+            });
+
+            actionsCol.append(recBtn, clearBtn, defBtn);
+            row.append(labelCol, keysCol, actionsCol);
+            list.appendChild(row);
+        }
+
+        wrap.appendChild(list);
+        container.appendChild(wrap);
     }
 
     buildField(parent, labelText, id, type, value, placeholder, options = {}) {

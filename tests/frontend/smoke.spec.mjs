@@ -2813,3 +2813,105 @@ test('CR Viewer expands hidden context lines above, between (small & large gaps)
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR Viewer supports Prev/Next commit jump controls & shortcuts, customizable Settings shortcuts, and 60fps key-held smooth scrolling', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // 1. Commit nav buttons & live counter in Commit-by-commit mode
+    const commitNav = page.locator('#cr-commit-nav');
+    await expect(commitNav).toBeVisible();
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 1 / 2');
+    await expect(page.locator('#btn-cr-prev-commit')).toBeDisabled();
+    await expect(page.locator('#btn-cr-next-commit')).toBeEnabled();
+
+    // Click Next commit button -> jumps to Commit 2 / 2
+    await page.locator('#btn-cr-next-commit').click();
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 2 / 2');
+    await expect(page.locator('#btn-cr-prev-commit')).toBeEnabled();
+    await expect(page.locator('#btn-cr-next-commit')).toBeDisabled();
+
+    // Click Prev commit button -> jumps back to Commit 1 / 2
+    await page.locator('#btn-cr-prev-commit').click();
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 1 / 2');
+
+    // Keyboard shortcuts `]` and `[` jump between commits too
+    await page.keyboard.press(']');
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 2 / 2');
+    await page.keyboard.press('[');
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 1 / 2');
+
+    // Squashed mode hides commit nav cleanly
+    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await expect(commitNav).toBeHidden();
+    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await expect(commitNav).toBeVisible();
+
+    // 2. Smooth 60fps key-held scrolling via ArrowDown (advances across multiple frames & stops on keyup)
+    await page.evaluate(() => { document.getElementById('cr-diff-scroll').scrollTop = 0; });
+    await page.keyboard.down('ArrowDown');
+    const samples = [];
+    for (let i = 0; i < 4; i++) {
+        await page.waitForTimeout(70);
+        samples.push(await page.evaluate(() => document.getElementById('cr-diff-scroll').scrollTop));
+    }
+    await page.keyboard.up('ArrowDown');
+    const afterUp = await page.evaluate(() => document.getElementById('cr-diff-scroll').scrollTop);
+    await page.waitForTimeout(140);
+    const afterSettle = await page.evaluate(() => document.getElementById('cr-diff-scroll').scrollTop);
+
+    expect(samples[0]).toBeGreaterThan(0);
+    expect(samples[3]).toBeGreaterThan(samples[1]);
+    expect(Math.abs(afterSettle - afterUp)).toBeLessThanOrEqual(2);
+
+    // Close CR Viewer -> customize `nextCommit` in Settings -> Keyboard Shortcuts to `Alt+m`
+    await page.locator('#btn-cr-back').click();
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="shortcuts"]').click();
+    await expect(page.locator('#settings-shortcut-list .shortcut-row')).toHaveCount(13);
+
+    await page.locator('[data-record-action="nextCommit"]').click();
+    await expect(page.locator('.shortcut-row[data-shortcut-action="nextCommit"] .shortcut-recording-pill')).toBeVisible();
+    await page.keyboard.press('Alt+m');
+    await expect(page.locator('.shortcut-row[data-shortcut-action="nextCommit"] kbd')).toHaveText('Alt+m');
+    await page.locator('#btn-settings-done').click();
+
+    // Reload page -> custom binding persists, updates `?` help overlay, and executes in CR Viewer
+    await page.reload();
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    await page.keyboard.press('?');
+    await expect(page.locator('#vim-help-popover')).toBeVisible();
+    await expect(page.locator('#vim-help-popover')).toContainText('Alt+m');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#vim-help-popover')).toBeHidden();
+
+    // Old `]` no longer jumps, new `Alt+m` jumps to Commit 2 / 2!
+    await page.keyboard.press(']');
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 1 / 2');
+    await page.keyboard.press('Alt+m');
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 2 / 2');
+
+    // Reset shortcuts to defaults in Settings and verify `]` works again
+    await page.locator('#btn-cr-back').click();
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="shortcuts"]').click();
+    await page.locator('#btn-shortcuts-reset').click();
+    await expect(page.locator('.shortcut-row[data-shortcut-action="nextCommit"] kbd')).toHaveText(']');
+    await page.locator('#btn-settings-done').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});

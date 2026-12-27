@@ -55,6 +55,19 @@ import {
     computeRestoredScrollTop,
     buildFileDisplaySegments,
 } from '../../public/cr-viewer.js';
+import {
+    CR_SHORTCUT_ACTIONS,
+    DEFAULT_CR_SHORTCUTS,
+    normalizeKeyCombo,
+    eventToKeyCombo,
+    loadShortcuts,
+    saveShortcuts,
+    resetShortcuts,
+    matchShortcutAction,
+    findShortcutConflicts,
+    formatKeyCombo,
+    computeSmoothScrollStep,
+} from '../../public/shortcuts.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -690,4 +703,48 @@ test('buildFileDisplaySegments produces top/between/bottom expand actions, align
     // Deleted & binary files omit expand controls
     const deletedSegs = buildFileDisplaySegments({ ...file, status: 'deleted' }, null);
     assert.equal(deletedSegs.filter((s) => s.type === 'gap').length, 0);
+});
+
+test('shortcuts module normalizes, persists, matches, detects conflicts, and computes smooth rAF scroll steps', () => {
+    assert.equal(CR_SHORTCUT_ACTIONS.length, 13);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.nextCommit, [']']);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.prevCommit, ['[']);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.scrollDown, ['j', 'ArrowDown']);
+
+    assert.equal(normalizeKeyCombo('ctrl+D'), 'Ctrl+d');
+    assert.equal(normalizeKeyCombo('shift+N'), 'Shift+n');
+    assert.equal(normalizeKeyCombo('Shift+?'), '?');
+    assert.equal(normalizeKeyCombo('Control'), '');
+    assert.equal(formatKeyCombo('ArrowDown'), '↓');
+    assert.equal(formatKeyCombo('Escape'), 'Esc');
+
+    assert.equal(eventToKeyCombo({ key: 'Shift', shiftKey: true }), null);
+    assert.equal(eventToKeyCombo({ key: 'd', ctrlKey: true }), 'Ctrl+d');
+    assert.equal(eventToKeyCombo({ key: ']', shiftKey: false }), ']');
+    assert.equal(eventToKeyCombo({ key: '?', shiftKey: true }), '?');
+
+    const store = memoryStorage();
+    const loaded = loadShortcuts(store);
+    assert.deepEqual(loaded.nextCommit, [']']);
+
+    const saved = saveShortcuts({ ...loaded, nextCommit: ['Alt+n'] }, store);
+    assert.deepEqual(saved.nextCommit, ['Alt+n']);
+    assert.deepEqual(loadShortcuts(store).nextCommit, ['Alt+n']);
+    assert.equal(matchShortcutAction({ key: 'n', altKey: true }, saved), 'nextCommit');
+    assert.equal(matchShortcutAction({ key: ']', altKey: false }, saved), null);
+
+    const conflicts = findShortcutConflicts(saved, 'prevCommit', 'Alt+n');
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0].actionId, 'nextCommit');
+
+    const restored = resetShortcuts(store);
+    assert.deepEqual(restored.nextCommit, [']']);
+
+    // Smooth rAF scroll step math: respects direction, clamps huge dt spikes, ramps up over hold duration
+    const stepEarly = computeSmoothScrollStep(0, 16, 1);
+    const stepRamped = computeSmoothScrollStep(300, 16, 1);
+    assert.ok(stepEarly > 0 && stepRamped > stepEarly);
+    assert.equal(computeSmoothScrollStep(100, 16, -1), -computeSmoothScrollStep(100, 16, 1));
+    assert.equal(computeSmoothScrollStep(100, 500, 1), computeSmoothScrollStep(100, 50, 1));
+    assert.equal(computeSmoothScrollStep(100, 16, 0), 0);
 });

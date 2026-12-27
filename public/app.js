@@ -3350,6 +3350,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 crViewer.refreshPrefs();
             }
         },
+        onShortcutsChanged: () => {
+            if (crViewer) {
+                crViewer.refreshShortcuts();
+            }
+        },
         getActiveUserName: () => {
             if (!state.userId) return '';
             const user = usersById.get(String(state.userId));

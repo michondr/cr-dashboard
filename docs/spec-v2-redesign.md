@@ -265,13 +265,19 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
 - **Sticky Commit Boundary & Sticky File Headers** — each commit's files are wrapped in a commit section whose full-width header (commit index `Commit 2 of 3`, short SHA, commit title/message, author, and `+add / -del` stats) sticks at `top: 0` while scrolling through that commit's files until pushed away by the next commit. Clicking the sticky commit bar toggles an expanded commit description panel displaying the full untruncated commit title and multi-line commit body (`%b`), immediately recalculating `--cr-commit-sticky-h` so the sticky file header stays flush beneath it. Directly beneath it, each file's header bar (`.cr-file-head`, displaying the filename, Copy file path button, optional `TEST` badge, `+X/-Y` stats, coverage/thread pills, and `Seen` toggle) sticks flush at `top: var(--cr-commit-sticky-h)` — measured dynamically per commit section via `ResizeObserver` so wrapped commit messages or expanded commit descriptions never cause overlap or gaps — and is pushed out smoothly by the next file's header. In **Squashed** mode (no sticky commit bar), each file header sticks cleanly at `top: 0` of the diff scroll container. Both sticky headers work identically across Unified and Side-by-side layouts, Test File Placement modes, and file-level DOM virtualization, and file-jump offsets (`n`/`p`, checkpoint restore, `scroll-margin-top`) account for the active sticky commit height. Non-test production files render cleanly without a `PROD` badge (only test files show the `TEST` pill alongside the test separator bar).
 - **Navigation & Ergonomics:**
   - Smooth native mouse wheel & laptop touchscreen scrolling (`touch-action: pan-y`, inertial scroll).
-  - **Vim keyboard shortcuts** (active whenever no text input is focused):
-    - `j` / `k`: smooth scroll down / up.
+  - **Prev / Next Commit Jump Controls:** Compact `↑ Prev` / `Commit X / N` / `Next ↓` buttons in the CR Viewer toolbar (visible in Commit-by-commit mode, updating live on scroll) plus `]` / `[` shortcuts to jump straight to the next or previous commit section.
+  - **60fps Key-Held Smooth Scrolling:** Holding `ArrowDown`/`ArrowUp` or `j`/`k` drives a continuous `requestAnimationFrame` delta-time scroll engine (cancelling native OS key-repeat stagger, stopping cleanly on `keyup`/`blur`/`visibilitychange`).
+  - **Customizable Keyboard Shortcuts (Settings → Keyboard Shortcuts):** All CR Viewer shortcuts are customizable per browser via an interactive key-capture recorder (with conflict warnings, per-action clear/default, and Reset to defaults) and automatically power the dynamic `?` help overlay:
+    - `j` / `ArrowDown` and `k` / `ArrowUp`: 60fps key-held smooth scroll down / up.
     - `Ctrl+d` / `Ctrl+u`: half-page down / up.
-    - `n` / `p`: jump to next / previous file (or `]` / `[` for next / previous commit).
-    - `s`: toggle "Seen" checkmark on the current file.
-    - `c`: add inline comment on focused line.
-    - `?`: toggle keyboard shortcut cheat-sheet.
+    - `n` / `p`: jump to next / previous file.
+    - `]` / `[`: jump to next / previous commit.
+    - `s`: toggle Unified / Side-by-side diff layout.
+    - `c`: toggle Commit-by-commit / Squashed diff stream.
+    - `v`: toggle "Seen" checkmark on the current file.
+    - `Escape` / `b`: close help / back to board.
+    - `?`: toggle dynamic keyboard shortcut cheat-sheet.
+  - **Expand / Uncollapse Hidden Context Lines:** Crisp Darcula expand controls above the first hunk, between hunks (single `Expand all` for gaps ≤ 25 lines, or `Expand 20 up` · `Show all` · `Expand 20 down` for larger gaps), and below the last hunk, reading lines directly from the local bare Git mirror (`GET /api/mrs/{id}/file-lines`) with syntax highlighting, Cobertura coverage bars, virtualization persistence, and upward scroll preservation.
   - Comfortable tap targets (`≥36–40px`) for file-seen checkboxes, comment buttons, and action bars on laptop touchscreens.
 
 ### 6.3 Inline GitLab Discussions & Review Actions

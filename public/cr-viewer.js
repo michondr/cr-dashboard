@@ -29,6 +29,14 @@ import {
     computeVirtualWindow,
     pickNextFetchBatch,
 } from './diff-virtualizer.js';
+import {
+    CR_SHORTCUT_ACTIONS,
+    loadShortcuts,
+    matchShortcutAction,
+    eventToKeyCombo,
+    formatKeyCombo,
+    computeSmoothScrollStep,
+} from './shortcuts.js';
 import { triggerApiShot } from './activity.js';
 
 const LOCAL_CHECKPOINT_KEY = 'cr-dashboard-checkpoints-v4';
@@ -517,14 +525,24 @@ export class CrViewerController {
         this.restoreScrollUnlockTimer = null;
         this.lastSavedFlashTimer = null;
         this.scrollSaveTimer = null;
+        this.scrollSyncRaf = null;
         this.activeFileIndex = 0;
+        this.activeCommitIndex = 0;
+        this.lockedCommitNavIndex = null;
+        this.lockedCommitNavScrollTop = null;
         this.fileAnchors = [];
         this.openComposerKey = null;
         this.composerDrafts = new Map();
         this.collapsedDiscussions = new Set();
         this.showVimHelp = false;
+        this.shortcuts = loadShortcuts();
+        this.heldScrollKeys = new Map();
+        this.keyScrollRaf = null;
+        this.keyScrollLastTs = 0;
 
         this.boundKeydown = (e) => this.handleKeydown(e);
+        this.boundKeyup = (e) => this.handleKeyup(e);
+        this.boundStopKeyScroll = () => this.stopKeyScrollLoop();
         this.boundResize = () => {
             if (this.mr) {
                 this.syncAllCommitStickyHeights();
@@ -533,6 +551,9 @@ export class CrViewerController {
             }
         };
         window.addEventListener('keydown', this.boundKeydown);
+        window.addEventListener('keyup', this.boundKeyup);
+        window.addEventListener('blur', this.boundStopKeyScroll);
+        document.addEventListener('visibilitychange', this.boundStopKeyScroll);
         window.addEventListener('resize', this.boundResize);
         window.addEventListener('beforeunload', () => this.flushCheckpointBeacon());
     }
@@ -547,6 +568,14 @@ export class CrViewerController {
             this.render();
             this.renderDiffShell();
             this.updateVirtualWindow();
+        }
+    }
+
+    refreshShortcuts() {
+        this.shortcuts = loadShortcuts();
+        this.stopKeyScrollLoop();
+        if (this.mr && this.showVimHelp) {
+            this.renderVimHelpOverlay();
         }
     }
 
@@ -565,8 +594,13 @@ export class CrViewerController {
         const diffToken = ++this.diffToken;
         this.mr = mr;
         this.prefs = loadViewerPrefs();
+        this.shortcuts = loadShortcuts();
+        this.stopKeyScrollLoop();
         this.diffMode = this.prefs.defaultDiffMode || 'commits';
         this.diffLayout = this.prefs.diffLayout || 'unified';
+        this.activeCommitIndex = 0;
+        this.lockedCommitNavIndex = null;
+        this.lockedCommitNavScrollTop = null;
         this.localCheckpoints = loadLocalCheckpoints();
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
@@ -642,6 +676,7 @@ export class CrViewerController {
 
     async close() {
         if (!this.mr) return;
+        this.stopKeyScrollLoop();
         clearTimeout(this.scrollSaveTimer);
         clearTimeout(this.restoreScrollUnlockTimer);
         this.pendingRestoreAnchor = null;
@@ -652,6 +687,10 @@ export class CrViewerController {
         this.diffToken++;
         this.disconnectCommitHeaderObserver();
         this.hideMinimapCommitPopover();
+        if (this.scrollSyncRaf !== null) {
+            cancelAnimationFrame(this.scrollSyncRaf);
+            this.scrollSyncRaf = null;
+        }
         if (this.virtualRaf !== null) {
             cancelAnimationFrame(this.virtualRaf);
             this.virtualRaf = null;
@@ -1552,6 +1591,30 @@ export class CrViewerController {
         );
 
         const crTools = el('div', 'cr-tools-bar');
+
+        const commitNav = el('div', 'cr-commit-nav');
+        commitNav.id = 'cr-commit-nav';
+        commitNav.hidden = this.diffMode !== 'commits';
+        const prevCommitBtn = el('button', 'btn btn-ghost btn-xs cr-commit-nav-btn', '↑ Prev');
+        prevCommitBtn.id = 'btn-cr-prev-commit';
+        prevCommitBtn.type = 'button';
+        prevCommitBtn.title = 'Jump to previous commit';
+        prevCommitBtn.addEventListener('click', () => {
+            this.clearPendingRestoreAnchor();
+            this.jumpToCommit(this.activeCommitIndex - 1);
+        });
+        const commitCounter = el('span', 'cr-commit-counter mono-xs', 'Commit 1 / 1');
+        commitCounter.id = 'cr-commit-counter';
+        const nextCommitBtn = el('button', 'btn btn-ghost btn-xs cr-commit-nav-btn', 'Next ↓');
+        nextCommitBtn.id = 'btn-cr-next-commit';
+        nextCommitBtn.type = 'button';
+        nextCommitBtn.title = 'Jump to next commit';
+        nextCommitBtn.addEventListener('click', () => {
+            this.clearPendingRestoreAnchor();
+            this.jumpToCommit(this.activeCommitIndex + 1);
+        });
+        commitNav.append(prevCommitBtn, commitCounter, nextCommitBtn);
+
         const cachePill = el('span', 'cr-cache-pill mono-sm', 'Caching diffs…');
         cachePill.id = 'cr-cache-status';
 
@@ -1581,7 +1644,7 @@ export class CrViewerController {
             this.scheduleMinimapDraw();
         });
 
-        const vimBtn = el('button', 'btn btn-ghost btn-xs mono-sm', '? Vim');
+        const vimBtn = el('button', 'btn btn-ghost btn-xs mono-sm', '? Shortcuts');
         vimBtn.id = 'btn-cr-vim-help';
         vimBtn.type = 'button';
         vimBtn.addEventListener('click', () => {
@@ -1589,7 +1652,7 @@ export class CrViewerController {
             this.renderVimHelpOverlay();
         });
 
-        crTools.append(cachePill, mapPosSel, vimBtn);
+        crTools.append(commitNav, cachePill, mapPosSel, vimBtn);
         subBar.append(togglBar, crTools);
         this.root.appendChild(subBar);
 
@@ -1610,9 +1673,14 @@ export class CrViewerController {
 
         scroller.addEventListener('scroll', () => {
             this.scheduleVirtualUpdate();
-            this.syncMinimapViewport();
-            this.updateActiveFileFromScroll();
-            this.checkAutoSeenOnScroll(scroller);
+            if (this.scrollSyncRaf === null) {
+                this.scrollSyncRaf = requestAnimationFrame(() => {
+                    this.scrollSyncRaf = null;
+                    this.syncMinimapViewport();
+                    this.updateActiveFileFromScroll();
+                    this.checkAutoSeenOnScroll(scroller);
+                });
+            }
             if (!this.isRestoringScroll && this.checkpointLoaded && !this.pendingRestoreAnchor) {
                 clearTimeout(this.scrollSaveTimer);
                 this.scrollSaveTimer = setTimeout(() => this.persistCheckpointImmediate({ flashSaved: false }), 250);
@@ -2003,6 +2071,8 @@ export class CrViewerController {
         this.observeCommitHeaders(scroller);
         this.refreshItemHeaderBadges();
         this.updateCheckpointStatusBadge(false);
+        this.updateActiveFileFromScroll();
+        this.updateCommitNavUi();
     }
 
     createVirtualFileShell(commitSha, fileMeta, isTest) {
@@ -3277,31 +3347,200 @@ export class CrViewerController {
 
     updateActiveFileFromScroll() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
-        if (!scroller || !this.virtualItems.length) return;
+        if (!scroller) return;
         const scrollTop = scroller.scrollTop;
-        let bestIdx = 0;
-        for (let i = 0; i < this.virtualItems.length; i++) {
-            const cardEl = this.virtualItems[i].cardEl;
-            const stickyOffset = this.getStickyOffsetForCard(cardEl);
-            if (cardEl.offsetTop <= scrollTop + stickyOffset + 24) {
-                bestIdx = i;
+        if (this.virtualItems.length > 0) {
+            let bestIdx = 0;
+            for (let i = 0; i < this.virtualItems.length; i++) {
+                const cardEl = this.virtualItems[i].cardEl;
+                const stickyOffset = this.getStickyOffsetForCard(cardEl);
+                if (cardEl.offsetTop <= scrollTop + stickyOffset + 24) {
+                    bestIdx = i;
+                }
             }
+            this.activeFileIndex = bestIdx;
         }
-        this.activeFileIndex = bestIdx;
+        if (this.diffMode === 'commits') {
+            const sections = [...scroller.querySelectorAll('.cr-commit-section:not(.is-squashed)')];
+            if (sections.length > 0) {
+                if (
+                    this.lockedCommitNavIndex !== null
+                    && this.lockedCommitNavScrollTop !== null
+                    && Math.abs(scrollTop - this.lockedCommitNavScrollTop) <= 4
+                ) {
+                    this.activeCommitIndex = Math.max(0, Math.min(sections.length - 1, this.lockedCommitNavIndex));
+                } else {
+                    this.lockedCommitNavIndex = null;
+                    this.lockedCommitNavScrollTop = null;
+                    let bestCommit = 0;
+                    for (let i = 0; i < sections.length; i++) {
+                        if (sections[i].offsetTop <= scrollTop + 28) {
+                            bestCommit = i;
+                        }
+                    }
+                    this.activeCommitIndex = bestCommit;
+                }
+            } else {
+                this.activeCommitIndex = 0;
+            }
+            this.updateCommitNavUi();
+        }
     }
 
-    // --- Vim Keyboard Shortcuts ---
+    updateCommitNavUi() {
+        const nav = this.root.querySelector('#cr-commit-nav');
+        if (!nav) return;
+        const commits = this.diffMode === 'commits' && this.manifest && Array.isArray(this.manifest.commits)
+            ? this.manifest.commits
+            : [];
+        if (this.diffMode !== 'commits' || commits.length === 0) {
+            nav.hidden = true;
+            return;
+        }
+        nav.hidden = false;
+        const clampedIdx = Math.max(0, Math.min(commits.length - 1, this.activeCommitIndex));
+        this.activeCommitIndex = clampedIdx;
+        const counter = nav.querySelector('#cr-commit-counter');
+        const prevBtn = nav.querySelector('#btn-cr-prev-commit');
+        const nextBtn = nav.querySelector('#btn-cr-next-commit');
+        if (counter) counter.textContent = `Commit ${clampedIdx + 1} / ${commits.length}`;
+        if (prevBtn) prevBtn.disabled = clampedIdx <= 0;
+        if (nextBtn) nextBtn.disabled = clampedIdx >= commits.length - 1;
+    }
+
+    jumpToCommit(idx) {
+        if (this.diffMode !== 'commits') return;
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+        const sections = [...scroller.querySelectorAll('.cr-commit-section:not(.is-squashed)')];
+        if (sections.length === 0) return;
+        const clampedIdx = Math.max(0, Math.min(sections.length - 1, idx));
+        const sectionEl = sections[clampedIdx];
+        if (!sectionEl) return;
+
+        this.activeCommitIndex = clampedIdx;
+        const commitSha = sectionEl.dataset.commitSha || '';
+        if (commitSha) {
+            const firstItem = this.virtualItems.find((it) => it.commitSha === commitSha);
+            if (firstItem && !this.fileDiffCache.has(firstItem.key)) {
+                this.priorityKeys.add(firstItem.key);
+                this.pumpFetchQueue(this.diffToken);
+            }
+        }
+
+        scroller.scrollTop = Math.max(0, sectionEl.offsetTop);
+        this.lockedCommitNavIndex = clampedIdx;
+        this.lockedCommitNavScrollTop = scroller.scrollTop;
+        this.lastScrollTop = scroller.scrollTop;
+        this.updateVirtualWindow();
+        this.syncMinimapViewport();
+        this.updateCommitNavUi();
+
+        const commitCard = sectionEl.querySelector('.cr-commit-card');
+        if (commitCard) {
+            commitCard.classList.add('is-vim-flash');
+            setTimeout(() => commitCard.classList.remove('is-vim-flash'), 650);
+        }
+    }
+
+    // --- 60fps Key-Held Smooth Scroll Engine & Customizable Keyboard Shortcuts ---
+
+    isEditableTarget(target) {
+        if (!target || typeof target !== 'object') return false;
+        if (target.isContentEditable) return true;
+        const tag = target.tagName ? target.tagName.toLowerCase() : '';
+        return tag === 'input' || tag === 'textarea' || tag === 'select';
+    }
+
+    startKeyScrollLoop() {
+        if (this.keyScrollRaf !== null) return;
+        this.keyScrollLastTs = performance.now();
+        const tick = (now) => {
+            if (!this.mr || this.heldScrollKeys.size === 0) {
+                this.keyScrollRaf = null;
+                return;
+            }
+            const scroller = this.root.querySelector('#cr-diff-scroll');
+            if (!scroller) {
+                this.stopKeyScrollLoop();
+                return;
+            }
+            const dt = now - this.keyScrollLastTs;
+            this.keyScrollLastTs = now;
+
+            // Use most recently pressed scroll direction so opposing keys feel crisp
+            let activeEntry = null;
+            for (const entry of this.heldScrollKeys.values()) {
+                if (!activeEntry || entry.startedAt >= activeEntry.startedAt) {
+                    activeEntry = entry;
+                }
+            }
+            if (activeEntry) {
+                const delta = computeSmoothScrollStep(now - activeEntry.startedAt, dt, activeEntry.direction);
+                if (delta !== 0) {
+                    scroller.scrollTop += delta;
+                }
+            }
+            this.keyScrollRaf = requestAnimationFrame(tick);
+        };
+        this.keyScrollRaf = requestAnimationFrame(tick);
+    }
+
+    stopKeyScrollLoop() {
+        this.heldScrollKeys.clear();
+        if (this.keyScrollRaf !== null) {
+            cancelAnimationFrame(this.keyScrollRaf);
+            this.keyScrollRaf = null;
+        }
+    }
+
+    handleKeyup(e) {
+        if (this.heldScrollKeys.size === 0) return;
+        const combo = eventToKeyCombo(e);
+        if (combo && this.heldScrollKeys.has(combo)) {
+            this.heldScrollKeys.delete(combo);
+        }
+        // Also clear by raw lowercased key if modifiers changed before keyup
+        const rawKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+        for (const key of [...this.heldScrollKeys.keys()]) {
+            if (key.toLowerCase() === rawKey || key.toLowerCase().endsWith(`+${rawKey}`)) {
+                this.heldScrollKeys.delete(key);
+            }
+        }
+        if (this.heldScrollKeys.size === 0 && this.keyScrollRaf !== null) {
+            cancelAnimationFrame(this.keyScrollRaf);
+            this.keyScrollRaf = null;
+        }
+    }
 
     handleKeydown(e) {
         if (!this.mr) return;
-        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
-        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        if (this.isEditableTarget(e.target)) return;
         if (document.querySelector('.modal-backdrop:not([hidden])')) return;
 
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller) return;
 
-        if (e.key === 'Escape') {
+        const action = matchShortcutAction(e, this.shortcuts);
+        if (!action) return;
+
+        if (action === 'scrollDown' || action === 'scrollUp') {
+            e.preventDefault();
+            this.clearPendingRestoreAnchor();
+            const combo = eventToKeyCombo(e) || action;
+            const direction = action === 'scrollDown' ? 1 : -1;
+            if (!this.heldScrollKeys.has(combo)) {
+                this.heldScrollKeys.set(combo, { direction, startedAt: performance.now() });
+                // Immediate crisp nudge so even a very short single tap moves smoothly
+                scroller.scrollTop += direction * 18;
+                this.startKeyScrollLoop();
+            }
+            return;
+        }
+
+        if (action === 'backToBoard') {
+            e.preventDefault();
+            this.stopKeyScrollLoop();
             if (this.showVimHelp) {
                 this.showVimHelp = false;
                 this.renderVimHelpOverlay();
@@ -3310,49 +3549,61 @@ export class CrViewerController {
             }
             return;
         }
-        if (e.key === '?') {
+        if (action === 'showHelp') {
             e.preventDefault();
             this.showVimHelp = !this.showVimHelp;
             this.renderVimHelpOverlay();
             return;
         }
-        if (e.key === 'j' && !e.ctrlKey && !e.metaKey) {
-            e.preventDefault();
-            this.clearPendingRestoreAnchor();
-            scroller.scrollBy({ top: 96, behavior: 'smooth' });
-            return;
-        }
-        if (e.key === 'k' && !e.ctrlKey && !e.metaKey) {
-            e.preventDefault();
-            this.clearPendingRestoreAnchor();
-            scroller.scrollBy({ top: -96, behavior: 'smooth' });
-            return;
-        }
-        if (e.ctrlKey && e.key.toLowerCase() === 'd') {
+        if (action === 'halfPageDown') {
             e.preventDefault();
             this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
             return;
         }
-        if (e.ctrlKey && e.key.toLowerCase() === 'u') {
+        if (action === 'halfPageUp') {
             e.preventDefault();
             this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: -Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
             return;
         }
-        if (e.key === 'n' && !e.ctrlKey && !e.metaKey) {
+        if (action === 'nextFile') {
             e.preventDefault();
             this.clearPendingRestoreAnchor();
             this.jumpToFile(Math.min(this.virtualItems.length - 1, this.activeFileIndex + 1));
             return;
         }
-        if (e.key === 'p' && !e.ctrlKey && !e.metaKey) {
+        if (action === 'prevFile') {
             e.preventDefault();
             this.clearPendingRestoreAnchor();
             this.jumpToFile(Math.max(0, this.activeFileIndex - 1));
             return;
         }
-        if (e.key === 's' && !e.ctrlKey && !e.metaKey) {
+        if (action === 'nextCommit') {
+            e.preventDefault();
+            this.clearPendingRestoreAnchor();
+            this.jumpToCommit(this.activeCommitIndex + 1);
+            return;
+        }
+        if (action === 'prevCommit') {
+            e.preventDefault();
+            this.clearPendingRestoreAnchor();
+            this.jumpToCommit(this.activeCommitIndex - 1);
+            return;
+        }
+        if (action === 'toggleDiffLayout') {
+            e.preventDefault();
+            const nextLayout = this.diffLayout === 'unified' ? 'split' : 'unified';
+            this.root.querySelector(`#cr-diff-layout-switch [data-layout="${nextLayout}"]`)?.click();
+            return;
+        }
+        if (action === 'toggleDiffMode') {
+            e.preventDefault();
+            const nextMode = this.diffMode === 'commits' ? 'squashed' : 'commits';
+            this.root.querySelector(`#cr-diff-mode-switch [data-mode="${nextMode}"]`)?.click();
+            return;
+        }
+        if (action === 'toggleSeenCurrent') {
             e.preventDefault();
             const cur = this.virtualItems[this.activeFileIndex];
             if (cur) {
@@ -3388,23 +3639,41 @@ export class CrViewerController {
         if (!slot) return;
         slot.hidden = !this.showVimHelp;
         if (!this.showVimHelp) return;
-        slot.innerHTML = `
-            <div class="vim-help-head">
-                <strong>CR Viewer Keyboard Shortcuts</strong>
-                <button type="button" class="btn btn-ghost btn-xs" id="vim-help-close">Esc</button>
-            </div>
-            <dl class="vim-help-grid">
-                <dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Smooth scroll down / up</dd>
-                <dt><kbd>Ctrl+d</kbd> / <kbd>Ctrl+u</kbd></dt><dd>Half-page down / up</dd>
-                <dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Jump to next / previous file</dd>
-                <dt><kbd>s</kbd></dt><dd>Toggle "Seen" on current file</dd>
-                <dt><kbd>?</kbd></dt><dd>Toggle this shortcut panel</dd>
-                <dt><kbd>Esc</kbd></dt><dd>Close help / back to board</dd>
-            </dl>
-        `;
-        slot.querySelector('#vim-help-close')?.addEventListener('click', () => {
+        slot.textContent = '';
+
+        const head = el('div', 'vim-help-head');
+        head.appendChild(el('strong', '', 'CR Viewer Keyboard Shortcuts'));
+        const closeBtn = el('button', 'btn btn-ghost btn-xs', 'Esc');
+        closeBtn.id = 'vim-help-close';
+        closeBtn.type = 'button';
+        closeBtn.addEventListener('click', () => {
             this.showVimHelp = false;
             this.renderVimHelpOverlay();
         });
+        head.appendChild(closeBtn);
+
+        const dl = el('dl', 'vim-help-grid');
+        for (const action of CR_SHORTCUT_ACTIONS) {
+            const dt = document.createElement('dt');
+            const bindings = Array.isArray(this.shortcuts[action.id]) ? this.shortcuts[action.id] : [];
+            if (bindings.length === 0) {
+                dt.appendChild(el('span', 'muted-xs', 'Unbound'));
+            } else {
+                bindings.forEach((combo, idx) => {
+                    if (idx > 0) dt.appendChild(document.createTextNode(' / '));
+                    const kbd = document.createElement('kbd');
+                    kbd.textContent = formatKeyCombo(combo);
+                    dt.appendChild(kbd);
+                });
+            }
+            const dd = document.createElement('dd');
+            dd.textContent = action.label;
+            dl.append(dt, dd);
+        }
+
+        const foot = el('div', 'muted-xs');
+        foot.style.marginTop = '8px';
+        foot.textContent = 'Customize bindings in Settings → Keyboard Shortcuts.';
+        slot.append(head, dl, foot);
     }
 }
