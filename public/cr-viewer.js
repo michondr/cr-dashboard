@@ -132,6 +132,32 @@ const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="no
 const COMMIT_CHEVRON_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.8 6 4.2 9.5"/></svg>';
 
 /**
+ * Computes the file-relative checkpoint offset (px from the top of the file card
+ * down to the top reading line right beneath the sticky commit bar).
+ */
+export function computeRelativeCheckpointOffset(scrollTop, stickyOffset, cardTop, cardHeight = 0) {
+    const raw = Math.round((Number(scrollTop) || 0) + (Number(stickyOffset) || 0) - (Number(cardTop) || 0));
+    const maxOffset = cardHeight > 24 ? Math.round(cardHeight - 24) : Math.max(0, raw);
+    return Math.max(0, Math.min(maxOffset, raw));
+}
+
+/**
+ * Computes the target `scrollTop` to restore a file-relative checkpoint offset
+ * so the saved row lands at the exact same reading line beneath the sticky bar.
+ * Safeguards legacy checkpoints whose stored raw stream `scroll_offset` exceeds
+ * the hydrated file's height by landing cleanly at the top of the saved file.
+ */
+export function computeRestoredScrollTop(cardTop, stickyOffset, savedOffset, cardHeight = 0, isHydrated = false) {
+    const baseTop = Math.max(0, (Number(cardTop) || 0) - (Number(stickyOffset) || 0));
+    const rel = Math.max(0, Number(savedOffset) || 0);
+    if (isHydrated && cardHeight > 0 && rel > cardHeight) {
+        return baseTop;
+    }
+    const clampedRel = isHydrated && cardHeight > 24 ? Math.min(rel, Math.max(0, cardHeight - 24)) : rel;
+    return Math.max(0, Math.round(baseTop + clampedRel));
+}
+
+/**
  * Builds a piecewise-linear mapping between document scroll Y and minimap
  * canvas Y that inserts a clean visual separation gap between commit sections
  * in Commit-by-commit mode while keeping viewport lens & click/scrub accurate.
@@ -334,6 +360,10 @@ export class CrViewerController {
         this.lastScrollTop = 0;
         this.isRestoringScroll = false;
         this.checkpointRestored = false;
+        this.checkpointLoaded = false;
+        this.initialLoadsSettled = false;
+        this.pendingRestoreAnchor = null;
+        this.restoreScrollUnlockTimer = null;
         this.lastSavedFlashTimer = null;
         this.scrollSaveTimer = null;
         this.activeFileIndex = 0;
@@ -390,6 +420,11 @@ export class CrViewerController {
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
         this.checkpointRestored = false;
+        this.checkpointLoaded = false;
+        this.initialLoadsSettled = false;
+        this.pendingRestoreAnchor = null;
+        clearTimeout(this.restoreScrollUnlockTimer);
+        clearTimeout(this.scrollSaveTimer);
         this.openComposerKey = null;
         this.composerDrafts = new Map();
         this.showVimHelp = false;
@@ -424,7 +459,9 @@ export class CrViewerController {
         ]);
 
         if (token !== this.openToken || !this.mr) return;
+        this.initialLoadsSettled = true;
         this.restoreCheckpointPosition();
+        this.settlePendingRestoreIfReady();
     }
 
     resetDiffRuntimeState(mr) {
@@ -452,7 +489,12 @@ export class CrViewerController {
 
     async close() {
         if (!this.mr) return;
-        await this.persistCheckpointImmediate();
+        clearTimeout(this.scrollSaveTimer);
+        clearTimeout(this.restoreScrollUnlockTimer);
+        this.pendingRestoreAnchor = null;
+        if (this.checkpointLoaded && !this.isRestoringScroll) {
+            await this.persistCheckpointImmediate();
+        }
         this.openToken++;
         this.diffToken++;
         this.disconnectCommitHeaderObserver();
@@ -774,6 +816,7 @@ export class CrViewerController {
         this.renderBannersOnly();
         this.refreshItemHeaderBadges();
         this.rehydrateMountedItems();
+        this.reapplyPendingRestoreAnchor();
     }
 
     async loadDiscussions(mr, token) {
@@ -790,6 +833,7 @@ export class CrViewerController {
                 this.discussions = body.discussions;
                 this.refreshItemHeaderBadges();
                 this.rehydrateMountedItems();
+                this.reapplyPendingRestoreAnchor();
                 this.scheduleMinimapDraw();
             } else if (body && body.vpn_down && this.deps.onVpnDown) {
                 this.deps.onVpnDown(body.error || 'GitLab unreachable while loading discussions.');
@@ -836,9 +880,11 @@ export class CrViewerController {
             this.checkpointFallback = true;
             this.checkpointFallbackReason = 'No personal GitLab PAT configured in Settings — review checkpoints are stored in browser localStorage.';
             this.checkpoint = this.getLocalCheckpoint(mr.id);
+            this.checkpointLoaded = true;
             this.renderBannersOnly();
             this.syncSeenStateToShell();
             this.updateCheckpointStatusBadge(false);
+            this.restoreCheckpointPosition();
             return;
         }
 
@@ -886,53 +932,199 @@ export class CrViewerController {
             this.checkpoint = this.getLocalCheckpoint(mr.id);
         }
 
+        this.checkpointLoaded = true;
         this.renderBannersOnly();
         this.syncSeenStateToShell();
         this.updateCheckpointStatusBadge(false);
+        this.restoreCheckpointPosition();
+    }
+
+    findCheckpointTargetItem(commitSha, filePath) {
+        if (!filePath || this.virtualItems.length === 0) return null;
+        if (commitSha) {
+            const exact = this.virtualItems.find((it) => it.commitSha === commitSha && it.path === filePath);
+            if (exact) return exact;
+        }
+        return this.virtualItems.find((it) => it.path === filePath) || null;
+    }
+
+    clearPendingRestoreAnchor() {
+        this.pendingRestoreAnchor = null;
+    }
+
+    applyScrollWithoutSave(scroller, targetScroll) {
+        this.isRestoringScroll = true;
+        clearTimeout(this.scrollSaveTimer);
+        clearTimeout(this.restoreScrollUnlockTimer);
+        scroller.scrollTop = Math.max(0, Math.round(targetScroll));
+        this.lastScrollTop = scroller.scrollTop;
+        this.updateActiveFileFromScroll();
+        this.syncMinimapViewport();
+        this.restoreScrollUnlockTimer = setTimeout(() => {
+            this.isRestoringScroll = false;
+        }, 180);
+    }
+
+    reapplyPendingRestoreAnchor() {
+        const anchor = this.pendingRestoreAnchor;
+        if (!anchor || !this.mr) return;
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+
+        if (anchor.key) {
+            const match = this.virtualByKey.get(anchor.key) || this.findCheckpointTargetItem(anchor.commitSha, anchor.path);
+            if (!match) return;
+            const stickyOffset = this.getStickyOffsetForCard(match.cardEl);
+            const targetScroll = computeRestoredScrollTop(
+                match.cardEl.offsetTop,
+                stickyOffset,
+                anchor.relativeOffset,
+                match.cardEl.offsetHeight,
+                match.mounted,
+            );
+            this.applyScrollWithoutSave(scroller, targetScroll);
+            if (match.mounted) {
+                this.settlePendingRestoreIfReady();
+            }
+        } else if (anchor.fallbackScroll > 0) {
+            this.applyScrollWithoutSave(scroller, anchor.fallbackScroll);
+        }
+    }
+
+    settlePendingRestoreIfReady() {
+        const anchor = this.pendingRestoreAnchor;
+        if (!anchor || !this.checkpointLoaded || !this.initialLoadsSettled) return;
+        const match = anchor.key ? this.virtualByKey.get(anchor.key) : null;
+        if (match && !match.mounted) return;
+        // Lock in one final frame after layout/hydration settles, then release
+        requestAnimationFrame(() => {
+            if (!this.pendingRestoreAnchor || this.pendingRestoreAnchor !== anchor) return;
+            const scroller = this.root.querySelector('#cr-diff-scroll');
+            if (scroller && match && match.mounted) {
+                const stickyOffset = this.getStickyOffsetForCard(match.cardEl);
+                const targetScroll = computeRestoredScrollTop(
+                    match.cardEl.offsetTop,
+                    stickyOffset,
+                    anchor.relativeOffset,
+                    match.cardEl.offsetHeight,
+                    true,
+                );
+                this.applyScrollWithoutSave(scroller, targetScroll);
+            }
+            this.pendingRestoreAnchor = null;
+        });
     }
 
     restoreCheckpointPosition() {
-        if (this.checkpointRestored || !this.mr || !this.checkpoint || this.virtualItems.length === 0) {
+        if (!this.checkpointLoaded || !this.mr || !this.checkpoint || this.virtualItems.length === 0) {
+            return;
+        }
+        if (this.checkpointRestored && !this.pendingRestoreAnchor) {
             return;
         }
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller) return;
 
-        const savedScroll = Number(this.checkpoint.scroll_offset || 0);
+        const savedOffset = Math.max(0, Number(this.checkpoint.scroll_offset || 0));
         const savedPath = this.checkpoint.last_file_path || null;
-        let targetScroll = savedScroll;
-        if (targetScroll <= 0 && savedPath) {
-            const match = this.virtualItems.find((it) => it.path === savedPath);
-            if (match) {
-                const topOffset = this.getStickyOffsetForCard(match.cardEl) + 6;
-                targetScroll = Math.max(0, match.cardEl.offsetTop - topOffset);
-            }
-        }
-        if (targetScroll <= 0) {
+        const savedCommit = this.checkpoint.last_commit_sha || null;
+        const match = this.findCheckpointTargetItem(savedCommit, savedPath);
+
+        if (!match && savedOffset <= 0) {
             this.checkpointRestored = true;
+            this.pendingRestoreAnchor = null;
             return;
         }
 
         this.checkpointRestored = true;
-        this.isRestoringScroll = true;
-        scroller.scrollTop = targetScroll;
-        this.lastScrollTop = scroller.scrollTop;
+
+        if (match) {
+            this.pendingRestoreAnchor = {
+                key: match.key,
+                commitSha: match.commitSha,
+                path: match.path,
+                relativeOffset: savedOffset,
+                fallbackScroll: savedOffset,
+            };
+            if (!this.fileDiffCache.has(match.key)) {
+                this.priorityKeys.add(match.key);
+                this.pumpFetchQueue(this.diffToken);
+            }
+            const stickyOffset = this.getStickyOffsetForCard(match.cardEl);
+            const targetScroll = computeRestoredScrollTop(
+                match.cardEl.offsetTop,
+                stickyOffset,
+                savedOffset,
+                match.cardEl.offsetHeight,
+                match.mounted,
+            );
+            this.applyScrollWithoutSave(scroller, targetScroll);
+            this.updateVirtualWindow();
+            this.reapplyPendingRestoreAnchor();
+            return;
+        }
+
+        this.pendingRestoreAnchor = {
+            key: null,
+            commitSha: null,
+            path: null,
+            relativeOffset: 0,
+            fallbackScroll: savedOffset,
+        };
+        this.applyScrollWithoutSave(scroller, savedOffset);
         this.updateVirtualWindow();
-        this.syncMinimapViewport();
-        setTimeout(() => { this.isRestoringScroll = false; }, 160);
+        this.settlePendingRestoreIfReady();
+    }
+
+    buildCheckpointPayload() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const scrollTop = scroller ? scroller.scrollTop : 0;
+        let anchorItem = null;
+        if (scroller && this.virtualItems.length > 0) {
+            const firstItem = this.virtualItems[0];
+            const firstSticky = this.getStickyOffsetForCard(firstItem.cardEl);
+            if (scrollTop + firstSticky + 8 >= firstItem.cardEl.offsetTop) {
+                for (let i = 0; i < this.virtualItems.length; i++) {
+                    const candidate = this.virtualItems[i];
+                    const stickyOffset = this.getStickyOffsetForCard(candidate.cardEl);
+                    if (candidate.cardEl.offsetTop <= scrollTop + stickyOffset + 8) {
+                        anchorItem = candidate;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (anchorItem) {
+            const stickyOffset = this.getStickyOffsetForCard(anchorItem.cardEl);
+            const relativeOffset = computeRelativeCheckpointOffset(
+                scrollTop,
+                stickyOffset,
+                anchorItem.cardEl.offsetTop,
+                anchorItem.cardEl.offsetHeight,
+            );
+            return {
+                head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
+                last_commit_sha: anchorItem.commitSha || null,
+                last_file_path: anchorItem.path || null,
+                scroll_offset: relativeOffset,
+                seen_files: { ...(this.checkpoint?.seen_files || {}) },
+            };
+        }
+
+        return {
+            head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
+            last_commit_sha: null,
+            last_file_path: null,
+            scroll_offset: scroller ? Math.max(0, Math.round(scrollTop)) : (this.checkpoint?.scroll_offset || 0),
+            seen_files: { ...(this.checkpoint?.seen_files || {}) },
+        };
     }
 
     async persistCheckpointImmediate({ flashSaved = false } = {}) {
         if (!this.mr || !this.checkpoint) return;
-        const scroller = this.root.querySelector('#cr-diff-scroll');
-        const activeAnchor = this.fileAnchors[this.activeFileIndex] || null;
-        const payload = {
-            head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
-            last_commit_sha: activeAnchor?.commitSha || this.checkpoint.last_commit_sha || null,
-            last_file_path: activeAnchor?.path || this.checkpoint.last_file_path || null,
-            scroll_offset: scroller ? Math.round(scroller.scrollTop) : (this.checkpoint.scroll_offset || 0),
-            seen_files: { ...(this.checkpoint.seen_files || {}) },
-        };
+        const payload = this.buildCheckpointPayload();
         this.checkpoint = { ...this.checkpoint, ...payload };
         this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
 
@@ -973,16 +1165,8 @@ export class CrViewerController {
     }
 
     flushCheckpointBeacon() {
-        if (!this.mr || !this.checkpoint) return;
-        const scroller = this.root.querySelector('#cr-diff-scroll');
-        const activeAnchor = this.fileAnchors[this.activeFileIndex] || null;
-        const payload = {
-            head_sha: this.diffState?.head_sha || this.mr.head_sha || '',
-            last_commit_sha: activeAnchor?.commitSha || this.checkpoint.last_commit_sha || null,
-            last_file_path: activeAnchor?.path || this.checkpoint.last_file_path || null,
-            scroll_offset: scroller ? Math.round(scroller.scrollTop) : (this.checkpoint.scroll_offset || 0),
-            seen_files: { ...(this.checkpoint.seen_files || {}) },
-        };
+        if (!this.mr || !this.checkpoint || !this.checkpointLoaded || this.isRestoringScroll || this.pendingRestoreAnchor) return;
+        const payload = this.buildCheckpointPayload();
         this.checkpoint = { ...this.checkpoint, ...payload };
         this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
 
@@ -1267,13 +1451,19 @@ export class CrViewerController {
         const scroller = el('div', 'cr-diff-scroll');
         scroller.id = 'cr-diff-scroll';
 
+        scroller.addEventListener('wheel', () => this.clearPendingRestoreAnchor(), { passive: true });
+        scroller.addEventListener('touchstart', () => this.clearPendingRestoreAnchor(), { passive: true });
+        scroller.addEventListener('pointerdown', () => this.clearPendingRestoreAnchor(), { passive: true });
+
         scroller.addEventListener('scroll', () => {
             this.scheduleVirtualUpdate();
             this.syncMinimapViewport();
             this.updateActiveFileFromScroll();
             this.checkAutoSeenOnScroll(scroller);
-            clearTimeout(this.scrollSaveTimer);
-            this.scrollSaveTimer = setTimeout(() => this.persistCheckpointImmediate({ flashSaved: false }), 250);
+            if (!this.isRestoringScroll && this.checkpointLoaded && !this.pendingRestoreAnchor) {
+                clearTimeout(this.scrollSaveTimer);
+                this.scrollSaveTimer = setTimeout(() => this.persistCheckpointImmediate({ flashSaved: false }), 250);
+            }
         }, { passive: true });
 
         if (minimapPos !== 'hidden') {
@@ -1810,12 +2000,13 @@ export class CrViewerController {
         const viewH = Math.max(300, scroller.clientHeight || 800);
         const overscan = Math.max(700, Math.round(viewH * 1.4));
         const pinnedKey = this.pinnedFileKey();
+        const restoreKey = this.pendingRestoreAnchor?.key || null;
 
         const measureInput = this.virtualItems.map((item) => ({
             key: item.key,
             top: item.cardEl.offsetTop,
             height: item.cardEl.offsetHeight || (item.measuredHeight || item.estimatedHeight),
-            pinned: item.key === pinnedKey,
+            pinned: item.key === pinnedKey || item.key === restoreKey,
             seen: item.collapsed,
         }));
 
@@ -1943,7 +2134,7 @@ export class CrViewerController {
         if (bodyH > 20) {
             item.measuredHeight = bodyH;
         }
-        if (aboveViewport && afterHeight !== beforeHeight) {
+        if (aboveViewport && afterHeight !== beforeHeight && !this.pendingRestoreAnchor) {
             scroller.scrollTop += (afterHeight - beforeHeight);
             this.lastScrollTop = scroller.scrollTop;
         }
@@ -1951,6 +2142,10 @@ export class CrViewerController {
         item.mounted = true;
         item.loadingSkeleton = false;
         item.cardEl.dataset.virtualState = 'mounted';
+
+        if (this.pendingRestoreAnchor) {
+            this.reapplyPendingRestoreAnchor();
+        }
     }
 
     rehydrateMountedItems() {
@@ -2571,6 +2766,7 @@ export class CrViewerController {
         let dragging = false;
         canvasWrap.addEventListener('pointerdown', (e) => {
             dragging = true;
+            this.clearPendingRestoreAnchor();
             this.hideMinimapCommitPopover();
             try { canvasWrap.setPointerCapture(e.pointerId); } catch {}
             scrubToClientY(e.clientY);
@@ -2873,31 +3069,37 @@ export class CrViewerController {
         }
         if (e.key === 'j' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: 96, behavior: 'smooth' });
             return;
         }
         if (e.key === 'k' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: -96, behavior: 'smooth' });
             return;
         }
         if (e.ctrlKey && e.key.toLowerCase() === 'd') {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
             return;
         }
         if (e.ctrlKey && e.key.toLowerCase() === 'u') {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             scroller.scrollBy({ top: -Math.round(scroller.clientHeight * 0.5), behavior: 'smooth' });
             return;
         }
         if (e.key === 'n' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             this.jumpToFile(Math.min(this.virtualItems.length - 1, this.activeFileIndex + 1));
             return;
         }
         if (e.key === 'p' && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
+            this.clearPendingRestoreAnchor();
             this.jumpToFile(Math.max(0, this.activeFileIndex - 1));
             return;
         }

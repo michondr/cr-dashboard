@@ -51,6 +51,8 @@ import {
     resolveFileCopyPath,
     copyTextToClipboard,
     computeMinimapLayout,
+    computeRelativeCheckpointOffset,
+    computeRestoredScrollTop,
 } from '../../public/cr-viewer.js';
 
 function memoryStorage() {
@@ -595,4 +597,18 @@ test('computeMinimapLayout inserts clear visual gaps between commits with accura
     assert.equal(squashed.docYToCanvasY(1000), 250);
     assert.equal(squashed.canvasYToDocY(250), 1000);
     assert.equal(squashed.hitTestCommit(250), null);
+});
+
+test('file-relative checkpoint anchor math restores the exact same reading row regardless of earlier placeholder heights', () => {
+    // Suppose file card #10 is at offsetTop=12000 (after earlier files were measured), sticky bar=59px,
+    // and user scrolled 260px into file #10 (so scrollTop = 12000 - 59 + 260 = 12201).
+    const rel = computeRelativeCheckpointOffset(12201, 59, 12000, 900);
+    assert.equal(rel, 260);
+
+    // After full page reload, unmeasured earlier placeholder cards shift file #10's offsetTop to 7400!
+    // Restoring using the file-relative offset lands at 7400 - 59 + 260 = 7601 -> exact same row 260px into file #10!
+    assert.equal(computeRestoredScrollTop(7400, 59, rel, 900, true), 7601);
+
+    // Legacy raw-stream checkpoint (savedOffset=14500 > hydrated card height 900) clamps cleanly to top of saved file
+    assert.equal(computeRestoredScrollTop(7400, 59, 14500, 900, true), 7341);
 });

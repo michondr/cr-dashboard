@@ -2626,3 +2626,119 @@ test('CR Viewer renders MR description above diffs, minimap commit separation + 
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR checkpoint restores the exact same file and line row after full page reload without downward drift', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9860,
+            iid: 986,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-986',
+            title: 'REC-986 - File-anchored checkpoint restore precision',
+            description: [
+                '## Checkpoint Restore Test',
+                '',
+                'Paragraph 1 explaining the change in detail.',
+                '',
+                '- [x] Item 1',
+                '- [x] Item 2',
+                '- [ ] Item 3',
+                '',
+                '```php',
+                'echo "tall description above virtualized files";',
+                '```',
+            ].join('\n'),
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:40:00+00:00',
+            updated_at: '2026-11-24T15:45:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/986',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 420,
+            deletions: 120,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/checkpoint-anchor',
+            head_sha: 'c9860big200',
+            __largeFileCount: 30,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.evaluate(() => {
+        window.localStorage.setItem('cr-dashboard-personal-pat-v2', 'glpat-john-test-token');
+    });
+    await page.waitForSelector('.mr-row[data-mr-id="9860"]');
+    await page.locator('.mr-row[data-mr-id="9860"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Scroll partway into file #18 (well down a 30-file virtualized MR, inside commit 2!)
+    const targetCard = page.locator('.cr-file-card').nth(18);
+    const targetPath = await targetCard.getAttribute('data-file-path');
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = scroller.querySelectorAll('.cr-file-card')[18];
+        const boundary = card.closest('.cr-commit-section').querySelector('.cr-commit-boundary');
+        const stickyH = boundary ? boundary.getBoundingClientRect().height : 0;
+        scroller.scrollTop = card.offsetTop - stickyH + 220;
+    });
+    await expect(targetCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 5000 });
+    await page.waitForTimeout(450); // allow debounced server + local checkpoint save to complete
+
+    // Measure exact viewport Y of line row #10 inside file #18 BEFORE reload
+    const beforeReload = await page.evaluate(() => {
+        const card = document.querySelectorAll('.cr-file-card')[18];
+        const row = card.querySelectorAll('.diff-line')[10];
+        return {
+            path: card.dataset.filePath,
+            rowText: row?.textContent?.trim() || '',
+            rowTop: row ? row.getBoundingClientRect().top : null,
+            scrollTop: document.getElementById('cr-diff-scroll').scrollTop,
+        };
+    });
+    expect(beforeReload.path).toBe(targetPath);
+    expect(beforeReload.rowTop).not.toBeNull();
+
+    // Perform a FULL page reload (wiping all in-memory measured heights!) and reopen MR 9860
+    await page.reload();
+    await page.waitForSelector('.mr-row[data-mr-id="9860"]');
+    await page.locator('.mr-row[data-mr-id="9860"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    const reopenedCard = page.locator(`.cr-file-card[data-file-path="${targetPath}"]`).first();
+    await expect(reopenedCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 10000 });
+    await page.waitForTimeout(500); // wait for all async loads (discussions/coverage/hydration) to settle
+
+    // Verify exact same file & line row #10 lands at the EXACT same viewport Y (within 4px, zero downward drift!)
+    const afterReload = await page.evaluate((path) => {
+        const card = document.querySelector(`.cr-file-card[data-file-path="${path}"]`);
+        const row = card ? card.querySelectorAll('.diff-line')[10] : null;
+        return {
+            mounted: card?.dataset.virtualState || null,
+            rowText: row?.textContent?.trim() || '',
+            rowTop: row ? row.getBoundingClientRect().top : null,
+        };
+    }, targetPath);
+
+    expect(afterReload.mounted).toBe('mounted');
+    expect(afterReload.rowText).toBe(beforeReload.rowText);
+    expect(afterReload.rowTop).not.toBeNull();
+    expect(Math.abs(afterReload.rowTop - beforeReload.rowTop)).toBeLessThanOrEqual(4);
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
