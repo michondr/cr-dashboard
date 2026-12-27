@@ -4,12 +4,16 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+    loadTogglConfig,
+    saveTogglConfig,
     roundBillableMinutes,
     formatTimerClock,
     renderTemplateDescription,
     resolveTogglWorkspaceId,
     resolveTogglProjectId,
     projectsForWorkspace,
+    stepTogglTemplateOrder,
+    moveTogglTemplateOrder,
     TogglTimerManager,
 } from '../../public/toggl.js';
 import {
@@ -114,6 +118,50 @@ test('Toggl workspace and project helpers resolve real numeric IDs and never inv
     assert.equal(resolveTogglProjectId('7002', projects, 4242), 7002);
     assert.equal(resolveTogglProjectId('unknown-project', projects, 4242), null);
     assert.equal(resolveTogglProjectId('0', projects, 4242), null);
+});
+
+test('Toggl template reordering helpers step/drag cleanly, preserve immutability, and persist in localStorage', () => {
+    const base = [
+        { id: 'tpl-a', name: 'A', project: 'cr', description: '{jira}', tags: 'cr' },
+        { id: 'tpl-b', name: 'B', project: 'feat', description: '{jira} {mr_title}', tags: 'feat' },
+        { id: 'tpl-c', name: 'C', project: 'hotfix', description: '{jira} fix', tags: 'fix' },
+    ];
+
+    // Boundary no-ops
+    assert.equal(stepTogglTemplateOrder(base, 'tpl-a', -1).moved, false);
+    assert.equal(stepTogglTemplateOrder(base, 'tpl-c', 1).moved, false);
+    assert.equal(stepTogglTemplateOrder(base, 'missing', 1).moved, false);
+
+    // Step up and down without mutating original array
+    const up = stepTogglTemplateOrder(base, 'tpl-c', -1);
+    assert.equal(up.moved, true);
+    assert.deepEqual(up.templates.map((t) => t.id), ['tpl-a', 'tpl-c', 'tpl-b']);
+    assert.deepEqual(base.map((t) => t.id), ['tpl-a', 'tpl-b', 'tpl-c']);
+
+    const down = stepTogglTemplateOrder(up.templates, 'tpl-a', 1);
+    assert.equal(down.moved, true);
+    assert.deepEqual(down.templates.map((t) => t.id), ['tpl-c', 'tpl-a', 'tpl-b']);
+
+    // Drag move before / after and no-op moves
+    const movedTop = moveTogglTemplateOrder(base, 'tpl-c', 'tpl-a', false);
+    assert.equal(movedTop.moved, true);
+    assert.deepEqual(movedTop.templates.map((t) => t.id), ['tpl-c', 'tpl-a', 'tpl-b']);
+
+    const movedAfter = moveTogglTemplateOrder(base, 'tpl-a', 'tpl-c', true);
+    assert.equal(movedAfter.moved, true);
+    assert.deepEqual(movedAfter.templates.map((t) => t.id), ['tpl-b', 'tpl-c', 'tpl-a']);
+
+    // Moving an item to its existing slot reports moved=false
+    assert.equal(moveTogglTemplateOrder(base, 'tpl-a', 'tpl-b', false).moved, false);
+    assert.equal(moveTogglTemplateOrder(base, 'tpl-a', 'tpl-a', false).moved, false);
+
+    // Persists exact custom order through saveTogglConfig -> loadTogglConfig
+    const store = memoryStorage();
+    const cfg = loadTogglConfig(store);
+    cfg.templates = movedTop.templates;
+    saveTogglConfig(cfg, store);
+    const reloaded = loadTogglConfig(store);
+    assert.deepEqual(reloaded.templates.map((t) => t.id), ['tpl-c', 'tpl-a', 'tpl-b']);
 });
 
 test('TogglTimerManager auto-starts, auto-pauses on MR switch/leave, and auto-resumes on return', () => {

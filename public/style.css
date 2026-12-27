@@ -3191,15 +3191,88 @@ kbd {
 .tpl-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     padding: 8px 10px;
     border-radius: var(--radius-sm);
     background: var(--bg);
     border: 1px solid var(--border-subtle);
+    transition: background 120ms, border-color 100ms, box-shadow 100ms, opacity 120ms;
 }
-.tpl-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tpl-row.is-row-dragging {
+    opacity: 0.45;
+    background: var(--panel-2);
+}
+.tpl-row.drop-above {
+    border-top-color: var(--accent);
+    box-shadow: 0 -2px 0 0 var(--accent);
+}
+.tpl-row.drop-below {
+    border-bottom-color: var(--accent);
+    box-shadow: 0 2px 0 0 var(--accent);
+}
+.tpl-drag-grip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 28px;
+    color: var(--text-muted);
+    cursor: grab;
+    touch-action: none;
+    flex-shrink: 0;
+    border-radius: 4px;
+}
+.tpl-drag-grip:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.tpl-row-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+}
 .tpl-row-info > div { flex-basis: 100%; }
+.tpl-default-pill {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.tpl-row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.tpl-move-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+.tpl-move-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+}
+.tpl-move-btn:hover:not(:disabled) {
+    background: var(--panel-2);
+    border-color: var(--border-subtle);
+    color: var(--text);
+}
+.tpl-move-btn:disabled {
+    opacity: 0.25;
+    cursor: default;
+}
 .tpl-add-form {
     display: grid;
     grid-template-columns: 1fr 110px 1.2fr 120px auto;

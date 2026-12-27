@@ -22,6 +22,8 @@ import {
     resolveTogglWorkspaceId,
     resolveTogglProjectId,
     projectsForWorkspace,
+    stepTogglTemplateOrder,
+    moveTogglTemplateOrder,
 } from './toggl.js';
 import { loadViewerPrefs, saveViewerPrefs } from './viewer-prefs.js';
 import { loadHiddenUsers, saveHiddenUsers, isUserHidden, toggleHiddenUser } from './hidden-users.js';
@@ -1403,30 +1405,112 @@ export class Phase2UiController {
 
         wrap.appendChild(el('hr', 'settings-divider'));
         wrap.appendChild(el('h3', 'settings-h3', 'Reusable Toggl Entry Templates'));
-        wrap.appendChild(el('p', 'muted-sm', 'Supported placeholders: {jira}, {mr_iid}, {mr_title}, {project}, {extra}'));
+        wrap.appendChild(el(
+            'p',
+            'muted-sm',
+            'Supported placeholders: {jira}, {mr_iid}, {mr_title}, {project}, {extra}. Drag handle or arrows to reorder — the first template is pre-selected by default when logging time.',
+        ));
 
         const tplList = el('div', 'tpl-list');
-        for (const tpl of this.togglConfig.templates) {
+        tplList.id = 'toggl-tpl-list';
+        const templates = Array.isArray(this.togglConfig.templates) ? this.togglConfig.templates : [];
+
+        const commitTemplateOrder = (nextTemplates, focusSelector = null) => {
+            this.togglConfig.templates = nextTemplates;
+            saveTogglConfig(this.togglConfig);
+            this.renderSettingsModal();
+            if (focusSelector) {
+                const targetBtn = document.querySelector(focusSelector);
+                if (targetBtn && typeof targetBtn.focus === 'function') {
+                    targetBtn.focus();
+                }
+            }
+        };
+
+        templates.forEach((tpl, idx) => {
             const row = el('div', 'tpl-row');
+            row.dataset.tplId = tpl.id;
+
+            const grip = el('span', 'tpl-drag-grip');
+            grip.title = `Drag to reorder ${tpl.name}`;
+            grip.setAttribute('aria-label', `Drag to reorder ${tpl.name}`);
+            grip.innerHTML = '<svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3" r="1.2"/><circle cx="8.5" cy="3" r="1.2"/><circle cx="3.5" cy="7" r="1.2"/><circle cx="8.5" cy="7" r="1.2"/><circle cx="3.5" cy="11" r="1.2"/><circle cx="8.5" cy="11" r="1.2"/></svg>';
+            this.attachTemplateRowDrag(grip, row, tpl.id, tplList, (sourceId, targetId, placeAfter) => {
+                const result = moveTogglTemplateOrder(this.togglConfig.templates, sourceId, targetId, placeAfter);
+                if (result.moved) {
+                    commitTemplateOrder(result.templates);
+                }
+            });
+
             const info = el('div', 'tpl-row-info');
             info.append(
                 el('strong', '', tpl.name),
+                ...(idx === 0 ? [el('span', 'pill-micro tpl-default-pill', 'Default')] : []),
                 el('span', 'pill-micro', tpl.project),
                 el('div', 'mono-sm muted-sm', `${tpl.description} · tags: ${tpl.tags || 'none'}`),
             );
-            row.appendChild(info);
-            if (this.togglConfig.templates.length > 1) {
+
+            const actions = el('div', 'tpl-row-actions');
+            const moveWrap = el('div', 'tpl-move-controls');
+
+            const upBtn = el('button', 'tpl-move-btn');
+            upBtn.type = 'button';
+            upBtn.dataset.tplMove = 'up';
+            upBtn.dataset.tplId = tpl.id;
+            upBtn.title = `Move ${tpl.name} up`;
+            upBtn.setAttribute('aria-label', `Move ${tpl.name} up`);
+            upBtn.disabled = idx === 0;
+            upBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>';
+            upBtn.addEventListener('click', () => {
+                const result = stepTogglTemplateOrder(this.togglConfig.templates, tpl.id, -1);
+                if (result.moved) {
+                    const nextIdx = result.templates.findIndex((t) => t.id === tpl.id);
+                    const nextDir = nextIdx === 0 ? 'down' : 'up';
+                    commitTemplateOrder(
+                        result.templates,
+                        `#toggl-tpl-list .tpl-move-btn[data-tpl-id="${CSS.escape(tpl.id)}"][data-tpl-move="${nextDir}"]`,
+                    );
+                }
+            });
+
+            const downBtn = el('button', 'tpl-move-btn');
+            downBtn.type = 'button';
+            downBtn.dataset.tplMove = 'down';
+            downBtn.dataset.tplId = tpl.id;
+            downBtn.title = `Move ${tpl.name} down`;
+            downBtn.setAttribute('aria-label', `Move ${tpl.name} down`);
+            downBtn.disabled = idx === templates.length - 1;
+            downBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>';
+            downBtn.addEventListener('click', () => {
+                const result = stepTogglTemplateOrder(this.togglConfig.templates, tpl.id, 1);
+                if (result.moved) {
+                    const nextIdx = result.templates.findIndex((t) => t.id === tpl.id);
+                    const nextDir = nextIdx === result.templates.length - 1 ? 'up' : 'down';
+                    commitTemplateOrder(
+                        result.templates,
+                        `#toggl-tpl-list .tpl-move-btn[data-tpl-id="${CSS.escape(tpl.id)}"][data-tpl-move="${nextDir}"]`,
+                    );
+                }
+            });
+
+            moveWrap.append(upBtn, downBtn);
+            actions.appendChild(moveWrap);
+
+            if (templates.length > 1) {
                 const del = el('button', 'btn btn-ghost btn-xs', 'Remove');
                 del.type = 'button';
+                del.dataset.tplRemove = tpl.id;
                 del.addEventListener('click', () => {
                     this.togglConfig.templates = this.togglConfig.templates.filter((t) => t.id !== tpl.id);
                     saveTogglConfig(this.togglConfig);
                     this.renderSettingsModal();
                 });
-                row.appendChild(del);
+                actions.appendChild(del);
             }
+
+            row.append(grip, info, actions);
             tplList.appendChild(row);
-        }
+        });
         wrap.appendChild(tplList);
 
         const addForm = el('form', 'tpl-add-form');
@@ -1464,6 +1548,67 @@ export class Phase2UiController {
         wrap.appendChild(addForm);
 
         container.appendChild(wrap);
+    }
+
+    attachTemplateRowDrag(grip, row, tplId, listEl, onDrop) {
+        let dragging = false;
+        let targetId = null;
+        let placeAfter = false;
+
+        const clearMarkers = () => {
+            listEl.querySelectorAll('.tpl-row').forEach((r) => {
+                r.classList.remove('is-row-dragging', 'drop-above', 'drop-below');
+            });
+        };
+
+        grip.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragging = true;
+            targetId = null;
+            try {
+                grip.setPointerCapture(e.pointerId);
+            } catch {
+                // Ignore synthetic pointer events
+            }
+            row.classList.add('is-row-dragging');
+            document.body.style.cursor = 'grabbing';
+        });
+
+        grip.addEventListener('pointermove', (e) => {
+            if (!dragging) return;
+            const rows = [...listEl.querySelectorAll('.tpl-row')];
+            rows.forEach((r) => r.classList.remove('drop-above', 'drop-below'));
+            targetId = null;
+            for (const r of rows) {
+                if (r === row) continue;
+                const rect = r.getBoundingClientRect();
+                if (e.clientY >= rect.top - 4 && e.clientY <= rect.bottom + 4) {
+                    targetId = r.dataset.tplId;
+                    placeAfter = e.clientY > rect.top + rect.height * 0.5;
+                    r.classList.add(placeAfter ? 'drop-below' : 'drop-above');
+                    break;
+                }
+            }
+        });
+
+        const end = (e) => {
+            if (!dragging) return;
+            dragging = false;
+            document.body.style.cursor = '';
+            try {
+                grip.releasePointerCapture(e.pointerId);
+            } catch {
+                // Ignore
+            }
+            clearMarkers();
+            if (targetId && targetId !== tplId) {
+                onDrop(tplId, targetId, placeAfter);
+            }
+        };
+
+        grip.addEventListener('pointerup', end);
+        grip.addEventListener('pointercancel', end);
     }
 
     // --- Shared Column Requests ---

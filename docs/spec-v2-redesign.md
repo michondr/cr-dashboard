@@ -315,7 +315,7 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
   - **User-defined entry templates** (stored in `localStorage` or user settings), supporting placeholders `{jira}`, `{mr_iid}`, `{mr_title}`, `{project}`, `{extra}`:
     - Example Template 1: **`CR — Issue ID only`** → Project: `cr`, Description: `{jira}`, Tags: `["code-review"]`.
     - Example Template 2: **`Feature — Detailed`** → Project: `feature`, Description: `{jira} {mr_title} — {extra}`, Tags: `["feature", "review"]`.
-    - Users can create, edit, reorder, and delete templates.
+    - Users can create, edit, reorder (via drag-grip handle with insertion indicator or Move Up / Move Down buttons, matching the Columns picker UX), and delete templates; the custom order persists in `localStorage`, mirrors identically in the CR Viewer Toggl log modal picker, and uses the first template as the default pre-selected template.
 - **Automatic Timer Lifecycle:**
   - Opening an MR in the CR Viewer **auto-starts** a round timer for that MR (shown in a compact sticky timer bar with live `MM:SS`, **Pause/Resume**, **Finish & log**, and **Discard** buttons).
   - **Auto-pause / Auto-resume:** Navigating back to the dashboard or switching to another MR **automatically pauses** MR A's timer (preserving accumulated seconds for MR A in the current review round) and starts/resumes MR B's timer. Returning to MR A **automatically resumes** MR A's timer right where it left off.

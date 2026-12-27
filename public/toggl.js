@@ -151,6 +151,44 @@ export function saveTogglConfig(cfg, storage = getLocalStorage()) {
     }
 }
 
+/**
+ * Steps a Toggl entry template up (delta = -1) or down (delta = +1) without
+ * mutating the input array. Returns `{ templates, moved }`.
+ */
+export function stepTogglTemplateOrder(templates, templateId, delta) {
+    const list = Array.isArray(templates) ? [...templates] : [];
+    const idx = list.findIndex((t) => t && t.id === templateId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= list.length || nextIdx === idx) {
+        return { templates: list, moved: false };
+    }
+    const [item] = list.splice(idx, 1);
+    list.splice(nextIdx, 0, item);
+    return { templates: list, moved: true };
+}
+
+/**
+ * Moves `sourceId` before (or after, when `placeAfter` is true) `targetId`
+ * without mutating the input array. Returns `{ templates, moved }`.
+ */
+export function moveTogglTemplateOrder(templates, sourceId, targetId, placeAfter = false) {
+    const list = Array.isArray(templates) ? [...templates] : [];
+    if (!sourceId || !targetId || sourceId === targetId) {
+        return { templates: list, moved: false };
+    }
+    const fromIdx = list.findIndex((t) => t && t.id === sourceId);
+    const targetIdx = list.findIndex((t) => t && t.id === targetId);
+    if (fromIdx < 0 || targetIdx < 0) {
+        return { templates: list, moved: false };
+    }
+    const [item] = list.splice(fromIdx, 1);
+    const newTargetIdx = list.findIndex((t) => t && t.id === targetId);
+    const insertIdx = placeAfter ? newTargetIdx + 1 : newTargetIdx;
+    list.splice(insertIdx, 0, item);
+    const moved = list.some((t, i) => t !== templates[i]);
+    return { templates: list, moved };
+}
+
 export function roundBillableMinutes(elapsedSeconds) {
     return Math.max(15, Math.ceil(Math.max(1, Number(elapsedSeconds) || 0) / 60));
 }

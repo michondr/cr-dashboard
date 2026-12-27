@@ -2342,3 +2342,94 @@ test('CI status indicators are clickable pipeline links across Table, Kanban, an
     await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true } });
 });
+
+test('Settings -> Toggl & Templates supports Up/Down and drag reordering, persists across reload, and drives CR Viewer Toggl modal order & default', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    const getSettingsTemplateIds = () => page.locator('#toggl-tpl-list .tpl-row').evaluateAll(
+        (rows) => rows.map((r) => r.dataset.tplId),
+    );
+
+    // Open Settings -> Toggl & Templates and add a 3rd template
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    await expect(page.locator('#toggl-tpl-list .tpl-row')).toHaveCount(2);
+    expect(await getSettingsTemplateIds()).toEqual(['tpl-cr', 'tpl-feature']);
+
+    // First row has disabled Move Up + Default badge; last row has disabled Move Down
+    await expect(page.locator('#toggl-tpl-list .tpl-row').first().locator('.tpl-default-pill')).toHaveText('Default');
+    await expect(page.locator('#toggl-tpl-list .tpl-row').first().locator('[data-tpl-move="up"]')).toBeDisabled();
+    await expect(page.locator('#toggl-tpl-list .tpl-row').last().locator('[data-tpl-move="down"]')).toBeDisabled();
+
+    // Add 3rd template -> appended at the end preserving existing order
+    const addForm = page.locator('.tpl-add-form');
+    await addForm.locator('input').nth(0).fill('Hotfix CR');
+    await addForm.locator('input').nth(1).fill('hotfix');
+    await addForm.locator('input').nth(2).fill('{jira} hotfix');
+    await addForm.locator('input').nth(3).fill('urgent, hotfix');
+    await addForm.locator('button[type="submit"]').click();
+
+    await expect(page.locator('#toggl-tpl-list .tpl-row')).toHaveCount(3);
+    const idsAfterAdd = await getSettingsTemplateIds();
+    const hotfixId = idsAfterAdd[2];
+    expect(idsAfterAdd.slice(0, 2)).toEqual(['tpl-cr', 'tpl-feature']);
+
+    // Reorder via Move Up button twice -> Hotfix CR becomes first (Default)
+    await page.locator(`#toggl-tpl-list .tpl-move-btn[data-tpl-id="${hotfixId}"][data-tpl-move="up"]`).click();
+    expect(await getSettingsTemplateIds()).toEqual(['tpl-cr', hotfixId, 'tpl-feature']);
+    await page.locator(`#toggl-tpl-list .tpl-move-btn[data-tpl-id="${hotfixId}"][data-tpl-move="up"]`).click();
+    expect(await getSettingsTemplateIds()).toEqual([hotfixId, 'tpl-cr', 'tpl-feature']);
+    await expect(page.locator('#toggl-tpl-list .tpl-row').first().locator('.tpl-default-pill')).toHaveText('Default');
+
+    // Reorder via Move Down button -> swaps back one slot
+    await page.locator(`#toggl-tpl-list .tpl-move-btn[data-tpl-id="${hotfixId}"][data-tpl-move="down"]`).click();
+    expect(await getSettingsTemplateIds()).toEqual(['tpl-cr', hotfixId, 'tpl-feature']);
+
+    // Reorder via pointer drag-and-drop on grip handle: drag tpl-feature above tpl-cr (first slot)
+    const sourceGrip = page.locator('#toggl-tpl-list .tpl-row[data-tpl-id="tpl-feature"] .tpl-drag-grip');
+    const targetRow = page.locator('#toggl-tpl-list .tpl-row[data-tpl-id="tpl-cr"]');
+    const srcBox = await sourceGrip.boundingBox();
+    const tgtBox = await targetRow.boundingBox();
+    await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(tgtBox.x + tgtBox.width / 2, tgtBox.y + 4, { steps: 8 });
+    await page.mouse.up();
+
+    expect(await getSettingsTemplateIds()).toEqual(['tpl-feature', 'tpl-cr', hotfixId]);
+    await expect(page.locator('#toggl-tpl-list .tpl-row').first()).toHaveAttribute('data-tpl-id', 'tpl-feature');
+    await expect(page.locator('#toggl-tpl-list .tpl-row').first().locator('.tpl-default-pill')).toHaveText('Default');
+
+    // Reload page -> custom template order persists in localStorage
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    expect(await getSettingsTemplateIds()).toEqual(['tpl-feature', 'tpl-cr', hotfixId]);
+    await page.locator('#btn-settings-done').click();
+
+    // Open CR Viewer on MR 201 and click "Finish & log" -> Toggl modal dropdown matches exact custom order & pre-selects top template!
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.locator('#cr-toggl-finish').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+
+    const modalOptionValues = await page.locator('#toggl-tpl-select option').evaluateAll(
+        (opts) => opts.map((o) => o.value),
+    );
+    expect(modalOptionValues).toEqual(['tpl-feature', 'tpl-cr', hotfixId]);
+    await expect(page.locator('#toggl-tpl-select')).toHaveValue('tpl-feature');
+    await expect(page.locator('#toggl-project-input')).toHaveValue('feature');
+    await expect(page.locator('#toggl-tags-input')).toHaveValue('feature, review');
+
+    await page.locator('#btn-toggl-close').click();
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
