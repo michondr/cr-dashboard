@@ -157,6 +157,155 @@ export function computeRestoredScrollTop(cardTop, stickyOffset, savedOffset, car
     return Math.max(0, Math.round(baseTop + clampedRel));
 }
 
+const CONTEXT_EXPAND_STEP = 20;
+const CONTEXT_SHOW_ALL_THRESHOLD = 25;
+
+/**
+ * Computes the rendered display segments for a diff file, interleaving hunks,
+ * previously expanded unchanged context lines (with aligned old/new line numbers),
+ * and remaining collapsed gaps (`top`, `between`, `bottom`) with their expand actions.
+ */
+export function buildFileDisplaySegments(file, expandedLineMap = null, totalLinesOverride = null) {
+    const hunks = file && Array.isArray(file.hunks) ? file.hunks : [];
+    if (hunks.length === 0) {
+        return [];
+    }
+    const canExpand = !file.binary && file.status !== 'deleted';
+    const rawTotal = totalLinesOverride ?? file.total_lines ?? null;
+    const totalLines = Number.isInteger(rawTotal) && rawTotal > 0 ? rawTotal : null;
+    const expanded = expandedLineMap instanceof Map ? expandedLineMap : null;
+
+    const hunkMeta = hunks.map((hunk, hunkIdx) => {
+        const lines = Array.isArray(hunk.lines) ? hunk.lines : [];
+        let firstNew = null;
+        let lastNew = null;
+        let firstOld = null;
+        let adds = 0;
+        let dels = 0;
+        for (const l of lines) {
+            const oldNo = l.old_no ?? l.oldNo ?? null;
+            const newNo = l.new_no ?? l.newNo ?? null;
+            if (newNo != null) {
+                if (firstNew === null) firstNew = newNo;
+                lastNew = newNo;
+            }
+            if (oldNo != null && firstOld === null) {
+                firstOld = oldNo;
+            }
+            if (l.type === 'add') adds++;
+            else if (l.type === 'del') dels++;
+        }
+        const newStart = firstNew ?? (Number(hunk.new_start) || 1);
+        const newEnd = lastNew ?? newStart;
+        const oldStart = firstOld ?? (Number(hunk.old_start) || newStart);
+        const deltaBefore = oldStart - newStart;
+        const deltaAfter = deltaBefore + (dels - adds);
+        return { hunk, hunkIdx, newStart, newEnd, deltaBefore, deltaAfter };
+    });
+
+    const buildGapActions = (kind, from, to) => {
+        const count = to - from + 1;
+        if (count <= 0) return [];
+        if (kind === 'top') {
+            if (count <= CONTEXT_SHOW_ALL_THRESHOLD) {
+                return [{ label: `↑ Show all ${count} hidden lines`, from, to, direction: 'up', kind }];
+            }
+            return [
+                { label: `↑ Expand ${CONTEXT_EXPAND_STEP} lines`, from: to - CONTEXT_EXPAND_STEP + 1, to, direction: 'up', kind },
+                { label: `↑ Show all ${count} lines`, from, to, direction: 'up', kind },
+            ];
+        }
+        if (kind === 'bottom') {
+            if (count <= CONTEXT_SHOW_ALL_THRESHOLD) {
+                return [{ label: `↓ Show all ${count} hidden lines`, from, to, direction: 'down', kind }];
+            }
+            return [
+                { label: `↓ Expand ${CONTEXT_EXPAND_STEP} lines`, from, to: from + CONTEXT_EXPAND_STEP - 1, direction: 'down', kind },
+                { label: `↓ Show all ${count} remaining`, from, to, direction: 'down', kind },
+            ];
+        }
+        if (count <= CONTEXT_SHOW_ALL_THRESHOLD) {
+            return [{ label: `↕ Expand all ${count} hidden lines`, from, to, direction: 'all', kind }];
+        }
+        return [
+            { label: `↑ Expand ${CONTEXT_EXPAND_STEP} up`, from: to - CONTEXT_EXPAND_STEP + 1, to, direction: 'up', kind },
+            { label: `↕ Show all ${count}`, from, to, direction: 'all', kind },
+            { label: `↓ Expand ${CONTEXT_EXPAND_STEP} down`, from, to: from + CONTEXT_EXPAND_STEP - 1, direction: 'down', kind },
+        ];
+    };
+
+    const segments = [];
+    const emitRange = (rangeStart, rangeEnd, oldDelta, kind) => {
+        if (!canExpand || rangeEnd < rangeStart) return;
+        let cursor = rangeStart;
+        while (cursor <= rangeEnd) {
+            if (expanded && expanded.has(cursor)) {
+                const ctxLines = [];
+                while (cursor <= rangeEnd && expanded.has(cursor)) {
+                    ctxLines.push({
+                        type: 'ctx',
+                        old_no: cursor + oldDelta,
+                        new_no: cursor,
+                        text: expanded.get(cursor),
+                        expanded: true,
+                    });
+                    cursor++;
+                }
+                segments.push({ type: 'context', lines: ctxLines, startLine: ctxLines[0].new_no });
+            } else {
+                const subStart = cursor;
+                while (cursor <= rangeEnd && !(expanded && expanded.has(cursor))) {
+                    cursor++;
+                }
+                const subEnd = cursor - 1;
+                const subKind = kind === 'top' && subStart === 1
+                    ? 'top'
+                    : (kind === 'bottom' && totalLines !== null && subEnd === totalLines ? 'bottom' : 'between');
+                segments.push({
+                    type: 'gap',
+                    kind: subKind,
+                    from: subStart,
+                    to: subEnd,
+                    count: subEnd - subStart + 1,
+                    actions: buildGapActions(subKind, subStart, subEnd),
+                });
+            }
+        }
+    };
+
+    // 1. Gap above first hunk (lines 1 .. firstHunk.newStart - 1)
+    if (hunkMeta[0].newStart > 1) {
+        emitRange(1, hunkMeta[0].newStart - 1, hunkMeta[0].deltaBefore, 'top');
+    }
+
+    // 2. Each hunk + gap between consecutive hunks
+    for (let i = 0; i < hunkMeta.length; i++) {
+        const cur = hunkMeta[i];
+        const prevSeg = segments[segments.length - 1];
+        const showHunkHeader = !(prevSeg && prevSeg.type === 'context' && prevSeg.lines[prevSeg.lines.length - 1].new_no === cur.newStart - 1);
+        segments.push({
+            type: 'hunk',
+            hunk: cur.hunk,
+            hunkIdx: cur.hunkIdx,
+            showHeader: showHunkHeader,
+        });
+        if (i + 1 < hunkMeta.length) {
+            const next = hunkMeta[i + 1];
+            if (next.newStart > cur.newEnd + 1) {
+                emitRange(cur.newEnd + 1, next.newStart - 1, next.deltaBefore, 'between');
+            }
+        }
+    }
+
+    // 3. Gap below last hunk (lastHunk.newEnd + 1 .. totalLines)
+    const last = hunkMeta[hunkMeta.length - 1];
+    if (totalLines !== null && totalLines > last.newEnd) {
+        emitRange(last.newEnd + 1, totalLines, last.deltaAfter, 'bottom');
+    }
+
+    return segments;
+}
+
 /**
  * Builds a piecewise-linear mapping between document scroll Y and minimap
  * canvas Y that inserts a clean visual separation gap between commit sections
@@ -335,6 +484,8 @@ export class CrViewerController {
         this.manifest = null;
         this.fileDiffCache = new Map(); // fileKey -> full file payload with hunks
         this.syntaxCache = new Map(); // `${fileKey}::${hunkIdx}` -> Map<lineObj, safeHtml>
+        this.expandedLinesByFile = new Map(); // fileKey -> Map<newLineNo, text>
+        this.fileTotalLinesByKey = new Map(); // fileKey -> total line count
         this.virtualItems = [];
         this.virtualByKey = new Map();
         this.priorityKeys = new Set();
@@ -469,6 +620,8 @@ export class CrViewerController {
         this.manifest = null;
         this.fileDiffCache = new Map();
         this.syntaxCache = new Map();
+        this.expandedLinesByFile = new Map();
+        this.fileTotalLinesByKey = new Map();
         this.virtualItems = [];
         this.virtualByKey = new Map();
         this.fileAnchors = [];
@@ -2113,13 +2266,30 @@ export class CrViewerController {
             );
             tableWrap.appendChild(emptyNote);
         } else {
-            hunks.forEach((hunk, hunkIdx) => {
-                tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', hunk.header));
-                const highlightedMap = this.getHighlightedHunkMap(item.key, hunkIdx, hunk, file.path);
-                if (this.diffLayout === 'split') {
-                    this.renderSplitHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
-                } else {
-                    this.renderUnifiedHunk(tableWrap, item.commitSha, file, hunk, item.isTest, showCoverage, highlightedMap);
+            const expandedMap = this.expandedLinesByFile.get(item.key) || null;
+            const totalLinesOverride = this.fileTotalLinesByKey.get(item.key) ?? null;
+            const segments = buildFileDisplaySegments(file, expandedMap, totalLinesOverride);
+            segments.forEach((seg, segIdx) => {
+                if (seg.type === 'gap') {
+                    tableWrap.appendChild(this.buildContextExpandRow(item, file, seg));
+                } else if (seg.type === 'context') {
+                    const ctxHunk = { lines: seg.lines };
+                    const highlightedMap = this.getHighlightedHunkMap(item.key, `ctx-${seg.startLine}-${seg.lines.length}`, ctxHunk, file.path);
+                    if (this.diffLayout === 'split') {
+                        this.renderSplitHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap);
+                    } else {
+                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap);
+                    }
+                } else if (seg.type === 'hunk') {
+                    if (seg.showHeader) {
+                        tableWrap.appendChild(el('div', 'diff-hunk-header mono-sm', seg.hunk.header));
+                    }
+                    const highlightedMap = this.getHighlightedHunkMap(item.key, seg.hunkIdx ?? segIdx, seg.hunk, file.path);
+                    if (this.diffLayout === 'split') {
+                        this.renderSplitHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap);
+                    } else {
+                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap);
+                    }
                 }
             });
         }
@@ -2145,6 +2315,85 @@ export class CrViewerController {
 
         if (this.pendingRestoreAnchor) {
             this.reapplyPendingRestoreAnchor();
+        }
+    }
+
+    buildContextExpandRow(item, file, seg) {
+        const row = el('div', `diff-expand-row is-${seg.kind}`);
+        row.dataset.gapKind = seg.kind;
+        row.dataset.gapFrom = String(seg.from);
+        row.dataset.gapTo = String(seg.to);
+
+        const actionsWrap = el('div', 'diff-expand-actions');
+        for (const action of seg.actions) {
+            const btn = el('button', 'diff-expand-btn mono-xs', action.label);
+            btn.type = 'button';
+            btn.dataset.expandDir = action.direction;
+            btn.dataset.expandFrom = String(action.from);
+            btn.dataset.expandTo = String(action.to);
+            btn.addEventListener('click', () => {
+                this.expandFileContext(item, file, action, row);
+            });
+            actionsWrap.appendChild(btn);
+        }
+        row.appendChild(actionsWrap);
+        return row;
+    }
+
+    async expandFileContext(item, file, action, rowEl) {
+        if (!this.mr || !item || !file) return;
+        const buttons = rowEl ? [...rowEl.querySelectorAll('button')] : [];
+        buttons.forEach((b) => { b.disabled = true; });
+        rowEl?.classList.add('is-loading');
+
+        const refSha = item.commitSha === 'squashed'
+            ? (this.diffState?.head_sha || this.mr.head_sha || '')
+            : item.commitSha;
+        const params = new URLSearchParams({
+            sha: refSha,
+            path: file.path,
+            from: String(action.from),
+            to: String(action.to),
+        });
+
+        try {
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(this.mr.id))}/file-lines?${params.toString()}`);
+            const body = await resp.json().catch(() => null);
+            if (!resp.ok || !body || !Array.isArray(body.lines)) {
+                this.deps.onToast((body && body.error) || `Could not expand context lines (HTTP ${resp.status}).`, 'warn');
+                buttons.forEach((b) => { b.disabled = false; });
+                rowEl?.classList.remove('is-loading');
+                return;
+            }
+
+            let map = this.expandedLinesByFile.get(item.key);
+            if (!map) {
+                map = new Map();
+                this.expandedLinesByFile.set(item.key, map);
+            }
+            for (const entry of body.lines) {
+                if (entry && Number.isInteger(entry.line)) {
+                    map.set(entry.line, String(entry.text ?? ''));
+                }
+            }
+            if (Number.isInteger(body.total_lines) && body.total_lines >= 0) {
+                this.fileTotalLinesByKey.set(item.key, body.total_lines);
+            }
+
+            const scroller = this.root.querySelector('#cr-diff-scroll');
+            const beforeCardH = item.cardEl.offsetHeight;
+            this.mountFileBody(item, scroller);
+            const afterCardH = item.cardEl.offsetHeight;
+
+            if (scroller && action.direction === 'up' && afterCardH > beforeCardH) {
+                scroller.scrollTop += (afterCardH - beforeCardH);
+                this.lastScrollTop = scroller.scrollTop;
+            }
+            this.scheduleMinimapDraw();
+        } catch (err) {
+            this.deps.onToast(`Failed to load context lines: ${err.message}`, 'warn');
+            buttons.forEach((b) => { b.disabled = false; });
+            rowEl?.classList.remove('is-loading');
         }
     }
 
@@ -2197,16 +2446,16 @@ export class CrViewerController {
 
     getHighlightedHunkMap(fileKey, hunkIdx, hunk, filePath) {
         const cacheKey = `${fileKey}::${hunkIdx}`;
-        if (this.syntaxCache.has(cacheKey)) {
-            return this.syntaxCache.get(cacheKey);
-        }
         const lines = hunk.lines || [];
-        const htmlList = highlightHunkLines(lines, filePath);
+        let htmlList = this.syntaxCache.get(cacheKey);
+        if (!Array.isArray(htmlList) || htmlList.length !== lines.length) {
+            htmlList = highlightHunkLines(lines, filePath);
+            this.syntaxCache.set(cacheKey, htmlList);
+        }
         const byLine = new Map();
         for (let i = 0; i < lines.length; i++) {
             byLine.set(lines[i], htmlList[i]);
         }
-        this.syntaxCache.set(cacheKey, byLine);
         return byLine;
     }
 
@@ -2217,7 +2466,7 @@ export class CrViewerController {
             const oldNo = line.old_no ?? line.oldNo ?? null;
             const newNo = line.new_no ?? line.newNo ?? null;
             const lineNo = newNo ?? oldNo;
-            const row = el('div', `diff-line diff-${line.type}`);
+            const row = el('div', `diff-line diff-${line.type}${line.expanded ? ' diff-expanded-ctx' : ''}`);
 
             const covCell = el('span', 'diff-cov');
             if (showCoverage && !isTest && newNo != null) {
@@ -2271,7 +2520,7 @@ export class CrViewerController {
         const renderedDiscIds = new Set();
 
         for (const pair of pairs) {
-            const row = el('div', 'diff-split-row');
+            const row = el('div', `diff-split-row${(pair.left?.expanded || pair.right?.expanded) ? ' diff-expanded-ctx' : ''}`);
             if (pair.left && pair.left.type === 'del') row.classList.add('has-del');
             if (pair.right && pair.right.type === 'add') row.classList.add('has-add');
 

@@ -867,6 +867,31 @@ final class Phase4ApiTest extends TestCase
         $body3 = $this->decodeJson($resp3->getContent());
         self::assertSame('', $body3['description']);
         self::assertSame(1, $body3['total_files']);
+
+        // 4. GET /api/mrs/{id}/file-lines returns exact lines from bare mirror and validates inputs
+        $linesResp = $controller->fileLines(
+            831,
+            Request::create('/api/mrs/831/file-lines?sha=' . $headSha . '&path=app.php&from=1&to=2'),
+        );
+        self::assertSame(200, $linesResp->getStatusCode());
+        $linesBody = $this->decodeJson($linesResp->getContent());
+        self::assertSame(2, $linesBody['total_lines']);
+        self::assertSame([
+            ['line' => 1, 'text' => '<?php'],
+            ['line' => 2, 'text' => 'return 2;'],
+        ], $linesBody['lines']);
+
+        $badShaResp = $controller->fileLines(
+            831,
+            Request::create('/api/mrs/831/file-lines?sha=bad!&path=app.php&from=1&to=2'),
+        );
+        self::assertSame(400, $badShaResp->getStatusCode());
+
+        $badPathResp = $controller->fileLines(
+            831,
+            Request::create('/api/mrs/831/file-lines?sha=' . $headSha . '&path=../secret&from=1&to=2'),
+        );
+        self::assertSame(400, $badPathResp->getStatusCode());
     }
 
     protected function tearDown(): void

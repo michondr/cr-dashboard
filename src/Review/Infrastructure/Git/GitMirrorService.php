@@ -6,9 +6,11 @@ namespace App\Review\Infrastructure\Git;
 
 use App\Config\AppConfig;
 use App\Config\RuntimeConfig;
+use InvalidArgumentException;
 use RuntimeException;
 
 use function array_merge;
+use function array_pop;
 use function array_slice;
 use function array_unique;
 use function array_values;
@@ -26,10 +28,13 @@ use function ltrim;
 use function max;
 use function min;
 use function mkdir;
+use function preg_match;
 use function preg_replace;
 use function rtrim;
 use function sprintf;
+use function str_contains;
 use function str_replace;
+use function str_starts_with;
 use function substr;
 use function trim;
 
@@ -261,6 +266,80 @@ final class GitMirrorService
         }
 
         return $out;
+    }
+
+    /**
+     * Reads a bounded 1-based line slice of a file at `$refSha` directly from
+     * the local bare mirror (`git show <sha>:<path>`) with zero GitLab API calls.
+     *
+     * @return array{
+     *   lines: list<array{line: int, text: string}>,
+     *   total_lines: int,
+     *   from: int,
+     *   to: int
+     * }
+     */
+    public function readFileLines(
+        int $projectId,
+        string $refSha,
+        string $filePath,
+        int $fromLine,
+        int $toLine,
+    ): array {
+        $cleanSha = trim($refSha);
+        if (preg_match('/^[0-9a-f]{7,40}$/i', $cleanSha) !== 1) {
+            throw new InvalidArgumentException('Invalid commit or blob SHA.');
+        }
+
+        $cleanPath = $this->sanitizeGitFilePath($filePath);
+        if (!$this->hasMirror($projectId)) {
+            throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
+        }
+
+        $from = max(1, $fromLine);
+        $requestedTo = max($from, $toLine);
+        $clampedTo = min($from + 499, $requestedTo);
+
+        $repoPath = $this->repoPath($projectId);
+        $res = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'show',
+            sprintf('%s:%s', $cleanSha, $cleanPath),
+        ]);
+        if (!$res->isSuccess()) {
+            throw new RuntimeException(sprintf(
+                'File "%s" at "%s" could not be read from local mirror.',
+                $cleanPath,
+                $cleanSha,
+            ));
+        }
+
+        $allLines = $this->splitTextLines($res->stdout);
+        $totalLines = count($allLines);
+        if ($totalLines === 0 || $from > $totalLines) {
+            return [
+                'lines' => [],
+                'total_lines' => $totalLines,
+                'from' => $from,
+                'to' => min($clampedTo, $totalLines),
+            ];
+        }
+
+        $actualTo = min($clampedTo, $totalLines);
+        $slice = [];
+        for ($ln = $from; $ln <= $actualTo; $ln++) {
+            $slice[] = [
+                'line' => $ln,
+                'text' => $allLines[$ln - 1],
+            ];
+        }
+
+        return [
+            'lines' => $slice,
+            'total_lines' => $totalLines,
+            'from' => $from,
+            'to' => $actualTo,
+        ];
     }
 
     /**
@@ -653,6 +732,7 @@ final class GitMirrorService
      *     additions: int,
      *     deletions: int,
      *     binary: bool,
+     *     total_lines: null|int,
      *     hunks: list<array{
      *         header: string,
      *         old_start: int,
@@ -702,7 +782,124 @@ final class GitMirrorService
             return [];
         }
 
-        return GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns);
+        return $this->attachTotalLines(
+            $repoPath,
+            GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns),
+        );
+    }
+
+    /**
+     * Attaches exact `total_lines` for non-deleted, non-binary files using their
+     * blob SHA in the local bare mirror so the UI knows when hidden lines exist
+     * below the last hunk.
+     *
+     * @param list<array{
+     *     path: string,
+     *     old_path: null|string,
+     *     status: string,
+     *     blob_sha: string,
+     *     is_test: bool,
+     *     additions: int,
+     *     deletions: int,
+     *     binary: bool,
+     *     hunks: list<array{
+     *         header: string,
+     *         old_start: int,
+     *         new_start: int,
+     *         lines: list<array{type: string, old_no: null|int, new_no: null|int, text: string}>,
+     *     }>,
+     * }> $files
+     *
+     * @return list<array{
+     *     path: string,
+     *     old_path: null|string,
+     *     status: string,
+     *     blob_sha: string,
+     *     is_test: bool,
+     *     additions: int,
+     *     deletions: int,
+     *     binary: bool,
+     *     total_lines: null|int,
+     *     hunks: list<array{
+     *         header: string,
+     *         old_start: int,
+     *         new_start: int,
+     *         lines: list<array{type: string, old_no: null|int, new_no: null|int, text: string}>,
+     *     }>,
+     * }>
+     */
+    private function attachTotalLines(string $repoPath, array $files): array
+    {
+        $out = [];
+        foreach ($files as $file) {
+            $isDeleted = $file['status'] === 'deleted';
+            $isBinary = $file['binary'];
+            $blobSha = trim($file['blob_sha']);
+            $totalLines = ($isDeleted || $isBinary || $blobSha === '')
+                ? null
+                : $this->countBlobLines($repoPath, $blobSha);
+            $out[] = [
+                ...$file,
+                'total_lines' => $totalLines,
+            ];
+        }
+
+        return $out;
+    }
+
+    private function countBlobLines(string $repoPath, string $blobSha): null|int
+    {
+        if (preg_match('/^[0-9a-f]{7,40}$/i', $blobSha) !== 1 || preg_match('/^0+$/', $blobSha) === 1) {
+            return null;
+        }
+        $res = $this->runner->run([
+            '--git-dir=' . $repoPath,
+            'cat-file',
+            'blob',
+            $blobSha,
+        ]);
+        if (!$res->isSuccess()) {
+            return null;
+        }
+
+        return count($this->splitTextLines($res->stdout));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function splitTextLines(string $raw): array
+    {
+        if ($raw === '') {
+            return [];
+        }
+        $normalized = str_replace("\r\n", "\n", $raw);
+        $lines = explode("\n", $normalized);
+        if ($lines !== [] && $lines[count($lines) - 1] === '') {
+            array_pop($lines);
+        }
+
+        return $lines;
+    }
+
+    private function sanitizeGitFilePath(string $filePath): string
+    {
+        $clean = trim(str_replace('\\', '/', $filePath));
+        if (
+            $clean === ''
+            || str_contains($clean, "\0")
+            || str_starts_with($clean, '/')
+            || str_starts_with($clean, '-')
+        ) {
+            throw new InvalidArgumentException('Invalid file path.');
+        }
+        foreach (explode('/', $clean) as $segment) {
+            if ($segment === '..') {
+                throw new InvalidArgumentException('Path traversal is not allowed.');
+            }
+        }
+
+        return $clean;
     }
 
     /**
@@ -810,7 +1007,10 @@ final class GitMirrorService
             throw new RuntimeException('Failed to extract squashed diff: ' . $errMsg);
         }
 
-        $allFiles = GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns);
+        $allFiles = $this->attachTotalLines(
+            $repoPath,
+            GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns),
+        );
         $total = count($allFiles);
         $effectiveLimit = $limit > 0 ? $limit : max(1, $total);
         $sliced = $limit > 0 ? array_values(array_slice($allFiles, $offset, $effectiveLimit)) : $allFiles;
@@ -887,7 +1087,10 @@ final class GitMirrorService
                 $sha,
             ]);
             $files = $patchRes->isSuccess()
-                ? GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns)
+                ? $this->attachTotalLines(
+                    $repoPath,
+                    GitDiffParser::parseUnifiedDiff($patchRes->stdout, $rawMeta, $testPatterns),
+                )
                 : [];
 
             $additions = 0;

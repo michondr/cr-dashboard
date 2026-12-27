@@ -292,6 +292,7 @@ function buildFixtureCommitsForMr(mr) {
                     additions: 9,
                     deletions: 3,
                     binary: false,
+                    total_lines: 95,
                     hunks: [
                         {
                             header: '@@ -18,7 +18,13 @@ final class ReviewHandler',
@@ -308,6 +309,28 @@ function buildFixtureCommitsForMr(mr) {
                                 { type: 'add', old_no: null, new_no: 23, text: '        }' },
                                 { type: 'add', old_no: null, new_no: 24, text: '        return $this->dispatch($payload, $retries);' },
                                 { type: 'ctx', old_no: 22, new_no: 25, text: '    }' },
+                            ],
+                        },
+                        {
+                            header: '@@ -38,4 +41,5 @@ final class ReviewHandler',
+                            old_start: 38,
+                            new_start: 41,
+                            lines: [
+                                { type: 'ctx', old_no: 38, new_no: 41, text: '    private function logRetry(int $attempt): void' },
+                                { type: 'add', old_no: null, new_no: 42, text: '    {' },
+                                { type: 'ctx', old_no: 39, new_no: 43, text: '        $this->logger->info("Retry #$attempt");' },
+                                { type: 'ctx', old_no: 40, new_no: 44, text: '    }' },
+                            ],
+                        },
+                        {
+                            header: '@@ -74,4 +78,5 @@ final class ReviewHandler',
+                            old_start: 74,
+                            new_start: 78,
+                            lines: [
+                                { type: 'ctx', old_no: 74, new_no: 78, text: '    private function finalize(): bool' },
+                                { type: 'add', old_no: null, new_no: 79, text: '    { // finalize state' },
+                                { type: 'ctx', old_no: 75, new_no: 80, text: '        return true;' },
+                                { type: 'ctx', old_no: 76, new_no: 81, text: '    }' },
                             ],
                         },
                     ],
@@ -955,6 +978,51 @@ const server = http.createServer((req, res) => {
                 kanban: buildKanbanForUser(uid),
             }));
         });
+        return;
+    }
+
+    const fileLinesMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/file-lines$/);
+    if (fileLinesMatch && req.method === 'GET') {
+        const mrId = Number(fileLinesMatch[1]);
+        const mr = fixture.mrs.find((m) => m.id === mrId);
+        if (!mr) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'MR not found' }));
+            return;
+        }
+        const sha = (url.searchParams.get('sha') || '').trim();
+        const filePath = (url.searchParams.get('path') || '').trim();
+        const from = Math.max(1, Number(url.searchParams.get('from') || '1'));
+        const to = Math.max(from, Number(url.searchParams.get('to') || String(from + 19)));
+        if (!/^[0-9a-f]{7,40}$/i.test(sha) || !filePath || filePath.includes('..')) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid sha or path' }));
+            return;
+        }
+        const totalLines = 95;
+        const clampedTo = Math.min(totalLines, from + 499, to);
+        const lines = [];
+        for (let ln = from; ln <= clampedTo; ln++) {
+            lines.push({
+                line: ln,
+                text: ln === 1
+                    ? '<?php'
+                    : ln === 2
+                        ? 'declare(strict_types=1);'
+                        : `    private function contextLine${ln}(int $value): int { return $value + ${ln}; }`,
+            });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            mr_id: mrId,
+            project_id: mr.project?.id || 1,
+            sha,
+            path: filePath,
+            lines,
+            total_lines: totalLines,
+            from,
+            to: clampedTo,
+        }));
         return;
     }
 

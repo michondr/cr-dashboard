@@ -15,6 +15,7 @@ use App\Review\Infrastructure\Git\ProcessGitCommandRunner;
 use App\Shared\Infrastructure\Persistence\ConnectionFactory;
 use App\Tests\Support\TestAppConfig;
 use App\Tests\Support\TestSchema;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -212,6 +213,31 @@ final class GitMirrorServiceTest extends TestCase
         $targetedSq = $service->extractFileDiffs(42, $commit2, 'master', 'squashed', null, ['tests/AppTest.php']);
         self::assertCount(1, $targetedSq['files']);
         self::assertSame('tests/AppTest.php', $targetedSq['files'][0]['path']);
+        self::assertSame(3, $targetedSq['files'][0]['total_lines']);
+
+        // readFileLines slices exact 1-based lines from bare mirror and rejects invalid SHA/path
+        $slice = $service->readFileLines(42, $commit1, 'tests/AppTest.php', 2, 3);
+        self::assertSame(3, $slice['total_lines']);
+        self::assertSame(2, $slice['from']);
+        self::assertSame(3, $slice['to']);
+        self::assertSame([
+            ['line' => 2, 'text' => '// test file'],
+            ['line' => 3, 'text' => 'self::assertSame(2, (new App())->run());'],
+        ], $slice['lines']);
+
+        try {
+            $service->readFileLines(42, 'not-a-sha', 'tests/AppTest.php', 1, 5);
+            self::fail('Expected InvalidArgumentException for invalid SHA');
+        } catch (InvalidArgumentException) {
+            // Expected
+        }
+
+        try {
+            $service->readFileLines(42, $commit1, '../etc/passwd', 1, 5);
+            self::fail('Expected InvalidArgumentException for path traversal');
+        } catch (InvalidArgumentException) {
+            // Expected
+        }
     }
 
     public function testTokenRedactionNeverLeaksSyncTokenInErrors(): void

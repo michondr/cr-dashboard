@@ -2777,6 +2777,51 @@ a.ci-icon-link:focus-visible {
     border-bottom: 1px solid var(--border-subtle);
 }
 
+/* Expand / Uncollapse Hidden Context Controls */
+.diff-expand-row {
+    display: flex;
+    align-items: center;
+    padding: 3px 12px;
+    background: color-mix(in srgb, var(--panel) 55%, var(--code-bg));
+    border-top: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
+}
+.diff-expand-row.is-top { border-top: none; }
+.diff-expand-row.is-bottom { border-bottom: none; }
+.diff-expand-row.is-loading { opacity: 0.6; }
+.diff-expand-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.diff-expand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 4px;
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+    color: var(--accent);
+    cursor: pointer;
+    transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.diff-expand-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 20%, var(--bg));
+    border-color: var(--accent);
+    color: var(--text);
+}
+.diff-expand-btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
+}
+.diff-line.diff-expanded-ctx,
+.diff-split-row.diff-expanded-ctx {
+    background: color-mix(in srgb, var(--panel) 24%, var(--code-bg));
+}
+
 .diff-line {
     display: grid;
     grid-template-columns: 5px 24px 40px 40px 18px 1fr;

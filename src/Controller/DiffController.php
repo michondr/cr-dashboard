@@ -10,6 +10,7 @@ use App\Review\Domain\MergeRequest\MergeRequestRepository;
 use App\Review\Infrastructure\Git\GitDiffParser;
 use App\Review\Infrastructure\Git\GitMirrorService;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
+use InvalidArgumentException;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
@@ -24,6 +25,7 @@ use function is_array;
 use function is_string;
 use function max;
 use function min;
+use function preg_match;
 use function trim;
 
 /**
@@ -168,6 +170,59 @@ final class DiffController
             'commits_behind_target' => $commitsBehind,
             'description' => $description,
             ...$diff,
+        ]);
+    }
+
+    /**
+     * Reads a bounded 1-based line slice of a file directly from the local bare
+     * Git mirror for expanding hidden diff context lines.
+     *
+     * `GET /api/mrs/{id}/file-lines?sha=<sha>&path=<path>&from=<1-based>&to=<1-based>`
+     */
+    #[Route('/api/mrs/{id}/file-lines', name: 'api_mr_file_lines', methods: ['GET'], requirements: ['id' => '\d+'])]
+    public function fileLines(int $id, Request $request): JsonResponse
+    {
+        $mr = $this->mergeRequests->findById($id);
+        if ($mr === null) {
+            return new JsonResponse(['error' => 'Merge request not found.'], 404);
+        }
+
+        $sha = trim((string) $request->query->get('sha', ''));
+        $path = trim((string) $request->query->get('path', ''));
+        $from = (int) $request->query->get('from', '1');
+        $to = (int) $request->query->get('to', (string) ($from + 19));
+
+        if ($sha === '' || preg_match('/^[0-9a-f]{7,40}$/i', $sha) !== 1) {
+            return new JsonResponse(['error' => 'A valid commit or blob SHA is required.'], 400);
+        }
+        if ($path === '') {
+            return new JsonResponse(['error' => 'File path is required.'], 400);
+        }
+        if ($from < 1 || $to < $from) {
+            return new JsonResponse(['error' => 'Invalid line range (from >= 1 and to >= from required).'], 400);
+        }
+
+        $projectId = (int) $mr['project_id'];
+        if (!$this->gitMirror->hasMirror($projectId)) {
+            return new JsonResponse(['error' => 'Local git mirror is not initialized for this project.'], 422);
+        }
+
+        try {
+            $slice = $this->gitMirror->readFileLines($projectId, $sha, $path, $from, $to);
+        } catch (InvalidArgumentException $e) {
+            return new JsonResponse(['error' => $e->getMessage()], 400);
+        } catch (Throwable $e) {
+            return new JsonResponse([
+                'error' => GitMirrorService::redactSecrets($e->getMessage()),
+            ], 404);
+        }
+
+        return new JsonResponse([
+            'mr_id' => $id,
+            'project_id' => $projectId,
+            'sha' => $sha,
+            'path' => $path,
+            ...$slice,
         ]);
     }
 

@@ -53,6 +53,7 @@ import {
     computeMinimapLayout,
     computeRelativeCheckpointOffset,
     computeRestoredScrollTop,
+    buildFileDisplaySegments,
 } from '../../public/cr-viewer.js';
 
 function memoryStorage() {
@@ -611,4 +612,82 @@ test('file-relative checkpoint anchor math restores the exact same reading row r
 
     // Legacy raw-stream checkpoint (savedOffset=14500 > hydrated card height 900) clamps cleanly to top of saved file
     assert.equal(computeRestoredScrollTop(7400, 59, 14500, 900, true), 7341);
+});
+
+test('buildFileDisplaySegments produces top/between/bottom expand actions, aligns old/new line numbers, and skips deleted/binary files', () => {
+    const file = {
+        path: 'src/Demo.php',
+        status: 'modified',
+        binary: false,
+        total_lines: 100,
+        hunks: [
+            {
+                header: '@@ -10,3 +10,5 @@',
+                old_start: 10,
+                new_start: 10,
+                lines: [
+                    { type: 'ctx', old_no: 10, new_no: 10, text: 'a' },
+                    { type: 'add', old_no: null, new_no: 11, text: 'b1' },
+                    { type: 'add', old_no: null, new_no: 12, text: 'b2' },
+                    { type: 'ctx', old_no: 11, new_no: 13, text: 'c' },
+                ],
+            },
+            {
+                header: '@@ -25,2 +27,2 @@',
+                old_start: 25,
+                new_start: 27,
+                lines: [
+                    { type: 'ctx', old_no: 25, new_no: 27, text: 'd' },
+                    { type: 'ctx', old_no: 26, new_no: 28, text: 'e' },
+                ],
+            },
+            {
+                header: '@@ -68,2 +70,2 @@',
+                old_start: 68,
+                new_start: 70,
+                lines: [
+                    { type: 'ctx', old_no: 68, new_no: 70, text: 'f' },
+                    { type: 'ctx', old_no: 69, new_no: 71, text: 'g' },
+                ],
+            },
+        ],
+    };
+
+    const segs = buildFileDisplaySegments(file, null);
+    const gaps = segs.filter((s) => s.type === 'gap');
+    assert.equal(gaps.length, 4);
+    // Top gap 1..9 (<=25 -> single Show all)
+    assert.equal(gaps[0].kind, 'top');
+    assert.equal(gaps[0].actions.length, 1);
+    assert.match(gaps[0].actions[0].label, /Show all 9/);
+    // Small between gap 14..26 (13 lines <=25 -> single Expand all)
+    assert.equal(gaps[1].kind, 'between');
+    assert.equal(gaps[1].actions.length, 1);
+    assert.match(gaps[1].actions[0].label, /Expand all 13/);
+    // Large between gap 29..69 (41 lines >25 -> up / all / down)
+    assert.equal(gaps[2].kind, 'between');
+    assert.equal(gaps[2].actions.length, 3);
+    assert.equal(gaps[2].actions[0].from, 50);
+    assert.equal(gaps[2].actions[0].to, 69);
+    assert.equal(gaps[2].actions[2].from, 29);
+    assert.equal(gaps[2].actions[2].to, 48);
+    // Bottom gap 72..100 (29 lines >25 -> Expand 20 + Show all)
+    assert.equal(gaps[3].kind, 'bottom');
+    assert.equal(gaps[3].actions.length, 2);
+
+    // Expanding lines 14..26 aligns old_no = new_no - 2 and removes the gap + redundant hunk header
+    const expanded = new Map();
+    for (let ln = 14; ln <= 26; ln++) expanded.set(ln, `line ${ln}`);
+    const after = buildFileDisplaySegments(file, expanded);
+    const ctxSeg = after.find((s) => s.type === 'context');
+    assert.ok(ctxSeg);
+    assert.equal(ctxSeg.lines[0].new_no, 14);
+    assert.equal(ctxSeg.lines[0].old_no, 12);
+    assert.equal(after.filter((s) => s.type === 'gap').length, 3);
+    const secondHunkSeg = after.find((s) => s.type === 'hunk' && s.hunkIdx === 1);
+    assert.equal(secondHunkSeg.showHeader, false);
+
+    // Deleted & binary files omit expand controls
+    const deletedSegs = buildFileDisplaySegments({ ...file, status: 'deleted' }, null);
+    assert.equal(deletedSegs.filter((s) => s.type === 'gap').length, 0);
 });

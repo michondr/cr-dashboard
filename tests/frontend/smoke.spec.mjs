@@ -2742,3 +2742,74 @@ test('CR checkpoint restores the exact same file and line row after full page re
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR Viewer expands hidden context lines above, between (small & large gaps), and below hunks across Unified, Side-by-side, and virtualization', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    const firstCard = page.locator('.cr-file-card[data-file-path="src/Service/ReviewHandler.php"]').first();
+    await expect(firstCard).toHaveAttribute('data-virtual-state', 'mounted');
+
+    // Verify all 4 collapsed gaps exist: top (1..17), small between (26..40), large between (45..77), bottom (82..95)
+    await expect(firstCard.locator('.diff-expand-row[data-gap-kind="top"] button')).toHaveText('↑ Show all 17 hidden lines');
+    await expect(firstCard.locator('.diff-expand-row[data-gap-from="26"][data-gap-to="40"] button')).toHaveText('↕ Expand all 15 hidden lines');
+    const largeGapRow = firstCard.locator('.diff-expand-row[data-gap-from="45"][data-gap-to="77"]');
+    await expect(largeGapRow.locator('button')).toHaveCount(3);
+    await expect(firstCard.locator('.diff-expand-row[data-gap-kind="bottom"] button')).toHaveText('↓ Show all 14 hidden lines');
+
+    // 1. Expand top gap -> lines 1..17 appear with PhpStorm Darcula syntax highlighting!
+    await firstCard.locator('.diff-expand-row[data-gap-kind="top"] button').click();
+    await expect(firstCard.locator('.diff-expand-row[data-gap-kind="top"]')).toHaveCount(0);
+    await expect(firstCard).toContainText('declare(strict_types=1);');
+    expect(await firstCard.locator('.diff-expanded-ctx .tok-keyword').count()).toBeGreaterThanOrEqual(1);
+
+    // 2. Expand small between gap (26..40) -> all 15 lines expand seamlessly
+    await firstCard.locator('.diff-expand-row[data-gap-from="26"][data-gap-to="40"] button').click();
+    await expect(firstCard.locator('.diff-expand-row[data-gap-from="26"]')).toHaveCount(0);
+    await expect(firstCard).toContainText('contextLine30');
+
+    // 3. Expand large between gap downward by 20 lines (45..64) -> remaining 13 lines (65..77) collapse to single button
+    await largeGapRow.locator('button[data-expand-dir="down"]').click();
+    await expect(firstCard).toContainText('contextLine50');
+    await expect(firstCard.locator('.diff-expand-row[data-gap-from="65"][data-gap-to="77"] button')).toHaveText('↕ Expand all 13 hidden lines');
+
+    // 4. Expand bottom gap (82..95) -> lines down to 95 appear
+    await firstCard.locator('.diff-expand-row[data-gap-kind="bottom"] button').click();
+    await expect(firstCard.locator('.diff-expand-row[data-gap-kind="bottom"]')).toHaveCount(0);
+    await expect(firstCard).toContainText('contextLine95');
+
+    // 5. Switch Unified -> Side-by-side -> all expanded context lines stay expanded with syntax highlighting!
+    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    await expect(firstCard.locator('.diff-split-row.diff-expanded-ctx').first()).toBeVisible();
+    await expect(firstCard).toContainText('contextLine30');
+    await expect(firstCard).toContainText('contextLine95');
+    expect(await firstCard.locator('.diff-split-row.diff-expanded-ctx .tok-keyword').count()).toBeGreaterThanOrEqual(1);
+
+    // 6. Verify expanded context survives virtualization dehydration & re-hydration!
+    await page.locator('#cr-diff-layout-switch [data-layout="unified"]').click();
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        scroller.scrollTop = scroller.scrollHeight;
+    });
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+        document.getElementById('cr-diff-scroll').scrollTop = 0;
+    });
+    await expect(firstCard).toHaveAttribute('data-virtual-state', 'mounted');
+    await expect(firstCard).toContainText('declare(strict_types=1);');
+    await expect(firstCard).toContainText('contextLine30');
+    await expect(firstCard).toContainText('contextLine95');
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
