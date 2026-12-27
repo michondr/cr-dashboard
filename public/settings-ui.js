@@ -294,12 +294,19 @@ export class Phase2UiController {
             this.loadColumnRequests();
         } else if (payload.type === 'cron_failed') {
             this.cronFailAlert = {
+                jobKey: payload.job_key || null,
                 job: `${payload.title || payload.job_key || 'Scheduled job'} (${payload.cron_expression || ''})`,
                 time: payload.occurred_at || '',
                 reason: payload.reason || 'Scheduled run failed because VPN/GitLab was unreachable.',
                 vpnDown: Boolean(payload.vpn_down),
             };
             this.renderSystemBanner();
+            this.loadSchedules();
+        } else if (payload.type === 'cron_error_dismissed') {
+            if (!payload.job_key || !this.cronFailAlert || this.cronFailAlert.jobKey === payload.job_key) {
+                this.cronFailAlert = null;
+                this.renderSystemBanner();
+            }
             this.loadSchedules();
         }
     }
@@ -706,18 +713,48 @@ export class Phase2UiController {
             if (!resp.ok) return;
             const body = await resp.json();
             this.schedules = Array.isArray(body.schedules) ? body.schedules : [];
-            const vpnFailed = this.schedules.find((j) => j.last_status === 'vpn_failed');
-            if (vpnFailed && !this.cronFailAlert) {
+            const activeFail = this.schedules.find((j) => (
+                j.has_active_error === true
+                || (j.has_active_error === undefined && j.last_status === 'vpn_failed' && !j.error_dismissed_at)
+            ));
+            if (activeFail) {
                 this.cronFailAlert = {
-                    job: `${vpnFailed.title} (${vpnFailed.cron_expression})`,
-                    time: vpnFailed.last_run_at || '',
-                    reason: vpnFailed.last_error || 'Scheduled cron could not run because VPN/GitLab was unreachable.',
-                    vpnDown: true,
+                    jobKey: activeFail.job_key || null,
+                    job: `${activeFail.title} (${activeFail.cron_expression})`,
+                    time: activeFail.last_run_at || '',
+                    reason: activeFail.last_error || 'Scheduled cron could not run because VPN/GitLab was unreachable.',
+                    vpnDown: activeFail.last_status === 'vpn_failed',
                 };
+                this.renderSystemBanner();
+            } else if (this.cronFailAlert) {
+                this.cronFailAlert = null;
                 this.renderSystemBanner();
             }
         } catch {
             // Ignore offline errors
+        }
+    }
+
+    async dismissCronFailAlert(jobKey = null) {
+        this.cronFailAlert = null;
+        this.renderSystemBanner();
+        const url = jobKey
+            ? `/api/schedules/${encodeURIComponent(jobKey)}/dismiss-error`
+            : '/api/schedules/dismiss-errors';
+        try {
+            const resp = await fetch(url, { method: 'POST' });
+            if (resp.ok) {
+                const body = await resp.json().catch(() => null);
+                if (body && Array.isArray(body.schedules)) {
+                    this.schedules = body.schedules;
+                } else if (body && body.schedule && body.schedule.job_key) {
+                    this.schedules = this.schedules.map((s) => (
+                        s.job_key === body.schedule.job_key ? body.schedule : s
+                    ));
+                }
+            }
+        } catch {
+            // Leave dismissed locally if offline
         }
     }
 
@@ -1915,15 +1952,13 @@ export class Phase2UiController {
             const retryBtn = el('button', 'btn btn-secondary btn-xs', 'Run sync now');
             retryBtn.type = 'button';
             retryBtn.addEventListener('click', () => {
-                this.cronFailAlert = null;
-                this.renderSystemBanner();
+                this.dismissCronFailAlert(alert.jobKey || null);
                 this.onTriggerRefresh('incremental');
             });
             const dismissBtn = el('button', 'btn btn-ghost btn-xs', 'Dismiss');
             dismissBtn.type = 'button';
             dismissBtn.addEventListener('click', () => {
-                this.cronFailAlert = null;
-                this.renderSystemBanner();
+                this.dismissCronFailAlert(alert.jobKey || null);
             });
             bar.append(msg, retryBtn, dismissBtn);
             slot.appendChild(bar);

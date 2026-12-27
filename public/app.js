@@ -483,7 +483,11 @@ function handleRefreshEvent(payload) {
         return;
     }
 
-    if (payload.type === 'column_requests_changed' || payload.type === 'cron_failed') {
+    if (
+        payload.type === 'column_requests_changed'
+        || payload.type === 'cron_failed'
+        || payload.type === 'cron_error_dismissed'
+    ) {
         if (phase2Ui) {
             phase2Ui.handleSystemEvent(payload);
         }

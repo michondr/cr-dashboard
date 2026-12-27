@@ -3217,3 +3217,73 @@ test('CR Viewer Jump to last saved checkpoint button and shortcut return accurat
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('Scheduled cron failure banner permanently dismisses on Dismiss and Run sync now and stays gone after reload', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', {
+        data: {
+            resetSchedules: true,
+            cronFailedJob: {
+                job_key: 'nightly_sync',
+                last_status: 'vpn_failed',
+                last_error: 'Scheduled cron failed because GitLab/VPN was unreachable: Connection timed out',
+            },
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('#mr-list > .mr-row');
+
+    // (a) Banner appears on load -> clicking Dismiss calls server dismiss endpoint and stays gone after page.reload()
+    const banner = page.locator('#system-banner-slot');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('Scheduled cron failed');
+
+    const [dismissReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/schedules/nightly_sync/dismiss-error') && req.method() === 'POST'),
+        banner.getByRole('button', { name: 'Dismiss' }).click(),
+    ]);
+    expect(dismissReq.method()).toBe('POST');
+    await expect(banner).toBeHidden();
+
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(200);
+    await expect(banner).toBeHidden();
+
+    // (b) A fresh future cron failure re-surfaces the banner -> clicking Run sync now triggers refresh + dismisses permanently
+    await request.post('/__test/state', {
+        data: {
+            cronFailedJob: {
+                job_key: 'nightly_sync',
+                last_status: 'vpn_failed',
+                last_error: 'Scheduled cron failed again: VPN offline',
+            },
+        },
+    });
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('VPN offline');
+
+    const [refreshReq, dismissOnSyncReq] = await Promise.all([
+        page.waitForRequest((req) => req.url().includes('/api/refresh') && req.method() === 'POST'),
+        page.waitForRequest((req) => req.url().includes('/api/schedules/nightly_sync/dismiss-error') && req.method() === 'POST'),
+        banner.getByRole('button', { name: 'Run sync now' }).click(),
+    ]);
+    expect(refreshReq.method()).toBe('POST');
+    expect(dismissOnSyncReq.method()).toBe('POST');
+    await expect(banner).toBeHidden();
+
+    await page.reload();
+    await page.waitForSelector('#mr-list > .mr-row');
+    await page.waitForTimeout(200);
+    await expect(banner).toBeHidden();
+
+    await request.post('/__test/state', { data: { resetSchedules: true } });
+    expect(errors).toEqual([]);
+});

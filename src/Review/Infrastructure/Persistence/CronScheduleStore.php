@@ -12,6 +12,7 @@ use Doctrine\DBAL\ParameterType;
 use InvalidArgumentException;
 
 use function array_key_exists;
+use function in_array;
 use function is_bool;
 use function is_int;
 use function is_string;
@@ -58,6 +59,8 @@ final class CronScheduleStore
      *   last_run_at: null|int,
      *   last_status: null|string,
      *   last_error: null|string,
+     *   error_dismissed_at: null|int,
+     *   has_active_error: bool,
      *   next_run_at: null|int,
      *   updated_at: null|int
      * }>
@@ -96,6 +99,8 @@ final class CronScheduleStore
      *   last_run_at: null|int,
      *   last_status: null|string,
      *   last_error: null|string,
+     *   error_dismissed_at: null|int,
+     *   has_active_error: bool,
      *   next_run_at: null|int,
      *   updated_at: null|int
      * }
@@ -135,6 +140,8 @@ final class CronScheduleStore
      *   last_run_at: null|int,
      *   last_status: null|string,
      *   last_error: null|string,
+     *   error_dismissed_at: null|int,
+     *   has_active_error: bool,
      *   next_run_at: null|int,
      *   updated_at: null|int
      * }
@@ -215,7 +222,8 @@ final class CronScheduleStore
 
         $updated = $this->connection->executeStatement(
             'UPDATE cron_schedules
-             SET last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?, updated_at = ?
+             SET last_run_at = ?, last_status = ?, last_error = ?, error_dismissed_at = NULL,
+                 next_run_at = ?, updated_at = ?
              WHERE job_key = ?',
             [$ranAtStorage, $status, $error, $nextRunStorage, $ranAtStorage, $jobKey],
         );
@@ -231,6 +239,7 @@ final class CronScheduleStore
                     'last_run_at' => $ranAtStorage,
                     'last_status' => $status,
                     'last_error' => $error,
+                    'error_dismissed_at' => null,
                     'next_run_at' => $nextRunStorage,
                     'updated_at' => $ranAtStorage,
                 ],
@@ -241,10 +250,76 @@ final class CronScheduleStore
                     'last_run_at' => ParameterType::STRING,
                     'last_status' => ParameterType::STRING,
                     'last_error' => ParameterType::STRING,
+                    'error_dismissed_at' => ParameterType::STRING,
                     'next_run_at' => ParameterType::STRING,
                     'updated_at' => ParameterType::STRING,
                 ],
             );
+        }
+    }
+
+    /**
+     * Permanently dismisses the current error notification for a specific job
+     * by recording `error_dismissed_at` and clearing `last_error`. A subsequent
+     * failed run via {@see self::recordRun()} resets `error_dismissed_at` to
+     * NULL so future failures still notify users cleanly.
+     *
+     * @return null|array{
+     *   job_key: string,
+     *   title: string,
+     *   command: string,
+     *   cron_expression: string,
+     *   enabled: bool,
+     *   description: string,
+     *   last_run_at: null|int,
+     *   last_status: null|string,
+     *   last_error: null|string,
+     *   error_dismissed_at: null|int,
+     *   has_active_error: bool,
+     *   next_run_at: null|int,
+     *   updated_at: null|int
+     * }
+     */
+    public function dismissError(string $jobKey, null|int $now = null): null|array
+    {
+        if (!array_key_exists($jobKey, self::DEFINITIONS)) {
+            return null;
+        }
+
+        $at = $now ?? time();
+        $atStorage = PortableTimestamp::toStorage($at);
+        try {
+            $this->connection->executeStatement(
+                'UPDATE cron_schedules
+                 SET last_error = NULL, error_dismissed_at = ?, updated_at = ?
+                 WHERE job_key = ?',
+                [$atStorage, $atStorage, $jobKey],
+            );
+        } catch (TableNotFoundException) {
+            // Fresh DB before migrations
+        }
+
+        return $this->find($jobKey, $at);
+    }
+
+    /**
+     * Dismisses all active cron failure alerts across all jobs and returns the
+     * number of updated rows.
+     */
+    public function dismissAllErrors(null|int $now = null): int
+    {
+        $at = $now ?? time();
+        $atStorage = PortableTimestamp::toStorage($at);
+        try {
+            return (int) $this->connection->executeStatement(
+                "UPDATE cron_schedules
+                 SET last_error = NULL, error_dismissed_at = ?, updated_at = ?
+                 WHERE error_dismissed_at IS NULL
+                   AND (last_error IS NOT NULL OR last_status IN ('vpn_failed', 'failed'))",
+                [$atStorage, $atStorage],
+            );
+        } catch (TableNotFoundException) {
+            return 0;
         }
     }
 
@@ -262,6 +337,8 @@ final class CronScheduleStore
      *   last_run_at: null|int,
      *   last_status: null|string,
      *   last_error: null|string,
+     *   error_dismissed_at: null|int,
+     *   has_active_error: bool,
      *   next_run_at: null|int,
      *   updated_at: null|int
      * }
@@ -285,6 +362,13 @@ final class CronScheduleStore
         $parsed = CronExpression::parse($exprRaw);
         $storedNext = $row !== null ? PortableTimestamp::fromStorage($row['next_run_at'] ?? null) : null;
         $nextRun = $enabled ? ($storedNext ?? $parsed->nextRunEpoch($now)) : null;
+        $lastRunAt = $row !== null ? PortableTimestamp::fromStorage($row['last_run_at'] ?? null) : null;
+        $lastStatus = $row !== null && is_string($row['last_status'] ?? null) ? $row['last_status'] : null;
+        $lastError = $row !== null && is_string($row['last_error'] ?? null) ? $row['last_error'] : null;
+        $errorDismissedAt = $row !== null ? PortableTimestamp::fromStorage($row['error_dismissed_at'] ?? null) : null;
+        $isFailureStatus = in_array($lastStatus, ['vpn_failed', 'failed'], true);
+        $hasActiveError = $isFailureStatus
+            && ($errorDismissedAt === null || ($lastRunAt !== null && $errorDismissedAt < $lastRunAt));
 
         return [
             'job_key' => $jobKey,
@@ -293,9 +377,11 @@ final class CronScheduleStore
             'cron_expression' => $parsed->expression(),
             'enabled' => $enabled,
             'description' => $parsed->describe(),
-            'last_run_at' => $row !== null ? PortableTimestamp::fromStorage($row['last_run_at'] ?? null) : null,
-            'last_status' => $row !== null && is_string($row['last_status'] ?? null) ? $row['last_status'] : null,
-            'last_error' => $row !== null && is_string($row['last_error'] ?? null) ? $row['last_error'] : null,
+            'last_run_at' => $lastRunAt,
+            'last_status' => $lastStatus,
+            'last_error' => $lastError,
+            'error_dismissed_at' => $errorDismissedAt,
+            'has_active_error' => $hasActiveError,
             'next_run_at' => $nextRun,
             'updated_at' => $row !== null ? PortableTimestamp::fromStorage($row['updated_at'] ?? null) : null,
         ];

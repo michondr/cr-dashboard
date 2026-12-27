@@ -8,6 +8,7 @@ use App\Config\AppConfig;
 use App\Config\RuntimeConfig;
 use App\Config\SecretCipher;
 use App\Config\SettingsStore;
+use App\Controller\ScheduleController;
 use App\Kernel;
 use App\Review\Application\Schedule\CronScheduler;
 use App\Review\Application\Schedule\ScheduledJobRunnerInterface;
@@ -199,6 +200,79 @@ final class CronSchedulerTest extends TestCase
         $badRes = $kernel->handle($putInvalid);
         $kernel->terminate($putInvalid, $badRes);
         self::assertSame(422, $badRes->getStatusCode());
+    }
+
+    public function testCronErrorDismissalPersistsEmitsMercureAndAllowsFutureFailuresToResurface(): void
+    {
+        $runner = new class () implements ScheduledJobRunnerInterface {
+            public function run(string $jobKey, int $now): void
+            {
+                throw GitLabException::transportError('VPN tunnel down');
+            }
+        };
+
+        $scheduler = new CronScheduler($this->store, $runner, $this->healthService, $this->hub);
+        $this->store->save(CronScheduleStore::JOB_NIGHTLY_SYNC, '0 3 * * *', true);
+
+        // 1. Initial VPN failure sets has_active_error = true
+        $day1 = (new DateTimeImmutable('2026-12-22 03:00:00', new DateTimeZone('UTC')))->getTimestamp();
+        $scheduler->tick($day1);
+        $failed = $this->store->find(CronScheduleStore::JOB_NIGHTLY_SYNC, $day1);
+        self::assertNotNull($failed);
+        self::assertTrue($failed['has_active_error']);
+        self::assertNull($failed['error_dismissed_at']);
+
+        // 2. Dismissing via ScheduleController persists error_dismissed_at, clears last_error, emits Mercure
+        $controller = new ScheduleController($this->store, $this->hub);
+        $dismissResp = $controller->dismissError(CronScheduleStore::JOB_NIGHTLY_SYNC);
+        self::assertSame(200, $dismissResp->getStatusCode());
+        $dismissBody = json_decode((string) $dismissResp->getContent(), true);
+        self::assertIsArray($dismissBody);
+        self::assertTrue($dismissBody['ok']);
+        /** @var array<string, mixed> $schedulePayload */
+        $schedulePayload = $dismissBody['schedule'];
+        self::assertFalse($schedulePayload['has_active_error']);
+        self::assertNull($schedulePayload['last_error']);
+        self::assertNotNull($schedulePayload['error_dismissed_at']);
+
+        // Reloading GET /api/schedules reflects persisted dismissal
+        $listResp = $controller->list();
+        $listBody = json_decode((string) $listResp->getContent(), true);
+        self::assertIsArray($listBody);
+        /** @var list<array<string, mixed>> $schedules */
+        $schedules = $listBody['schedules'];
+        $nightly = array_values(array_filter(
+            $schedules,
+            static fn (array $s): bool => $s['job_key'] === CronScheduleStore::JOB_NIGHTLY_SYNC,
+        ))[0];
+        self::assertFalse($nightly['has_active_error']);
+
+        $dismissEvents = array_values(array_filter(
+            $this->hub->published,
+            static fn (array $e): bool => $e['topic'] === 'system' && $e['data']['type'] === 'cron_error_dismissed',
+        ));
+        self::assertCount(1, $dismissEvents);
+        self::assertSame(CronScheduleStore::JOB_NIGHTLY_SYNC, $dismissEvents[0]['data']['job_key']);
+
+        // 3. A subsequent future failure on Day 2 resets error_dismissed_at and re-surfaces cleanly!
+        $day2 = (new DateTimeImmutable('2026-12-23 03:00:00', new DateTimeZone('UTC')))->getTimestamp();
+        $scheduler->tick($day2);
+        $failedAgain = $this->store->find(CronScheduleStore::JOB_NIGHTLY_SYNC, $day2);
+        self::assertNotNull($failedAgain);
+        self::assertTrue($failedAgain['has_active_error']);
+        self::assertNull($failedAgain['error_dismissed_at']);
+        self::assertStringContainsString('VPN', (string) $failedAgain['last_error']);
+
+        // 4. Bulk dismiss-errors clears all active failures
+        $bulkResp = $controller->dismissAllErrors();
+        self::assertSame(200, $bulkResp->getStatusCode());
+        $bulkBody = json_decode((string) $bulkResp->getContent(), true);
+        self::assertIsArray($bulkBody);
+        self::assertTrue($bulkBody['ok']);
+        self::assertSame(1, $bulkBody['dismissed_count']);
+        $afterBulk = $this->store->find(CronScheduleStore::JOB_NIGHTLY_SYNC, $day2);
+        self::assertNotNull($afterBulk);
+        self::assertFalse($afterBulk['has_active_error']);
     }
 
     protected function tearDown(): void

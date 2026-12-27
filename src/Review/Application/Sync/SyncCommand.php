@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace App\Review\Application\Sync;
 
 use App\Review\Infrastructure\GitLab\GitLabException;
+use App\Review\Infrastructure\Persistence\CronScheduleStore;
 use App\Review\Infrastructure\Slack\SlackNotifier;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -29,6 +31,7 @@ final class SyncCommand extends Command
         private readonly Synchronizer $synchronizer,
         private readonly SlackNotifier $slackNotifier,
         private readonly null|HubInterface $hub = null,
+        private readonly null|CronScheduleStore $cronSchedules = null,
     ) {
         parent::__construct();
     }
@@ -84,6 +87,26 @@ final class SyncCommand extends Command
             }
 
             return Command::FAILURE;
+        }
+
+        if ($this->cronSchedules !== null) {
+            $existingNightly = $this->cronSchedules->find(CronScheduleStore::JOB_NIGHTLY_SYNC, $now);
+            if ($existingNightly !== null && $existingNightly['has_active_error']) {
+                $this->cronSchedules->dismissError(CronScheduleStore::JOB_NIGHTLY_SYNC, $now);
+                if ($this->hub !== null) {
+                    try {
+                        $this->hub->publish(new Update(
+                            'system',
+                            (string) json_encode([
+                                'type' => 'cron_error_dismissed',
+                                'job_key' => CronScheduleStore::JOB_NIGHTLY_SYNC,
+                                'dismissed_at' => PortableTimestamp::toIso($now),
+                            ]),
+                        ));
+                    } catch (Throwable) {
+                    }
+                }
+            }
         }
 
         if ($this->hub !== null) {

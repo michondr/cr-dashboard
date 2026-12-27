@@ -10,8 +10,10 @@ use App\Review\Application\Sync\Synchronizer;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
 use App\Review\Infrastructure\GitLab\GitLabException;
 use App\Review\Infrastructure\GitLab\GitLabHealthService;
+use App\Review\Infrastructure\Persistence\CronScheduleStore;
 use App\Review\Infrastructure\Persistence\RefreshQueueStore;
 use App\Review\Infrastructure\Slack\SlackNotifier;
+use App\Shared\Infrastructure\Persistence\PortableTimestamp;
 use Symfony\Component\Mercure\HubInterface;
 use Symfony\Component\Mercure\Update;
 use Throwable;
@@ -66,6 +68,7 @@ final class RefreshWorker
         private readonly AppConfig $config,
         private readonly null|RuntimeConfig $runtimeConfig = null,
         private readonly null|GitLabHealthService $healthService = null,
+        private readonly null|CronScheduleStore $cronSchedules = null,
     ) {
     }
 
@@ -288,6 +291,17 @@ final class RefreshWorker
             }
             $this->synchronizer->markLastSync($now);
             $this->queue->endCycle($now);
+            if ($this->cronSchedules !== null) {
+                $existingNightly = $this->cronSchedules->find(CronScheduleStore::JOB_NIGHTLY_SYNC, $now);
+                if ($existingNightly !== null && $existingNightly['has_active_error']) {
+                    $this->cronSchedules->dismissError(CronScheduleStore::JOB_NIGHTLY_SYNC, $now);
+                    $this->publish('system', [
+                        'type' => 'cron_error_dismissed',
+                        'job_key' => CronScheduleStore::JOB_NIGHTLY_SYNC,
+                        'dismissed_at' => PortableTimestamp::toIso($now),
+                    ]);
+                }
+            }
             $this->log(sprintf(
                 '[refresh-worker] cycle_done mode=%s done=%d/%d',
                 $status['mode'],

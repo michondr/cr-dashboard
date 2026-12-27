@@ -537,6 +537,8 @@ let schedulesState = [
         last_run_at: null,
         last_status: null,
         last_error: null,
+        error_dismissed_at: null,
+        has_active_error: false,
         next_run_at: '2026-12-23T03:00:00+00:00',
         updated_at: null,
     },
@@ -550,6 +552,8 @@ let schedulesState = [
         last_run_at: null,
         last_status: null,
         last_error: null,
+        error_dismissed_at: null,
+        has_active_error: false,
         next_run_at: '2026-12-23T04:33:00+00:00',
         updated_at: null,
     },
@@ -1658,6 +1662,41 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (url.pathname === '/api/schedules/dismiss-errors' && req.method === 'POST') {
+        const nowIso = new Date().toISOString();
+        let dismissed = 0;
+        for (const job of schedulesState) {
+            if (job.has_active_error || job.last_error) {
+                job.last_error = null;
+                job.error_dismissed_at = nowIso;
+                job.has_active_error = false;
+                job.updated_at = nowIso;
+                dismissed++;
+            }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, dismissed_count: dismissed, schedules: schedulesState }));
+        return;
+    }
+
+    const schedDismissMatch = url.pathname.match(/^\/api\/schedules\/([a-z_]+)\/dismiss-error$/);
+    if (schedDismissMatch && req.method === 'POST') {
+        const job = schedulesState.find((j) => j.job_key === schedDismissMatch[1]);
+        if (!job) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Unknown job' }));
+            return;
+        }
+        const nowIso = new Date().toISOString();
+        job.last_error = null;
+        job.error_dismissed_at = nowIso;
+        job.has_active_error = false;
+        job.updated_at = nowIso;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, schedule: job }));
+        return;
+    }
+
     const schedMatch = url.pathname.match(/^\/api\/schedules\/([a-z_]+)$/);
     if (schedMatch && req.method === 'PUT') {
         readBody(req, (raw) => {
@@ -1799,6 +1838,25 @@ const server = http.createServer((req, res) => {
             if (patch.settings) settingsState = { ...settingsState, ...patch.settings };
             if (patch.health) healthState = { ...healthState, ...patch.health };
             if (patch.resetColRequests) colRequests = [];
+            if (patch.resetSchedules) {
+                for (const job of schedulesState) {
+                    job.last_run_at = null;
+                    job.last_status = null;
+                    job.last_error = null;
+                    job.error_dismissed_at = null;
+                    job.has_active_error = false;
+                }
+            }
+            if (patch.cronFailedJob) {
+                const job = schedulesState.find((j) => j.job_key === (patch.cronFailedJob.job_key || 'nightly_sync'));
+                if (job) {
+                    job.last_run_at = patch.cronFailedJob.last_run_at || new Date().toISOString();
+                    job.last_status = patch.cronFailedJob.last_status || 'vpn_failed';
+                    job.last_error = patch.cronFailedJob.last_error || 'Scheduled cron failed because GitLab/VPN was unreachable.';
+                    job.error_dismissed_at = null;
+                    job.has_active_error = true;
+                }
+            }
             if (patch.resetPhase3) resetPhase3State();
             if (patch.resetPhase4) resetPhase4State();
             if (patch.coverageOverride) {
