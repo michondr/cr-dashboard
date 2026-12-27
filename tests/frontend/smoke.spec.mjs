@@ -1981,3 +1981,191 @@ test('GitLab-style circular CI icons render for success, warning, error, and run
 
     await request.post('/__test/state', { data: { resetPhase3: true } });
 });
+
+test('CR Viewer pins file header flush below sticky commit header (Commit-by-commit) and at top (Squashed) across Unified & Side-by-side', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9701,
+            iid: 971,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-971',
+            title: 'REC-971 - Sticky file headers below sticky commit headers',
+            description: 'Verifies sticky filename bar alignment across modes and layouts.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:00:00+00:00',
+            updated_at: '2026-11-24T15:10:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/971',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 168,
+            deletions: 48,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/sticky-file-header',
+            head_sha: 'c9701big200',
+            __largeFileCount: 12,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 760 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9701"]');
+    await page.locator('.mr-row[data-mr-id="9701"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await expect(page.locator('.cr-file-card')).toHaveCount(12);
+
+    const measureStickyInCommitMode = async (fileIdx) => page.evaluate((idx) => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const cards = [...scroller.querySelectorAll('.cr-file-card')];
+        const card = cards[idx];
+        const section = card.closest('.cr-commit-section');
+        const commitBoundary = section.querySelector('.cr-commit-boundary');
+        const fileHead = card.querySelector('.cr-file-head');
+        const firstRow = card.querySelector('.diff-line, .diff-split-row');
+
+        // Scroll partway into this tall file so both commit header and file header are stuck
+        scroller.scrollTop = card.offsetTop + 180;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const commitRect = commitBoundary.getBoundingClientRect();
+        const headRect = fileHead.getBoundingClientRect();
+        const firstRowRect = firstRow ? firstRow.getBoundingClientRect() : null;
+
+        const hitEl = document.elementFromPoint(headRect.left + headRect.width / 2, headRect.top + headRect.height / 2);
+        return {
+            scrollerTop: scrollerRect.top,
+            commitTop: commitRect.top,
+            commitBottom: commitRect.bottom,
+            commitHeight: commitRect.height,
+            headTop: headRect.top,
+            headBottom: headRect.bottom,
+            headPosition: getComputedStyle(fileHead).position,
+            headZ: Number(getComputedStyle(fileHead).zIndex),
+            commitZ: Number(getComputedStyle(commitBoundary).zIndex),
+            firstRowTop: firstRowRect ? firstRowRect.top : null,
+            hitInsideFileHead: Boolean(hitEl && fileHead.contains(hitEl)),
+            cssVar: section.style.getPropertyValue('--cr-commit-sticky-h'),
+            virtualState: card.dataset.virtualState,
+        };
+    }, fileIdx);
+
+    // 1. Commit-by-commit + Unified: commit bar pinned at top, file header flush below it
+    await expect(page.locator('#cr-diff-mode-switch [data-mode="commits"]')).toHaveClass(/active/);
+    await expect(page.locator('#cr-diff-layout-switch [data-layout="unified"]')).toHaveClass(/active/);
+    const unifiedMetrics = await measureStickyInCommitMode(0);
+    expect(unifiedMetrics.headPosition).toBe('sticky');
+    expect(unifiedMetrics.commitZ).toBeGreaterThan(unifiedMetrics.headZ);
+    expect(Math.abs(unifiedMetrics.commitTop - unifiedMetrics.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(unifiedMetrics.headTop - unifiedMetrics.commitBottom).toBeGreaterThanOrEqual(-0.5);
+    expect(unifiedMetrics.headTop - unifiedMetrics.commitBottom).toBeLessThanOrEqual(1);
+    expect(unifiedMetrics.firstRowTop).toBeLessThan(unifiedMetrics.headBottom);
+    expect(unifiedMetrics.hitInsideFileHead).toBe(true);
+    expect(unifiedMetrics.virtualState).toBe('mounted');
+
+    // Scrolling into the next file pins file #1 flush beneath the same commit header
+    const secondFileMetrics = await measureStickyInCommitMode(1);
+    expect(Math.abs(secondFileMetrics.commitTop - secondFileMetrics.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(secondFileMetrics.headTop - secondFileMetrics.commitBottom).toBeGreaterThanOrEqual(-0.5);
+    expect(secondFileMetrics.headTop - secondFileMetrics.commitBottom).toBeLessThanOrEqual(1);
+    expect(secondFileMetrics.hitInsideFileHead).toBe(true);
+
+    // Vim 'n' jump lands with next file's header cleanly visible below the sticky commit bar
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        scroller.scrollTop = 0;
+    });
+    await page.waitForTimeout(80);
+    await page.keyboard.press('n');
+    await page.waitForTimeout(80);
+    const afterVimJump = await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const secondCard = scroller.querySelectorAll('.cr-file-card')[1];
+        const commitRect = secondCard.closest('.cr-commit-section').querySelector('.cr-commit-boundary').getBoundingClientRect();
+        const headRect = secondCard.querySelector('.cr-file-head').getBoundingClientRect();
+        return { commitBottom: commitRect.bottom, headTop: headRect.top };
+    });
+    expect(afterVimJump.headTop).toBeGreaterThanOrEqual(afterVimJump.commitBottom - 0.5);
+
+    // Dynamic ResizeObserver check: narrow viewport wraps commit card taller -> file header stays flush!
+    await page.setViewportSize({ width: 640, height: 760 });
+    await page.waitForTimeout(150);
+    const wrappedMetrics = await measureStickyInCommitMode(0);
+    expect(wrappedMetrics.commitHeight).toBeGreaterThan(unifiedMetrics.commitHeight);
+    expect(wrappedMetrics.headTop - wrappedMetrics.commitBottom).toBeGreaterThanOrEqual(-0.5);
+    expect(wrappedMetrics.headTop - wrappedMetrics.commitBottom).toBeLessThanOrEqual(1);
+    await page.setViewportSize({ width: 1440, height: 760 });
+    await page.waitForTimeout(150);
+
+    // 2. Commit-by-commit + Side-by-side: remains flush with zero overlap
+    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    await expect(page.locator('.diff-split-row').first()).toBeVisible();
+    const splitMetrics = await measureStickyInCommitMode(0);
+    expect(Math.abs(splitMetrics.commitTop - splitMetrics.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(splitMetrics.headTop - splitMetrics.commitBottom).toBeGreaterThanOrEqual(-0.5);
+    expect(splitMetrics.headTop - splitMetrics.commitBottom).toBeLessThanOrEqual(1);
+    expect(splitMetrics.firstRowTop).toBeLessThan(splitMetrics.headBottom);
+    expect(splitMetrics.hitInsideFileHead).toBe(true);
+
+    // 3. Squashed mode (both Side-by-side and Unified): file header pins directly at top: 0 of scroll container
+    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    const measureSquashed = async () => page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const firstCard = scroller.querySelector('.cr-file-card');
+        const fileHead = firstCard.querySelector('.cr-file-head');
+        const squashedBanner = scroller.querySelector('.cr-commit-boundary.is-squashed');
+        const firstRow = firstCard.querySelector('.diff-line, .diff-split-row');
+
+        scroller.scrollTop = firstCard.offsetTop + 180;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const headRect = fileHead.getBoundingClientRect();
+        const bannerRect = squashedBanner.getBoundingClientRect();
+        const firstRowRect = firstRow ? firstRow.getBoundingClientRect() : null;
+        const hitEl = document.elementFromPoint(headRect.left + headRect.width / 2, headRect.top + headRect.height / 2);
+
+        return {
+            scrollerTop: scrollerRect.top,
+            headTop: headRect.top,
+            headBottom: headRect.bottom,
+            bannerBottom: bannerRect.bottom,
+            bannerPosition: getComputedStyle(squashedBanner).position,
+            firstRowTop: firstRowRect ? firstRowRect.top : null,
+            hitInsideFileHead: Boolean(hitEl && fileHead.contains(hitEl)),
+        };
+    });
+
+    const squashedSplit = await measureSquashed();
+    expect(squashedSplit.bannerPosition).toBe('static');
+    expect(squashedSplit.bannerBottom).toBeLessThanOrEqual(squashedSplit.scrollerTop + 1);
+    expect(Math.abs(squashedSplit.headTop - squashedSplit.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(squashedSplit.firstRowTop).toBeLessThan(squashedSplit.headBottom);
+    expect(squashedSplit.hitInsideFileHead).toBe(true);
+
+    // Switch back to Unified in Squashed mode -> still pins cleanly at top: 0
+    await page.locator('#cr-diff-layout-switch [data-layout="unified"]').click();
+    await expect(page.locator('.diff-line').first()).toBeVisible();
+    const squashedUnified = await measureSquashed();
+    expect(Math.abs(squashedUnified.headTop - squashedUnified.scrollerTop)).toBeLessThanOrEqual(1);
+    expect(squashedUnified.firstRowTop).toBeLessThan(squashedUnified.headBottom);
+    expect(squashedUnified.hitInsideFileHead).toBe(true);
+
+    // Restore default mode/layout & clean fixture state
+    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});

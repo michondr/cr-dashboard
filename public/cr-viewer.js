@@ -226,6 +226,7 @@ export class CrViewerController {
         this.fetchLoopRunning = false;
         this.virtualRaf = null;
         this.minimapRaf = null;
+        this.commitHeaderObserver = null;
 
         this.coverage = null;
         this.discussions = [];
@@ -250,6 +251,7 @@ export class CrViewerController {
         this.boundKeydown = (e) => this.handleKeydown(e);
         this.boundResize = () => {
             if (this.mr) {
+                this.syncAllCommitStickyHeights();
                 this.scheduleVirtualUpdate();
                 this.scheduleMinimapDraw();
             }
@@ -326,6 +328,7 @@ export class CrViewerController {
     }
 
     resetDiffRuntimeState(mr) {
+        this.disconnectCommitHeaderObserver();
         this.manifest = null;
         this.fileDiffCache = new Map();
         this.syntaxCache = new Map();
@@ -352,6 +355,7 @@ export class CrViewerController {
         await this.persistCheckpointImmediate();
         this.openToken++;
         this.diffToken++;
+        this.disconnectCommitHeaderObserver();
         if (this.virtualRaf !== null) {
             cancelAnimationFrame(this.virtualRaf);
             this.virtualRaf = null;
@@ -792,7 +796,8 @@ export class CrViewerController {
         if (targetScroll <= 0 && savedPath) {
             const match = this.virtualItems.find((it) => it.path === savedPath);
             if (match) {
-                targetScroll = Math.max(0, match.cardEl.offsetTop - 16);
+                const topOffset = this.getStickyOffsetForCard(match.cardEl) + 6;
+                targetScroll = Math.max(0, match.cardEl.offsetTop - topOffset);
             }
         }
         if (targetScroll <= 0) {
@@ -1247,9 +1252,83 @@ export class CrViewerController {
         return count;
     }
 
+    disconnectCommitHeaderObserver() {
+        if (this.commitHeaderObserver) {
+            this.commitHeaderObserver.disconnect();
+            this.commitHeaderObserver = null;
+        }
+    }
+
+    updateCommitStickyHeight(sectionEl, boundaryEl) {
+        if (!sectionEl) return;
+        if (sectionEl.classList.contains('is-squashed')) {
+            sectionEl.style.setProperty('--cr-commit-sticky-h', '0px');
+            return;
+        }
+        const boundary = boundaryEl || sectionEl.querySelector('.cr-commit-boundary');
+        if (!boundary) {
+            sectionEl.style.setProperty('--cr-commit-sticky-h', '0px');
+            return;
+        }
+        const rect = boundary.getBoundingClientRect();
+        const height = rect.height > 0 ? rect.height : boundary.offsetHeight;
+        if (height > 0) {
+            const rounded = Math.round(height * 100) / 100;
+            sectionEl.style.setProperty('--cr-commit-sticky-h', `${rounded}px`);
+        }
+    }
+
+    syncAllCommitStickyHeights() {
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+        scroller.querySelectorAll('.cr-commit-section').forEach((sectionEl) => {
+            this.updateCommitStickyHeight(sectionEl);
+        });
+    }
+
+    observeCommitHeaders(scroller) {
+        this.disconnectCommitHeaderObserver();
+        if (!scroller) return;
+        const sections = [...scroller.querySelectorAll('.cr-commit-section')];
+        for (const sectionEl of sections) {
+            this.updateCommitStickyHeight(sectionEl);
+        }
+        if (typeof ResizeObserver !== 'function') return;
+        const observer = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+                const boundaryEl = entry.target;
+                const sectionEl = boundaryEl.closest('.cr-commit-section');
+                if (sectionEl) {
+                    this.updateCommitStickyHeight(sectionEl, boundaryEl);
+                }
+            }
+        });
+        for (const sectionEl of sections) {
+            if (sectionEl.classList.contains('is-squashed')) continue;
+            const boundaryEl = sectionEl.querySelector('.cr-commit-boundary');
+            if (boundaryEl) {
+                observer.observe(boundaryEl);
+            }
+        }
+        this.commitHeaderObserver = observer;
+    }
+
+    getStickyOffsetForCard(cardEl) {
+        const sectionEl = cardEl?.closest('.cr-commit-section');
+        if (!sectionEl || sectionEl.classList.contains('is-squashed')) {
+            return 0;
+        }
+        const boundaryEl = sectionEl.querySelector('.cr-commit-boundary');
+        if (!boundaryEl) return 0;
+        const rect = boundaryEl.getBoundingClientRect();
+        const h = rect.height > 0 ? rect.height : boundaryEl.offsetHeight;
+        return h > 0 ? h : 0;
+    }
+
     renderDiffShell() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller || !this.mr) return;
+        this.disconnectCommitHeaderObserver();
         scroller.textContent = '';
         this.virtualItems = [];
         this.virtualByKey = new Map();
@@ -1361,6 +1440,7 @@ export class CrViewerController {
         }
 
         scroller.appendChild(frag);
+        this.observeCommitHeaders(scroller);
         this.refreshItemHeaderBadges();
         this.updateCheckpointStatusBadge(false);
     }
@@ -2223,7 +2303,9 @@ export class CrViewerController {
             if (seenFiles[item.path] || this.manuallyUnchecked.has(item.path)) continue;
             if (!this.fileDiffCache.has(item.key)) continue;
             const bottom = item.cardEl.offsetTop + item.cardEl.offsetHeight;
-            if (item.cardEl.offsetHeight > 20 && bottom <= curTop + 48) {
+            const stickyOffset = this.getStickyOffsetForCard(item.cardEl);
+            const seenThreshold = Math.max(48, stickyOffset + 8);
+            if (item.cardEl.offsetHeight > 20 && bottom <= curTop + seenThreshold) {
                 this.toggleFileSeen(item.path, true, {
                     manual: false,
                     collapseOnSeen: false,
@@ -2394,10 +2476,12 @@ export class CrViewerController {
     updateActiveFileFromScroll() {
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!scroller || !this.virtualItems.length) return;
-        const curTop = scroller.scrollTop + 48;
+        const scrollTop = scroller.scrollTop;
         let bestIdx = 0;
         for (let i = 0; i < this.virtualItems.length; i++) {
-            if (this.virtualItems[i].cardEl.offsetTop <= curTop) {
+            const cardEl = this.virtualItems[i].cardEl;
+            const stickyOffset = this.getStickyOffsetForCard(cardEl);
+            if (cardEl.offsetTop <= scrollTop + stickyOffset + 24) {
                 bestIdx = i;
             }
         }
@@ -2484,7 +2568,8 @@ export class CrViewerController {
             this.priorityKeys.add(target.key);
             this.pumpFetchQueue(this.diffToken);
         }
-        scroller.scrollTop = Math.max(0, target.cardEl.offsetTop - 72);
+        const topOffset = this.getStickyOffsetForCard(target.cardEl) + 6;
+        scroller.scrollTop = Math.max(0, target.cardEl.offsetTop - topOffset);
         this.updateVirtualWindow();
         target.cardEl.classList.add('is-vim-flash');
         setTimeout(() => target.cardEl.classList.remove('is-vim-flash'), 650);
