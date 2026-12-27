@@ -69,10 +69,13 @@
             "additions": 120,
             "deletions": 30,
             "pipeline": {
+                "id": 10,
                 "status": "success",
                 "indicator": "check",
-                "tint": null
+                "tint": null,
+                "url": "https://gitlab.example.test/group/app/-/pipelines/10"
             },
+            "pipeline_url": "https://gitlab.example.test/group/app/-/pipelines/10",
             "approvers": [
                 {
                     "id": 2,
@@ -179,10 +182,13 @@
             "additions": 15,
             "deletions": 3,
             "pipeline": {
+                "id": 12,
                 "status": "running",
                 "indicator": "spinner",
-                "tint": "warn"
+                "tint": "warn",
+                "url": "https://gitlab.example.test/group/app/-/pipelines/12"
             },
+            "pipeline_url": "https://gitlab.example.test/group/app/-/pipelines/12",
             "approvers": [
                 {
                     "id": 1,

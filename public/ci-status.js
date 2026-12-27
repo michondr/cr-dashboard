@@ -4,6 +4,16 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /**
+ * Resolves a safe HTTP(S) GitLab pipeline URL from a pipeline object or fallback string.
+ * Supports `{ url }`, `{ pipeline_url }`, or an explicit MR-level `fallbackUrl`.
+ */
+export function resolvePipelineUrl(pipeline, fallbackUrl = null) {
+    const candidate = (pipeline && (pipeline.url || pipeline.pipeline_url)) || fallbackUrl || '';
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+/**
  * Normalizes a backend pipeline payload (`{ status, indicator, tint, url }`)
  * into a canonical CI state descriptor. Returns null when no pipeline exists.
  */
@@ -139,13 +149,22 @@ function svgEl(tag, attrs = {}) {
  *  - pending: amber circle + pause bars
  *  - neutral: muted circle + horizontal dash
  */
-export function renderCiStatusIcon(pipeline, { size = 18, includePipeClasses = false } = {}) {
+export function renderCiStatusIcon(
+    pipeline,
+    { size = 18, includePipeClasses = false, link = false, fallbackUrl = null } = {},
+) {
     const info = normalizeCiState(pipeline);
     if (!info) {
         return null;
     }
 
+    const url = link ? resolvePipelineUrl(pipeline, fallbackUrl) : null;
+    const isLink = Boolean(url);
+
     const classes = ['ci-icon', `ci-icon-${info.state}`];
+    if (isLink) {
+        classes.push('ci-icon-link');
+    }
     if (includePipeClasses) {
         classes.push('pipe', info.pipeClass);
     }
@@ -155,12 +174,22 @@ export function renderCiStatusIcon(pipeline, { size = 18, includePipeClasses = f
         classes.push('tint-warn');
     }
 
-    const wrap = document.createElement('span');
+    const wrap = document.createElement(isLink ? 'a' : 'span');
     wrap.className = classes.join(' ');
     wrap.dataset.ciState = info.state;
-    wrap.title = info.tooltip;
-    wrap.setAttribute('aria-label', info.tooltip);
-    wrap.setAttribute('role', 'img');
+    if (isLink) {
+        const label = `${info.tooltip} — open pipeline in GitLab`;
+        wrap.href = url;
+        wrap.target = '_blank';
+        wrap.rel = 'noopener noreferrer';
+        wrap.title = label;
+        wrap.setAttribute('aria-label', label);
+        wrap.addEventListener('click', (e) => e.stopPropagation());
+    } else {
+        wrap.title = info.tooltip;
+        wrap.setAttribute('aria-label', info.tooltip);
+        wrap.setAttribute('role', 'img');
+    }
 
     const svg = svgEl('svg', {
         class: 'ci-icon-svg',
@@ -246,27 +275,35 @@ export function renderCiStatusIcon(pipeline, { size = 18, includePipeClasses = f
  * Renders a compact CI status pill containing the GitLab circular SVG icon
  * and short status text (e.g. "CI: pass", "CI: warn", "CI: fail", "CI: running").
  */
-export function renderCiPill(pipeline, { iconSize = 14 } = {}) {
+export function renderCiPill(pipeline, { iconSize = 14, fallbackUrl = null } = {}) {
     const info = normalizeCiState(pipeline);
     if (!info) {
         return null;
     }
 
-    const isLink = Boolean(pipeline && pipeline.url);
+    const url = resolvePipelineUrl(pipeline, fallbackUrl);
+    const isLink = Boolean(url);
     const pill = document.createElement(isLink ? 'a' : 'span');
-    pill.className = `status-pill pill-ci ${info.pillClass}`;
+    pill.className = `status-pill pill-ci ${info.pillClass}${isLink ? ' pill-ci-link' : ''}`;
     pill.dataset.ciState = info.state;
-    pill.title = info.tooltip;
     if (isLink) {
-        pill.href = pipeline.url;
+        const label = `${info.tooltip} — open pipeline in GitLab`;
+        pill.href = url;
         pill.target = '_blank';
         pill.rel = 'noopener noreferrer';
+        pill.title = label;
+        pill.setAttribute('aria-label', label);
         pill.addEventListener('click', (e) => e.stopPropagation());
+    } else {
+        pill.title = info.tooltip;
     }
 
-    const icon = renderCiStatusIcon(pipeline, { size: iconSize, includePipeClasses: false });
+    const icon = renderCiStatusIcon(pipeline, { size: iconSize, includePipeClasses: false, link: false });
     if (icon) {
         icon.removeAttribute('title');
+        icon.removeAttribute('aria-label');
+        icon.removeAttribute('role');
+        icon.setAttribute('aria-hidden', 'true');
         pill.appendChild(icon);
     }
     const text = document.createElement('span');

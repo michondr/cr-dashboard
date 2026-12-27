@@ -986,7 +986,7 @@ export class CrViewerController {
             el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
             el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
         );
-        const headerCiPill = renderCiPill(mr.pipeline, { iconSize: 14 });
+        const headerCiPill = renderCiPill(mr.pipeline, { iconSize: 14, fallbackUrl: mr.pipeline_url || null });
         if (headerCiPill) {
             subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
         }

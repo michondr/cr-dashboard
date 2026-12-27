@@ -1990,11 +1990,11 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     await request.post('/__test/mr', {
         data: {
-            id: 9701,
-            iid: 971,
+            id: 9801,
+            iid: 981,
             project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
-            jira_ticket: 'REC-971',
-            title: 'REC-971 - Sticky file headers below sticky commit headers',
+            jira_ticket: 'REC-981',
+            title: 'REC-981 - Sticky file headers below sticky commit headers',
             description: 'Verifies sticky filename bar alignment across modes and layouts.',
             author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
             state: 'opened',
@@ -2002,7 +2002,7 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
             stale: false,
             created_at: '2026-11-24T15:00:00+00:00',
             updated_at: '2026-11-24T15:10:00+00:00',
-            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/971',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/981',
             approvers: [],
             approvals_count: 0,
             unresolved_discussions: 0,
@@ -2014,15 +2014,15 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
             commits_behind_target: 0,
             target_branch: 'master',
             source_branch: 'feat/sticky-file-header',
-            head_sha: 'c9701big200',
+            head_sha: 'c9801big200',
             __largeFileCount: 12,
         },
     });
 
     await page.setViewportSize({ width: 1440, height: 760 });
     await page.goto('/');
-    await page.waitForSelector('.mr-row[data-mr-id="9701"]');
-    await page.locator('.mr-row[data-mr-id="9701"] .col-title a').click();
+    await page.waitForSelector('.mr-row[data-mr-id="9801"]');
+    await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
     await expect(page.locator('.cr-file-card')).toHaveCount(12);
@@ -2168,4 +2168,144 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
+});
+
+test('CI status indicators are clickable pipeline links across Table, Kanban, and CR Viewer without triggering CR Viewer on click', async ({ page, request }) => {
+    await request.post('/__test/state', { data: { resetPhase3: true } });
+
+    const makeMr = (id, iid, title, pipeline, pipelineUrl) => ({
+        id,
+        iid,
+        project_id: 1,
+        project: { id: 1, name: 'App', path_with_namespace: 'group/app', avatar_url: null },
+        jira_ticket: `REC-${id}`,
+        title: `REC-${id} - ${title}`,
+        description: 'Clickable CI link test',
+        author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+        state: 'opened',
+        draft: false,
+        needs_rebase: false,
+        stale: false,
+        approved: false,
+        ready: false,
+        labels: [],
+        age_seconds: 1800,
+        created_at: '2026-11-24T13:00:00+00:00',
+        updated_at: '2026-11-24T14:00:00+00:00',
+        web_url: `https://gitlab.example.test/group/app/-/merge_requests/${iid}`,
+        approvers: [],
+        approvals_count: 0,
+        unresolved_discussions: 0,
+        pipeline,
+        pipeline_url: pipelineUrl,
+        commit_count: 1,
+        commit_diff_urls: [],
+        additions: 10,
+        deletions: 2,
+        commits_behind_target: 0,
+        target_branch: 'master',
+        source_branch: `feat/ci-link-${id}`,
+        head_sha: `sha_ci_link_${id}`,
+    });
+
+    await request.post('/__test/mr', {
+        data: makeMr(
+            9701,
+            971,
+            'MR with clickable pipeline URL',
+            {
+                id: 88701,
+                status: 'warning',
+                indicator: 'warning',
+                tint: null,
+                url: 'https://gitlab.example.test/group/app/-/pipelines/88701',
+            },
+            'https://gitlab.example.test/group/app/-/pipelines/88701',
+        ),
+    });
+    await request.post('/__test/mr', {
+        data: makeMr(
+            9702,
+            972,
+            'MR without pipeline URL',
+            { id: null, status: 'failed', indicator: 'fail', tint: null, url: null },
+            null,
+        ),
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9701"]');
+
+    // Prevent actual external navigation while letting click propagation run normally
+    await page.evaluate(() => {
+        window.__openedLinks = [];
+        document.addEventListener('click', (e) => {
+            const link = e.target.closest('a[target="_blank"]');
+            if (link && link.href.includes('/-/pipelines/')) {
+                window.__openedLinks.push(link.href);
+                e.preventDefault();
+            }
+        });
+    });
+
+    // 1. Table view: MR 9701 renders clickable <a> link; MR 9702 renders non-clickable <span>
+    const tableCiLink = page.locator('.mr-row[data-mr-id="9701"] .col-pipe a.ci-icon-link');
+    await expect(tableCiLink).toHaveCount(1);
+    await expect(tableCiLink).toHaveAttribute('href', 'https://gitlab.example.test/group/app/-/pipelines/88701');
+    await expect(tableCiLink).toHaveAttribute('target', '_blank');
+    await expect(tableCiLink).toHaveAttribute('rel', 'noopener noreferrer');
+    await expect(tableCiLink).toHaveAttribute('title', /open pipeline in GitLab/);
+
+    await expect(page.locator('.mr-row[data-mr-id="9702"] .col-pipe a')).toHaveCount(0);
+    await expect(page.locator('.mr-row[data-mr-id="9702"] .col-pipe span.ci-icon-error')).toHaveCount(1);
+
+    // Clicking Table CI link does NOT open CR Viewer!
+    await tableCiLink.click();
+    await page.waitForTimeout(150);
+    await expect(page.locator('#cr-viewer-overlay')).not.toBeVisible();
+
+    // Also verify fixture MR 211 has a valid clickable link in Table view
+    await expect(page.locator('.mr-row[data-mr-id="211"] .col-pipe a.ci-icon-link')).toHaveAttribute(
+        'href',
+        'https://gitlab.example.test/group/app/-/pipelines/21101',
+    );
+
+    // 2. Kanban view: CI pills are clickable <a> links (including animated running pill), and clicking does NOT open CR Viewer
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="9701"]');
+
+    const kanbanCiLink = page.locator('.k-card[data-mr-id="9701"] a.pill-ci.pill-ci-warn');
+    await expect(kanbanCiLink).toHaveCount(1);
+    await expect(kanbanCiLink).toHaveAttribute('href', 'https://gitlab.example.test/group/app/-/pipelines/88701');
+    await expect(kanbanCiLink).toHaveAttribute('target', '_blank');
+    await expect(kanbanCiLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    await expect(page.locator('.k-card[data-mr-id="9702"] a.pill-ci')).toHaveCount(0);
+    await expect(page.locator('.k-card[data-mr-id="9702"] span.pill-ci-fail')).toHaveCount(1);
+
+    // Running Kanban CI pill (MR 204) is clickable <a> AND retains rotating animated border
+    const runningPill = page.locator('.k-card[data-mr-id="204"] a.pill-ci.pill-ci-running');
+    await expect(runningPill).toHaveCount(1);
+    await expect(runningPill).toHaveAttribute('href', 'https://gitlab.example.test/group/app/-/pipelines/12');
+    await expect(runningPill).toHaveAttribute('target', '_blank');
+    const runningAnim = await runningPill.evaluate((el) => getComputedStyle(el).animationName);
+    expect(runningAnim).toBe('ciBorderSpin');
+
+    // Clicking Kanban CI pill does NOT open CR Viewer!
+    await kanbanCiLink.click();
+    await page.waitForTimeout(150);
+    await expect(page.locator('#cr-viewer-overlay')).not.toBeVisible();
+
+    // 3. CR Viewer header: CI pill is a clickable <a> link with exact pipeline URL
+    await page.locator('.k-card[data-mr-id="9701"]').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    const headerCiLink = page.locator('.cr-header a.pill-ci.pill-ci-warn');
+    await expect(headerCiLink).toHaveCount(1);
+    await expect(headerCiLink).toHaveAttribute('href', 'https://gitlab.example.test/group/app/-/pipelines/88701');
+    await expect(headerCiLink).toHaveAttribute('target', '_blank');
+    await expect(headerCiLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true } });
 });

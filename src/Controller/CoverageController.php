@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Metrics\PipelineIndicator;
 use App\ReadModel\DatasetRepository;
 use App\ReadModel\KanbanClassifier;
 use App\Review\Domain\MergeRequest\MergeRequestRepository;
@@ -42,6 +43,7 @@ final class CoverageController
                 'available' => false,
                 'commit_sha' => '',
                 'pipeline_id' => null,
+                'pipeline_url' => null,
                 'reason' => 'Merge request head commit SHA is not cached yet.',
                 'files' => [],
                 'cached' => false,
@@ -56,6 +58,12 @@ final class CoverageController
             $headSha,
             $forceRefresh,
         );
+
+        $pipelineId = $result['pipeline_id'];
+        $mrWebUrl = $mr['web_url'] === null ? '' : (string) $mr['web_url'];
+        $result['pipeline_url'] = $pipelineId !== null
+            ? PipelineIndicator::deriveUrl(null, $mrWebUrl, $pipelineId)
+            : null;
 
         return new JsonResponse($result);
     }

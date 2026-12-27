@@ -13,6 +13,7 @@ use Doctrine\Migrations\AbstractMigration;
 use DoctrineMigrations\Version20261222000001;
 use DoctrineMigrations\Version20261222000002;
 use DoctrineMigrations\Version20261222000003;
+use DoctrineMigrations\Version20261224000001;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -57,6 +58,10 @@ final class TestSchema
         $pgEnhancements = new Version20261222000003($connection, new NullLogger());
         $pgEnhancements->up(new Schema());
         self::executeQueries($connection, $pgEnhancements);
+
+        $pipelineWebUrl = new Version20261224000001($connection, new NullLogger());
+        $pipelineWebUrl->up(new Schema());
+        self::executeQueries($connection, $pipelineWebUrl);
 
         $connection->close();
     }

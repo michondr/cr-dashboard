@@ -869,6 +869,7 @@ final class Synchronizer
                 'status' => $status,
                 'created_at' => $this->parseTime($pipeline['created_at'] ?? null),
                 'updated_at' => $this->parseTime($pipeline['updated_at'] ?? null),
+                'web_url' => $this->nullableStringValue($pipeline, 'web_url'),
             ]);
 
             if ($status === 'running' || $status === 'pending' || ($idx === 0 && $status === 'success')) {

@@ -460,6 +460,7 @@ function buildKanbanCard(mr, variant, {
             onOpenMr(mr);
         });
         card.addEventListener('keydown', (e) => {
+            if (e.target !== card && e.target.closest('button, a')) return;
             if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 onOpenMr(mr);
@@ -511,7 +512,7 @@ function buildKanbanCard(mr, variant, {
 
     // Status & CI pills (compact single flex-wrap strip)
     const badges = el('div', 'k-card-badges');
-    const ciEl = renderCiPill(mr.pipeline, { iconSize: 13 });
+    const ciEl = renderCiPill(mr.pipeline, { iconSize: 13, fallbackUrl: mr.pipeline_url || null });
     if (ciEl) {
         badges.appendChild(ciEl);
     }

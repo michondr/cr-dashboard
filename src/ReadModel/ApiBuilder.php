@@ -521,7 +521,8 @@ final class ApiBuilder
         // fetched once per sha on sync, so a freshly-seeded MR may lack them.
         $commitStats = $this->currentCommitStats($dataset, $id);
 
-        $pipeline = $this->pipelineFor($dataset, $id);
+        $mrWebUrl = $mr['web_url'] === null ? '' : (string) $mr['web_url'];
+        $pipeline = $this->pipelineFor($dataset, $id, $mrWebUrl, $projectPath);
         $approvers = $this->approversFor($dataset, $id);
         $unresolvedDiscussions = $this->unresolvedDiscussionCount($dataset, $id);
         $approved = count($approvers) >= $this->requiredApprovals();
@@ -550,7 +551,7 @@ final class ApiBuilder
             'created_at' => $this->iso($createdAt),
             'merged_at' => $mergedAt === null ? null : $this->iso($mergedAt),
             'closed_at' => $closedAt === null ? null : $this->iso($closedAt),
-            'web_url' => $mr['web_url'] === null ? '' : (string) $mr['web_url'],
+            'web_url' => $mrWebUrl,
             'age_seconds' => $ageSeconds,
             'time_to_first_approval_seconds' => $this->firstApprovalSeconds($dataset, $id, $createdAt),
             'commit_count' => count($commitShas),
@@ -558,6 +559,7 @@ final class ApiBuilder
             'additions' => $commitStats['additions'],
             'deletions' => $commitStats['deletions'],
             'pipeline' => $pipeline,
+            'pipeline_url' => $pipeline['url'],
             'approvers' => $approvers,
             'needs_rebase' => $needsRebase,
             'unresolved_discussions' => $unresolvedDiscussions,
@@ -698,18 +700,20 @@ final class ApiBuilder
     }
 
     /**
-     * @return array{status: string, indicator: string, tint: string|null}
+     * @return array{id: int|null, status: string, indicator: string, tint: string|null, url: string|null}
      */
-    private function pipelineFor(Dataset $dataset, int $mrId): array
+    private function pipelineFor(Dataset $dataset, int $mrId, string $mrWebUrl, string $projectPath): array
     {
         $pipelines = [];
         foreach ($dataset->pipelines as $pipeline) {
             if ((int) $pipeline['merge_request_id'] !== $mrId) {
                 continue;
             }
+            $rawWebUrl = $pipeline['web_url'] ?? null;
             $pipelines[] = [
                 'id' => (int) $pipeline['id'],
                 'status' => (string) $pipeline['status'],
+                'web_url' => is_string($rawWebUrl) ? $rawWebUrl : null,
             ];
         }
 
@@ -724,7 +728,26 @@ final class ApiBuilder
             ];
         }
 
-        return PipelineIndicator::compute($pipelines, $jobs);
+        $computed = PipelineIndicator::compute($pipelines, $jobs);
+        $latest = PipelineIndicator::latest($pipelines);
+        $latestId = $latest !== null ? $latest['id'] : null;
+        $url = $latest !== null
+            ? PipelineIndicator::deriveUrl(
+                $latest['web_url'] ?? null,
+                $mrWebUrl,
+                $latest['id'],
+                $this->gitlabUrl(),
+                $projectPath,
+            )
+            : null;
+
+        return [
+            'id' => $latestId,
+            'status' => $computed['status'],
+            'indicator' => $computed['indicator'],
+            'tint' => $computed['tint'],
+            'url' => $url,
+        ];
     }
 
     /**

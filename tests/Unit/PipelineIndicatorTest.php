@@ -137,4 +137,58 @@ final class PipelineIndicatorTest extends TestCase
             ),
         );
     }
+
+    public function testLatestReturnsHighestIdPipelineOrNull(): void
+    {
+        self::assertNull(PipelineIndicator::latest([]));
+        self::assertSame(
+            ['id' => 42, 'status' => 'success', 'web_url' => 'https://gitlab.example.test/g/p/-/pipelines/42'],
+            PipelineIndicator::latest([
+                ['id' => 10, 'status' => 'failed', 'web_url' => null],
+                ['id' => 42, 'status' => 'success', 'web_url' => 'https://gitlab.example.test/g/p/-/pipelines/42'],
+                ['id' => 25, 'status' => 'canceled', 'web_url' => null],
+            ]),
+        );
+    }
+
+    public function testDeriveUrlPrefersStoredWebUrlThenMrWebUrlThenProjectFallback(): void
+    {
+        // Stored web_url wins (e.g. fork pipeline)
+        self::assertSame(
+            'https://gitlab.example.test/fork/app/-/pipelines/9001',
+            PipelineIndicator::deriveUrl(
+                'https://gitlab.example.test/fork/app/-/pipelines/9001',
+                'https://gitlab.example.test/team/app/-/merge_requests/123',
+                9001,
+                'https://gitlab.example.test',
+                'team/app',
+            ),
+        );
+
+        // Existing DB rows with NULL web_url derive directly from mr.web_url (including nested subgroups)
+        self::assertSame(
+            'https://gitlab.example.test/org/sub/app/-/pipelines/45678',
+            PipelineIndicator::deriveUrl(
+                null,
+                'https://gitlab.example.test/org/sub/app/-/merge_requests/789/diffs?view=inline',
+                45678,
+            ),
+        );
+
+        // Non-standard mr.web_url falls back to gitlabUrl + projectPath
+        self::assertSame(
+            'https://gitlab.example.test/group/app/-/pipelines/9101',
+            PipelineIndicator::deriveUrl(
+                '',
+                'https://gitlab.example/mr/71',
+                9101,
+                'https://gitlab.example.test',
+                'group/app',
+            ),
+        );
+
+        // Invalid pipeline id or missing URL sources yield null
+        self::assertNull(PipelineIndicator::deriveUrl(null, 'https://gitlab.example.test/g/p/-/merge_requests/1', 0));
+        self::assertNull(PipelineIndicator::deriveUrl(null, '', 123, '', ''));
+    }
 }
