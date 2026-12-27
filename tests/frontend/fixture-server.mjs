@@ -1343,6 +1343,57 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    const discNoteMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/discussions\/([A-Za-z0-9_-]+)\/notes\/(\d+)$/);
+    if (discNoteMatch && (req.method === 'PUT' || req.method === 'DELETE')) {
+        const mrId = Number(discNoteMatch[1]);
+        const discId = discNoteMatch[2];
+        const noteId = discNoteMatch[3];
+        const pat = String(req.headers['x-gitlab-token'] || '').trim();
+        if (!pat) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, auth_error: true, error: 'Personal GitLab PAT required.' }));
+            return;
+        }
+        const list = mrDiscussions.get(mrId) || [];
+        const discIdx = list.findIndex((d) => d.id === discId);
+        if (discIdx === -1) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Discussion not found' }));
+            return;
+        }
+        const disc = list[discIdx];
+        const noteIdx = (disc.notes || []).findIndex((n) => String(n.id) === noteId);
+        if (noteIdx === -1) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Note not found' }));
+            return;
+        }
+        if (req.method === 'DELETE') {
+            disc.notes.splice(noteIdx, 1);
+            if (disc.notes.length === 0) {
+                list.splice(discIdx, 1);
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, discussion_id: discId, note_id: noteId }));
+            return;
+        }
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const nextBody = typeof input.body === 'string' ? input.body.trim() : '';
+            if (!nextBody) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'Note body is required.' }));
+                return;
+            }
+            const note = disc.notes[noteIdx];
+            note.body = nextBody;
+            note.updated_at = new Date().toISOString();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, discussion_id: discId, note }));
+        });
+        return;
+    }
+
     const discResolveMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/discussions\/([A-Za-z0-9_-]+)$/);
     if (discResolveMatch && req.method === 'PATCH') {
         const mrId = Number(discResolveMatch[1]);

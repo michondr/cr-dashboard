@@ -40,6 +40,7 @@ import {
 import { setPullActivity, triggerApiShot } from './activity.js';
 
 const PERSONAL_PAT_KEY = 'cr-dashboard-personal-pat-v2';
+const VERIFIED_PAT_USER_KEY = 'cr-dashboard-verified-pat-user-v1';
 const HEALTH_POLL_MS = 30_000;
 
 function el(tag, className, text) {
@@ -57,12 +58,50 @@ export function loadPersonalPat() {
     }
 }
 
+export function loadVerifiedPatUser() {
+    try {
+        const raw = window.localStorage.getItem(VERIFIED_PAT_USER_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (!parsed.username && !parsed.id) return null;
+        return {
+            id: Number(parsed.id) || 0,
+            name: String(parsed.name || ''),
+            username: String(parsed.username || ''),
+        };
+    } catch {
+        return null;
+    }
+}
+
+function saveVerifiedPatUser(user) {
+    try {
+        if (user && (user.username || user.id)) {
+            window.localStorage.setItem(VERIFIED_PAT_USER_KEY, JSON.stringify({
+                id: Number(user.id) || 0,
+                name: String(user.name || ''),
+                username: String(user.username || ''),
+            }));
+        } else {
+            window.localStorage.removeItem(VERIFIED_PAT_USER_KEY);
+        }
+    } catch {
+        // Ignore storage errors
+    }
+}
+
 function savePersonalPat(pat) {
     try {
+        const prev = window.localStorage.getItem(PERSONAL_PAT_KEY) || '';
         if (pat) {
             window.localStorage.setItem(PERSONAL_PAT_KEY, pat);
+            if (prev !== pat) {
+                saveVerifiedPatUser(null);
+            }
         } else {
             window.localStorage.removeItem(PERSONAL_PAT_KEY);
+            saveVerifiedPatUser(null);
         }
     } catch {
         // Ignore storage errors
@@ -640,11 +679,13 @@ export class Phase2UiController {
                 const body = await resp.json();
                 patOut.textContent = body.message || (body.ok ? 'Verified.' : 'Verification failed.');
                 if (!body.ok) {
+                    saveVerifiedPatUser(null);
                     patOut.className = 'status-text-fail';
-                } else if (body.scope_warning) {
-                    patOut.className = 'status-text-warn';
                 } else {
-                    patOut.className = 'status-text-ok';
+                    if (body.user) {
+                        saveVerifiedPatUser(body.user);
+                    }
+                    patOut.className = body.scope_warning ? 'status-text-warn' : 'status-text-ok';
                 }
             } catch (err) {
                 patOut.textContent = `Verification failed: ${err.message}`;

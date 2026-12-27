@@ -366,6 +366,40 @@ final class Client implements
         );
     }
 
+    public function updateDiscussionNote(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $noteId,
+        string $personalToken,
+        string $body,
+    ): array {
+        return $this->executePersonalWrite(
+            'PUT',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId)
+                . '/notes/' . rawurlencode($noteId),
+            $personalToken,
+            ['body' => $body],
+        );
+    }
+
+    public function deleteDiscussionNote(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $noteId,
+        string $personalToken,
+    ): array {
+        return $this->executePersonalWrite(
+            'DELETE',
+            'projects/' . $projectId . '/merge_requests/' . $iid
+                . '/discussions/' . rawurlencode($discussionId)
+                . '/notes/' . rawurlencode($noteId),
+            $personalToken,
+        );
+    }
+
     /**
      * @param non-empty-string $method
      * @param null|array<string, mixed> $jsonBody

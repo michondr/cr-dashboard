@@ -215,6 +215,27 @@ final class Phase3ApiTest extends TestCase
             ): array {
                 return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
             }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                return ['status' => 204, 'body' => '', 'seconds' => 0.01];
+            }
         };
 
         $controller = $this->createReviewActionController($fakeActionClient);

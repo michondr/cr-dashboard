@@ -89,4 +89,31 @@ interface GitLabReviewActionClientInterface
         string $personalToken,
         bool $resolved,
     ): array;
+
+    /**
+     * Updates the body of an existing discussion note on a merge request.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function updateDiscussionNote(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $noteId,
+        string $personalToken,
+        string $body,
+    ): array;
+
+    /**
+     * Deletes an existing discussion note on a merge request.
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function deleteDiscussionNote(
+        int $projectId,
+        int $iid,
+        string $discussionId,
+        string $noteId,
+        string $personalToken,
+    ): array;
 }

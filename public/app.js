@@ -1,6 +1,6 @@
 import { getMode, setMode, MODE_MEAN, MODE_MEDIAN } from './toggle.js';
 import { renderMarkdown } from './markdown.js';
-import { Phase2UiController, showToast, loadPersonalPat } from './settings-ui.js';
+import { Phase2UiController, showToast, loadPersonalPat, loadVerifiedPatUser } from './settings-ui.js';
 import {
     VIEW_TABLE,
     VIEW_KANBAN,
@@ -33,7 +33,7 @@ import {
     renderTemplateDescription,
     TogglTimerManager,
 } from './toggl.js';
-import { CrViewerController } from './cr-viewer.js';
+import { CrViewerController, collectMyDiscussions } from './cr-viewer.js';
 import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
 import {
     loadHiddenUsers,
@@ -3232,6 +3232,64 @@ function openTogglLogModal(mr, action) {
 
     setTogglModalError('');
 
+    const myDiscWrap = document.getElementById('toggl-my-discussions');
+    if (myDiscWrap) {
+        if (action === 'approve' || action === 'request_changes') {
+            const discussions = crViewer ? crViewer.getDiscussions() : [];
+            const reviewer = crViewer
+                ? crViewer.getCurrentReviewerIdentity()
+                : (loadVerifiedPatUser() || (state.userId ? usersById.get(String(state.userId)) : null));
+            const sessionNotes = crViewer ? crViewer.sessionNoteIds : null;
+            const myItems = collectMyDiscussions(discussions, reviewer, sessionNotes, mr.web_url || '');
+
+            myDiscWrap.textContent = '';
+            myDiscWrap.hidden = false;
+
+            const head = el('div', 'review-my-disc-head');
+            const headStrong = el('strong');
+            headStrong.textContent = `Your discussions on this MR (${myItems.length})`;
+            head.appendChild(headStrong);
+            myDiscWrap.appendChild(head);
+
+            if (myItems.length === 0) {
+                const emptyNote = el('div', 'muted-xs review-my-disc-empty');
+                emptyNote.textContent = 'You haven\'t left any discussions on this MR yet.';
+                myDiscWrap.appendChild(emptyNote);
+            } else {
+                const listEl = el('div', 'review-my-disc-list');
+                for (const item of myItems) {
+                    const row = el('div', 'review-my-disc-item');
+                    row.dataset.discussionId = item.discussionId;
+                    row.dataset.noteId = item.noteId;
+
+                    const metaRow = el('div', 'review-my-disc-meta');
+                    const locSpan = el('span', 'review-my-disc-loc mono-xs');
+                    locSpan.textContent = item.locationLabel;
+                    const statusSpan = el('span', `disc-status-pill ${item.resolved ? 'is-resolved' : 'is-open'}`);
+                    statusSpan.textContent = item.resolved ? 'Resolved' : 'Unresolved';
+                    metaRow.append(locSpan, statusSpan);
+                    if (item.webUrl) {
+                        const link = el('a', 'review-my-disc-link mono-xs');
+                        link.textContent = `#note_${item.noteId} ↗`;
+                        link.href = item.webUrl;
+                        link.target = '_blank';
+                        link.rel = 'noopener noreferrer';
+                        metaRow.appendChild(link);
+                    }
+
+                    const bodyPreview = el('div', 'review-my-disc-body');
+                    bodyPreview.textContent = item.body;
+                    row.append(metaRow, bodyPreview);
+                    listEl.appendChild(row);
+                }
+                myDiscWrap.appendChild(listEl);
+            }
+        } else {
+            myDiscWrap.hidden = true;
+            myDiscWrap.textContent = '';
+        }
+    }
+
     const actionLabel = action === 'approve'
         ? 'Approve MR & log time'
         : action === 'request_changes'
@@ -3393,6 +3451,7 @@ document.addEventListener('DOMContentLoaded', () => {
         crViewer = new CrViewerController({
             root: crOverlay,
             getPersonalPat: () => loadPersonalPat().trim(),
+            getVerifiedPatUser: () => loadVerifiedPatUser(),
             getActiveUser: () => (state.userId ? usersById.get(String(state.userId)) : null),
             togglTimer,
             onClose: () => {

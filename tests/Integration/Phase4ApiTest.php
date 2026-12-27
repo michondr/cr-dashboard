@@ -763,6 +763,27 @@ final class Phase4ApiTest extends TestCase
             ): array {
                 return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
             }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                return ['status' => 204, 'body' => '', 'seconds' => 0.01];
+            }
         };
 
         $controller = new DiscussionController(
@@ -892,6 +913,213 @@ final class Phase4ApiTest extends TestCase
             Request::create('/api/mrs/831/file-lines?sha=' . $headSha . '&path=../secret&from=1&to=2'),
         );
         self::assertSame(400, $badPathResp->getStatusCode());
+    }
+
+    public function testDiscussionNoteUpdateAndDeleteEndpoints(): void
+    {
+        $this->seedMr(822, 10, 822, 'sha_822');
+        $secretPat = 'glpat-note-edit-secret-42';
+
+        $client = new class implements GitLabReviewActionClientInterface {
+            public string $lastToken = '';
+            public string $lastBody = '';
+            public int $nextUpdateStatus = 200;
+            public string $nextUpdateBody = '';
+            public int $nextDeleteStatus = 204;
+            public string $nextDeleteBody = '';
+
+            public function verifyPersonalUser(string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function requestChangesMergeRequest(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                string $note = '',
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequestDiscussions(
+                int $projectId,
+                int $iid,
+                null|string $personalToken = null,
+            ): array {
+                return ['status' => 200, 'body' => '[]', 'seconds' => 0.01];
+            }
+
+            public function createInlineDiscussion(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                array $payload,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function replyToDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function resolveDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                bool $resolved,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                $this->lastToken = $personalToken;
+                $this->lastBody = $body;
+
+                if ($this->nextUpdateStatus >= 200 && $this->nextUpdateStatus < 300) {
+                    return [
+                        'status' => $this->nextUpdateStatus,
+                        'body' => (string) json_encode([
+                            'id' => (int) $noteId,
+                            'body' => $body,
+                            'created_at' => '2026-12-22T10:00:00Z',
+                            'updated_at' => '2026-12-22T12:15:00Z',
+                            'author' => ['id' => 2, 'name' => 'Bob', 'username' => 'bob', 'avatar_url' => null],
+                        ]),
+                        'seconds' => 0.01,
+                    ];
+                }
+
+                return ['status' => $this->nextUpdateStatus, 'body' => $this->nextUpdateBody, 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                $this->lastToken = $personalToken;
+
+                return ['status' => $this->nextDeleteStatus, 'body' => $this->nextDeleteBody, 'seconds' => 0.01];
+            }
+        };
+
+        $controller = new DiscussionController(
+            new DbalMergeRequestRepository($this->connection),
+            $client,
+            $this->createHealthService(),
+        );
+
+        // 1. Missing PAT -> 401 on both PUT and DELETE
+        self::assertSame(401, $controller->updateNote(
+            822,
+            'd-1',
+            '101',
+            Request::create('/api/mrs/822/discussions/d-1/notes/101', 'PUT', [], [], [], [], '{"body":"edited"}'),
+        )->getStatusCode());
+        self::assertSame(401, $controller->deleteNote(
+            822,
+            'd-1',
+            '101',
+            Request::create('/api/mrs/822/discussions/d-1/notes/101', 'DELETE'),
+        )->getStatusCode());
+
+        // 2. Empty body on PUT -> 400
+        $emptyReq = Request::create(
+            '/api/mrs/822/discussions/d-1/notes/101',
+            'PUT',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => $secretPat],
+            (string) json_encode(['body' => '   ']),
+        );
+        self::assertSame(400, $controller->updateNote(822, 'd-1', '101', $emptyReq)->getStatusCode());
+
+        // 3. Successful PUT updates body & returns web_url + updated_at
+        $editReq = Request::create(
+            '/api/mrs/822/discussions/d-1/notes/101',
+            'PUT',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => $secretPat],
+            (string) json_encode(['body' => 'Refined suggestion']),
+        );
+        $editResp = $controller->updateNote(822, 'd-1', '101', $editReq);
+        self::assertSame(200, $editResp->getStatusCode());
+        self::assertSame($secretPat, $client->lastToken);
+        self::assertSame('Refined suggestion', $client->lastBody);
+        $editBody = $this->decodeJson($editResp->getContent());
+        self::assertTrue($editBody['ok']);
+        /** @var array<string, mixed> $updatedNote */
+        $updatedNote = $editBody['note'];
+        self::assertSame('101', $updatedNote['id']);
+        self::assertSame('Refined suggestion', $updatedNote['body']);
+        self::assertSame('2026-12-22T12:15:00Z', $updatedNote['updated_at']);
+        self::assertSame(
+            'https://gitlab.example.test/group/app/-/merge_requests/822#note_101',
+            $updatedNote['web_url'],
+        );
+
+        // 4. Upstream 403 on PUT surfaces real error detail with PAT redacted
+        $client->nextUpdateStatus = 403;
+        $client->nextUpdateBody = (string) json_encode([
+            'message' => '403 Forbidden for token ' . $secretPat,
+        ]);
+        $forbResp = $controller->updateNote(822, 'd-1', '101', $editReq);
+        self::assertSame(403, $forbResp->getStatusCode());
+        $forbBody = $this->decodeJson($forbResp->getContent());
+        self::assertTrue($forbBody['auth_error']);
+        self::assertIsString($forbBody['error']);
+        self::assertStringContainsString('403 Forbidden', $forbBody['error']);
+        self::assertFalse(str_contains($forbBody['error'], $secretPat));
+        self::assertStringContainsString('[REDACTED]', $forbBody['error']);
+
+        // 5. Successful DELETE returns 200 { ok: true, discussion_id, note_id }
+        $delReq = Request::create(
+            '/api/mrs/822/discussions/d-1/notes/101',
+            'DELETE',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => $secretPat],
+        );
+        $delResp = $controller->deleteNote(822, 'd-1', '101', $delReq);
+        self::assertSame(200, $delResp->getStatusCode());
+        $delBody = $this->decodeJson($delResp->getContent());
+        self::assertTrue($delBody['ok']);
+        self::assertSame('d-1', $delBody['discussion_id']);
+        self::assertSame('101', $delBody['note_id']);
+
+        // 6. Transport failure (status 0) on DELETE classifies as VPN down (503)
+        $client->nextDeleteStatus = 0;
+        $client->nextDeleteBody = 'Could not resolve host';
+        $vpnResp = $controller->deleteNote(822, 'd-1', '101', $delReq);
+        self::assertSame(503, $vpnResp->getStatusCode());
+        $vpnBody = $this->decodeJson($vpnResp->getContent());
+        self::assertTrue($vpnBody['vpn_down']);
     }
 
     protected function tearDown(): void
@@ -1037,6 +1265,35 @@ final class Phase4ApiTest extends TestCase
                 bool $resolved,
             ): array {
                 return ['status' => 200, 'body' => '{"id":"' . $discussionId . '"}', 'seconds' => 0.01];
+            }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                $resp = (string) json_encode([
+                    'id' => (int) $noteId,
+                    'body' => $body,
+                    'created_at' => '2026-12-22T10:00:00Z',
+                    'updated_at' => '2026-12-22T12:00:00Z',
+                    'author' => ['id' => 2, 'name' => 'Bob', 'username' => 'bob', 'avatar_url' => null],
+                ]);
+
+                return ['status' => 200, 'body' => $resp, 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                return ['status' => 204, 'body' => '', 'seconds' => 0.01];
             }
         };
     }

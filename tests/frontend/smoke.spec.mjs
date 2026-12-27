@@ -2915,3 +2915,101 @@ test('CR Viewer supports Prev/Next commit jump controls & shortcuts, customizabl
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR Viewer lets reviewer edit and delete own discussion notes inline and lists my discussions in Approve & Request changes modals', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+
+    // Configure & verify personal PAT (verifies as John Roe @jroe id=2, matching pre-seeded note 20101)
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // Open MR 201 in CR Viewer
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Pre-seeded discussion authored by John Roe shows Edit & Delete buttons
+    const firstNote = page.locator('.inline-note[data-note-id="20101"]');
+    await expect(firstNote).toBeVisible();
+    await expect(firstNote.locator('.note-edit-btn')).toBeVisible();
+    await expect(firstNote.locator('.note-delete-btn')).toBeVisible();
+
+    // 1. Open inline editor, press Escape -> cancels cleanly without changing text or closing CR Viewer
+    await firstNote.locator('.note-edit-btn').click();
+    const editArea = firstNote.locator('.inline-note-edit-textarea');
+    await expect(editArea).toBeVisible();
+    await editArea.fill('Temporary discarded edit');
+    await editArea.press('Escape');
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(firstNote.locator('.inline-note-body')).toContainText('Should max retries be configurable');
+
+    // 2. Edit inline and save via Ctrl+Enter -> updates body in-place!
+    await firstNote.locator('.note-edit-btn').click();
+    await firstNote.locator('.inline-note-edit-textarea').fill('Updated: make max retries configurable via RuntimeConfig.');
+    await firstNote.locator('.inline-note-edit-textarea').press('Control+Enter');
+    await expect(firstNote.locator('.inline-note-body')).toHaveText('Updated: make max retries configurable via RuntimeConfig.');
+
+    // 3. Add a second inline discussion during this session
+    const addBtn = page.locator('.cr-file-card[data-file-path="src/Service/ReviewHandler.php"] .diff-line.diff-add .diff-comment-trigger').first();
+    await addBtn.click();
+    const composerArea = page.locator('.inline-composer textarea');
+    await composerArea.fill('Session note to delete later');
+    await composerArea.press('Control+Enter');
+    await expect(page.locator('.inline-note-body', { hasText: 'Session note to delete later' })).toBeVisible();
+
+    // 4. Open Request changes modal -> shows "Your discussions on this MR (2)" with file/line, status, updated body & #note link
+    await page.locator('#btn-cr-request-changes').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    const myDiscBox = page.locator('#toggl-my-discussions');
+    await expect(myDiscBox).toBeVisible();
+    await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (2)');
+    await expect(myDiscBox.locator('.review-my-disc-item')).toHaveCount(2);
+    await expect(myDiscBox).toContainText('src/Service/ReviewHandler.php:21');
+    await expect(myDiscBox).toContainText('Unresolved');
+    await expect(myDiscBox).toContainText('Updated: make max retries configurable via RuntimeConfig.');
+    await expect(myDiscBox.locator('a[href*="#note_20101"]')).toHaveCount(1);
+    await page.locator('#btn-toggl-close').click();
+
+    // 5. Open Approve modal -> also shows the exact same 2 discussions!
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (2)');
+    await page.locator('#btn-toggl-close').click();
+
+    // 6. Delete the session discussion via compact inline confirmation -> removes single-note thread cleanly!
+    const sessionNote = page.locator('.inline-note', { hasText: 'Session note to delete later' });
+    await sessionNote.locator('.note-delete-btn').click();
+    await expect(sessionNote.locator('.inline-note-delete-confirm')).toBeVisible();
+    await sessionNote.locator('.note-delete-confirm-btn').click();
+    await expect(page.locator('.inline-note-body', { hasText: 'Session note to delete later' })).toHaveCount(0);
+
+    // Approve modal now lists only 1 discussion
+    await page.locator('#btn-cr-approve').click();
+    await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (1)');
+    await expect(myDiscBox.locator('.review-my-disc-item')).toHaveCount(1);
+    await page.locator('#btn-toggl-close').click();
+
+    // Delete the remaining discussion too -> Approve modal shows compact 0-discussions state
+    await firstNote.locator('.note-delete-btn').click();
+    await firstNote.locator('.note-delete-confirm-btn').click();
+    await expect(page.locator('.inline-disc')).toHaveCount(0);
+
+    await page.locator('#btn-cr-approve').click();
+    await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (0)');
+    await expect(myDiscBox).toContainText('You haven\'t left any discussions on this MR yet.');
+    await page.locator('#btn-toggl-close').click();
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});

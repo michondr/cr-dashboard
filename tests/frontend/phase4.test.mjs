@@ -54,6 +54,8 @@ import {
     computeRelativeCheckpointOffset,
     computeRestoredScrollTop,
     buildFileDisplaySegments,
+    isOwnDiscussionNote,
+    collectMyDiscussions,
 } from '../../public/cr-viewer.js';
 import {
     CR_SHORTCUT_ACTIONS,
@@ -747,4 +749,45 @@ test('shortcuts module normalizes, persists, matches, detects conflicts, and com
     assert.equal(computeSmoothScrollStep(100, 16, -1), -computeSmoothScrollStep(100, 16, 1));
     assert.equal(computeSmoothScrollStep(100, 500, 1), computeSmoothScrollStep(100, 50, 1));
     assert.equal(computeSmoothScrollStep(100, 16, 0), 0);
+});
+
+test('isOwnDiscussionNote and collectMyDiscussions filter reviewer notes by identity and session IDs', () => {
+    const me = { id: 2, name: 'John Roe', username: 'jroe' };
+    const sessionIds = new Set(['999']);
+
+    assert.equal(isOwnDiscussionNote({ id: '101', author: { id: 2, username: 'jroe' } }, me, sessionIds), true);
+    assert.equal(isOwnDiscussionNote({ id: '102', author: { id: 99, username: 'JROE' } }, me, sessionIds), true);
+    assert.equal(isOwnDiscussionNote({ id: '103', author: { id: 1, username: 'jdoe' } }, me, sessionIds), false);
+    assert.equal(isOwnDiscussionNote({ id: '999', author: { id: 0, username: '' } }, null, sessionIds), true);
+
+    const discussions = [
+        {
+            id: 'd1',
+            file_path: 'src/Foo.php',
+            new_line: 42,
+            resolved: false,
+            notes: [
+                { id: '101', body: 'My inline note', author: { id: 2, username: 'jroe' } },
+                { id: '102', body: 'Author reply', author: { id: 1, username: 'jdoe' } },
+            ],
+        },
+        {
+            id: 'd2',
+            file_path: null,
+            new_line: null,
+            resolved: true,
+            notes: [
+                { id: '999', body: 'General summary note', author: { id: 0, username: '' } },
+            ],
+        },
+    ];
+
+    const mine = collectMyDiscussions(discussions, me, sessionIds, 'https://gitlab.example.test/g/a/-/merge_requests/10');
+    assert.equal(mine.length, 2);
+    assert.equal(mine[0].locationLabel, 'src/Foo.php:42');
+    assert.equal(mine[0].resolved, false);
+    assert.equal(mine[0].webUrl, 'https://gitlab.example.test/g/a/-/merge_requests/10#note_101');
+    assert.equal(mine[1].locationLabel, 'General comment');
+    assert.equal(mine[1].resolved, true);
+    assert.equal(mine[1].webUrl, 'https://gitlab.example.test/g/a/-/merge_requests/10#note_999');
 });

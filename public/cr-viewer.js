@@ -140,6 +140,68 @@ const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="no
 const COMMIT_CHEVRON_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.8 6 4.2 9.5"/></svg>';
 
 /**
+ * Determines whether a discussion note was authored by the current reviewer
+ * (matching session-created note IDs, verified PAT / active username, or numeric user ID).
+ */
+export function isOwnDiscussionNote(note, currentUser = null, sessionNoteIds = null) {
+    if (!note || typeof note !== 'object') return false;
+    const noteId = note.id != null ? String(note.id) : '';
+    if (noteId && sessionNoteIds && typeof sessionNoteIds.has === 'function' && sessionNoteIds.has(noteId)) {
+        return true;
+    }
+    if (!currentUser || typeof currentUser !== 'object') return false;
+    const author = note.author && typeof note.author === 'object' ? note.author : {};
+    const curUser = typeof currentUser.username === 'string' ? currentUser.username.trim().toLowerCase() : '';
+    const authUser = typeof author.username === 'string' ? author.username.trim().toLowerCase() : '';
+    if (curUser && authUser && curUser === authUser) {
+        return true;
+    }
+    const curId = Number(currentUser.id) || 0;
+    const authId = Number(author.id) || 0;
+    if (curId > 0 && authId > 0 && curId === authId) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Collects all discussion notes authored by the current reviewer for the
+ * Approve / Request changes modal summary list.
+ */
+export function collectMyDiscussions(discussions, currentUser = null, sessionNoteIds = null, mrWebUrl = '') {
+    if (!Array.isArray(discussions) || discussions.length === 0) return [];
+    const items = [];
+    for (const disc of discussions) {
+        if (!disc || !Array.isArray(disc.notes)) continue;
+        const filePath = typeof disc.file_path === 'string' && disc.file_path.trim() !== ''
+            ? disc.file_path.trim()
+            : null;
+        const lineNo = disc.new_line ?? disc.old_line ?? disc.line_no ?? null;
+        const locationLabel = filePath
+            ? `${filePath}${lineNo != null ? `:${lineNo}` : ''}`
+            : 'General comment';
+        const resolved = Boolean(disc.resolved);
+
+        for (const note of disc.notes) {
+            if (!isOwnDiscussionNote(note, currentUser, sessionNoteIds)) continue;
+            items.push({
+                discussionId: String(disc.id || ''),
+                noteId: String(note.id || ''),
+                filePath,
+                lineNo,
+                locationLabel,
+                resolved,
+                body: String(note.body || ''),
+                webUrl: resolveNoteWebUrl(note, mrWebUrl),
+                createdAt: String(note.created_at || ''),
+                updatedAt: String(note.updated_at || ''),
+            });
+        }
+    }
+    return items;
+}
+
+/**
  * Computes the file-relative checkpoint offset (px from the top of the file card
  * down to the top reading line right beneath the sticky commit bar).
  */
@@ -534,6 +596,14 @@ export class CrViewerController {
         this.openComposerKey = null;
         this.composerDrafts = new Map();
         this.collapsedDiscussions = new Set();
+        this.sessionNoteIds = new Set();
+        this.editingNoteKey = null;
+        this.editingNoteFileKey = null;
+        this.editingNoteDraft = '';
+        this.editingNoteError = '';
+        this.confirmDeleteNoteKey = null;
+        this.confirmDeleteFileKey = null;
+        this.deletingNoteError = '';
         this.showVimHelp = false;
         this.shortcuts = loadShortcuts();
         this.heldScrollKeys = new Map();
@@ -560,6 +630,19 @@ export class CrViewerController {
 
     isOpen() {
         return this.mr !== null;
+    }
+
+    getDiscussions() {
+        return Array.isArray(this.discussions) ? this.discussions : [];
+    }
+
+    getCurrentReviewerIdentity() {
+        const verified = this.deps.getVerifiedPatUser ? this.deps.getVerifiedPatUser() : null;
+        if (verified && (verified.username || verified.id)) {
+            return verified;
+        }
+        const active = this.deps.getActiveUser ? this.deps.getActiveUser() : null;
+        return active && (active.username || active.id) ? active : null;
     }
 
     refreshPrefs() {
@@ -614,6 +697,14 @@ export class CrViewerController {
         this.composerDrafts = new Map();
         this.showVimHelp = false;
         this.collapsedDiscussions = new Set();
+        this.sessionNoteIds = new Set();
+        this.editingNoteKey = null;
+        this.editingNoteFileKey = null;
+        this.editingNoteDraft = '';
+        this.editingNoteError = '';
+        this.confirmDeleteNoteKey = null;
+        this.confirmDeleteFileKey = null;
+        this.deletingNoteError = '';
         this.mrDescription = typeof mr.description === 'string' ? mr.description : '';
         this.descriptionCollapsed = false;
         this.expandedCommitShas = new Set();
@@ -2210,6 +2301,8 @@ export class CrViewerController {
     }
 
     pinnedFileKey() {
+        if (this.editingNoteFileKey) return this.editingNoteFileKey;
+        if (this.confirmDeleteFileKey) return this.confirmDeleteFileKey;
         if (!this.openComposerKey) return null;
         const parts = this.openComposerKey.split('::');
         return parts.length >= 2 ? `${parts[0]}::${parts[1]}` : null;
@@ -2552,7 +2645,7 @@ export class CrViewerController {
             const addCommentBtn = el('button', 'diff-comment-trigger', '+');
             addCommentBtn.type = 'button';
             addCommentBtn.title = `Add inline comment on line ${lineNo}`;
-            const composerKey = `${commitSha}::${file.path}::${lineNo}`;
+            const composerKey = `${commitSha}::${file.path}::${newNo != null ? `new:${newNo}` : `old:${oldNo}`}`;
             addCommentBtn.addEventListener('click', () => {
                 this.openComposerKey = this.openComposerKey === composerKey ? null : composerKey;
                 this.rehydrateSingleItem(fileKey);
@@ -2754,56 +2847,281 @@ export class CrViewerController {
         if (!collapsed) {
             const notesWrap = el('div', 'inline-disc-notes');
             const mrWebUrl = (this.mr && this.mr.web_url) || '';
+            const currentUser = this.getCurrentReviewerIdentity();
             for (const note of disc.notes || []) {
                 const authorName = (note.author && note.author.name) || 'Reviewer';
                 const initials = authorName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase() || '?';
-                const item = el('div', 'inline-note');
+                const noteKey = `${disc.id}::${note.id}`;
+                const isOwn = isOwnDiscussionNote(note, currentUser, this.sessionNoteIds);
+                const canMutate = isOwn && note.id != null && /^\d+$/.test(String(note.id));
+                const isEditing = this.editingNoteKey === noteKey;
+                const isConfirmingDelete = this.confirmDeleteNoteKey === noteKey;
+
+                const item = el('div', `inline-note${isEditing ? ' is-editing' : ''}`);
+                item.dataset.noteId = String(note.id || '');
                 const meta = el('div', 'inline-note-meta');
                 const av = el('span', 'avatar-mini', initials);
                 av.style.background = 'var(--accent)';
                 const ts = (note.created_at || '').slice(0, 16).replace('T', ' ');
                 meta.append(av, el('strong', '', authorName), el('span', 'muted-sm', ts));
+                if (note.updated_at && note.created_at && note.updated_at !== note.created_at) {
+                    meta.appendChild(el('span', 'muted-xs note-edited-tag', '(edited)'));
+                }
 
                 const noteUrl = resolveNoteWebUrl(note, mrWebUrl);
-                if (noteUrl) {
+                if (noteUrl || canMutate) {
                     const noteActions = el('div', 'inline-note-actions');
 
-                    const openLink = el('a', 'note-action-btn note-open-gitlab');
-                    openLink.href = noteUrl;
-                    openLink.target = '_blank';
-                    openLink.rel = 'noopener noreferrer';
-                    openLink.title = 'Open note in GitLab';
-                    openLink.setAttribute('aria-label', 'Open note in GitLab');
-                    openLink.innerHTML = NOTE_EXTERNAL_SVG;
+                    if (canMutate) {
+                        const editBtn = el('button', 'note-action-btn note-edit-btn', 'Edit');
+                        editBtn.type = 'button';
+                        editBtn.title = 'Edit note';
+                        editBtn.setAttribute('aria-label', 'Edit note');
+                        editBtn.addEventListener('click', () => {
+                            this.confirmDeleteNoteKey = null;
+                            this.confirmDeleteFileKey = null;
+                            this.deletingNoteError = '';
+                            this.editingNoteKey = noteKey;
+                            this.editingNoteFileKey = fileKey;
+                            this.editingNoteDraft = note.body || '';
+                            this.editingNoteError = '';
+                            this.rehydrateSingleItem(fileKey);
+                        });
 
-                    const copyBtn = el('button', 'note-action-btn note-copy-link');
-                    copyBtn.type = 'button';
-                    copyBtn.title = 'Copy GitLab link';
-                    copyBtn.setAttribute('aria-label', 'Copy GitLab link');
-                    copyBtn.dataset.noteUrl = noteUrl;
-                    copyBtn.innerHTML = NOTE_COPY_SVG;
-                    let resetTimer = null;
-                    copyBtn.addEventListener('click', async () => {
-                        const ok = await copyTextToClipboard(noteUrl);
-                        if (ok) {
-                            copyBtn.classList.add('is-copied');
-                            copyBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
-                            clearTimeout(resetTimer);
-                            resetTimer = setTimeout(() => {
-                                copyBtn.classList.remove('is-copied');
-                                copyBtn.innerHTML = NOTE_COPY_SVG;
-                            }, 1500);
-                        } else {
-                            this.deps.onToast('Could not copy link to clipboard.', 'warn');
-                        }
-                    });
+                        const delBtn = el('button', 'note-action-btn note-delete-btn', 'Delete');
+                        delBtn.type = 'button';
+                        delBtn.title = 'Delete note';
+                        delBtn.setAttribute('aria-label', 'Delete note');
+                        delBtn.addEventListener('click', () => {
+                            this.editingNoteKey = null;
+                            this.editingNoteFileKey = null;
+                            this.editingNoteError = '';
+                            this.confirmDeleteNoteKey = isConfirmingDelete ? null : noteKey;
+                            this.confirmDeleteFileKey = isConfirmingDelete ? null : fileKey;
+                            this.deletingNoteError = '';
+                            this.rehydrateSingleItem(fileKey);
+                        });
 
-                    noteActions.append(openLink, copyBtn);
+                        noteActions.append(editBtn, delBtn);
+                    }
+
+                    if (noteUrl) {
+                        const openLink = el('a', 'note-action-btn note-open-gitlab');
+                        openLink.href = noteUrl;
+                        openLink.target = '_blank';
+                        openLink.rel = 'noopener noreferrer';
+                        openLink.title = 'Open note in GitLab';
+                        openLink.setAttribute('aria-label', 'Open note in GitLab');
+                        openLink.innerHTML = NOTE_EXTERNAL_SVG;
+
+                        const copyBtn = el('button', 'note-action-btn note-copy-link');
+                        copyBtn.type = 'button';
+                        copyBtn.title = 'Copy GitLab link';
+                        copyBtn.setAttribute('aria-label', 'Copy GitLab link');
+                        copyBtn.dataset.noteUrl = noteUrl;
+                        copyBtn.innerHTML = NOTE_COPY_SVG;
+                        let resetTimer = null;
+                        copyBtn.addEventListener('click', async () => {
+                            const ok = await copyTextToClipboard(noteUrl);
+                            if (ok) {
+                                copyBtn.classList.add('is-copied');
+                                copyBtn.innerHTML = `${NOTE_CHECK_SVG}<span class="note-copied-label">Copied</span>`;
+                                clearTimeout(resetTimer);
+                                resetTimer = setTimeout(() => {
+                                    copyBtn.classList.remove('is-copied');
+                                    copyBtn.innerHTML = NOTE_COPY_SVG;
+                                }, 1500);
+                            } else {
+                                this.deps.onToast('Could not copy link to clipboard.', 'warn');
+                            }
+                        });
+
+                        noteActions.append(openLink, copyBtn);
+                    }
+
                     meta.appendChild(noteActions);
                 }
 
-                const body = el('div', 'inline-note-body', note.body || '');
-                item.append(meta, body);
+                item.appendChild(meta);
+
+                if (isEditing) {
+                    const editForm = el('form', 'inline-note-edit-form');
+                    const editArea = document.createElement('textarea');
+                    editArea.className = 'text-area inline-note-edit-textarea';
+                    editArea.rows = 3;
+                    editArea.value = this.editingNoteDraft;
+                    editArea.addEventListener('input', () => {
+                        this.editingNoteDraft = editArea.value;
+                    });
+                    const cancelEdit = () => {
+                        this.editingNoteKey = null;
+                        this.editingNoteFileKey = null;
+                        this.editingNoteDraft = '';
+                        this.editingNoteError = '';
+                        this.rehydrateSingleItem(fileKey);
+                    };
+                    editArea.addEventListener('keydown', (e) => {
+                        if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            cancelEdit();
+                        } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                            e.preventDefault();
+                            if (!saveBtn.disabled) {
+                                editForm.requestSubmit();
+                            }
+                        }
+                    });
+                    editForm.appendChild(editArea);
+
+                    if (this.editingNoteError) {
+                        const errEl = el('div', 'inline-note-error', this.editingNoteError);
+                        errEl.setAttribute('role', 'alert');
+                        editForm.appendChild(errEl);
+                    }
+
+                    const editActions = el('div', 'inline-note-edit-actions');
+                    editActions.appendChild(el('span', 'inline-composer-hint muted-xs', 'Ctrl+Enter to save · Esc to cancel'));
+                    const cancelBtn = el('button', 'btn btn-ghost btn-xs note-edit-cancel', 'Cancel');
+                    cancelBtn.type = 'button';
+                    cancelBtn.addEventListener('click', cancelEdit);
+                    const saveBtn = el('button', 'btn btn-primary btn-xs note-edit-save', 'Save');
+                    saveBtn.type = 'submit';
+                    editActions.append(cancelBtn, saveBtn);
+                    editForm.appendChild(editActions);
+
+                    editForm.addEventListener('submit', async (e) => {
+                        e.preventDefault();
+                        const nextText = editArea.value.trim();
+                        if (!nextText) {
+                            this.editingNoteError = 'Note body cannot be empty.';
+                            this.rehydrateSingleItem(fileKey);
+                            return;
+                        }
+                        const pat = this.deps.getPersonalPat();
+                        if (!pat) {
+                            this.editingNoteError = 'Personal GitLab PAT required to edit notes.';
+                            this.rehydrateSingleItem(fileKey);
+                            if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+                            return;
+                        }
+                        saveBtn.disabled = true;
+                        try {
+                            triggerApiShot('gitlab');
+                            const resp = await fetch(
+                                `/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}/notes/${encodeURIComponent(String(note.id))}`,
+                                {
+                                    method: 'PUT',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'X-GitLab-Token': pat,
+                                    },
+                                    body: JSON.stringify({ body: nextText }),
+                                },
+                            );
+                            const respBody = await resp.json().catch(() => ({}));
+                            if (respBody.vpn_down && this.deps.onVpnDown) {
+                                this.deps.onVpnDown(respBody.error || 'GitLab unreachable.');
+                                return;
+                            }
+                            if (!resp.ok || !respBody.ok) {
+                                this.editingNoteError = respBody.error || `Failed to update note (HTTP ${resp.status}).`;
+                                this.rehydrateSingleItem(fileKey);
+                                return;
+                            }
+                            note.body = (respBody.note && typeof respBody.note.body === 'string') ? respBody.note.body : nextText;
+                            if (respBody.note && respBody.note.updated_at) {
+                                note.updated_at = respBody.note.updated_at;
+                            }
+                            if (respBody.note && respBody.note.web_url) {
+                                note.web_url = respBody.note.web_url;
+                            }
+                            this.editingNoteKey = null;
+                            this.editingNoteFileKey = null;
+                            this.editingNoteDraft = '';
+                            this.editingNoteError = '';
+                            this.deps.onToast('Discussion note updated', 'ok');
+                            this.rehydrateSingleItem(fileKey);
+                        } finally {
+                            saveBtn.disabled = false;
+                        }
+                    });
+
+                    item.appendChild(editForm);
+                    requestAnimationFrame(() => {
+                        editArea.focus();
+                        editArea.setSelectionRange(editArea.value.length, editArea.value.length);
+                    });
+                } else {
+                    const body = el('div', 'inline-note-body', note.body || '');
+                    item.appendChild(body);
+                }
+
+                if (isConfirmingDelete) {
+                    const confirmBar = el('div', 'inline-note-delete-confirm');
+                    confirmBar.appendChild(el('span', 'inline-note-delete-label', 'Delete this note?'));
+                    const confirmBtn = el('button', 'btn btn-danger-outline btn-xs note-delete-confirm-btn', 'Confirm');
+                    confirmBtn.type = 'button';
+                    const cancelDelBtn = el('button', 'btn btn-ghost btn-xs note-delete-cancel-btn', 'Cancel');
+                    cancelDelBtn.type = 'button';
+                    cancelDelBtn.addEventListener('click', () => {
+                        this.confirmDeleteNoteKey = null;
+                        this.confirmDeleteFileKey = null;
+                        this.deletingNoteError = '';
+                        this.rehydrateSingleItem(fileKey);
+                    });
+                    confirmBtn.addEventListener('click', async () => {
+                        const pat = this.deps.getPersonalPat();
+                        if (!pat) {
+                            this.deletingNoteError = 'Personal GitLab PAT required to delete notes.';
+                            this.rehydrateSingleItem(fileKey);
+                            if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+                            return;
+                        }
+                        confirmBtn.disabled = true;
+                        try {
+                            triggerApiShot('gitlab');
+                            const resp = await fetch(
+                                `/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(disc.id))}/notes/${encodeURIComponent(String(note.id))}`,
+                                {
+                                    method: 'DELETE',
+                                    headers: { 'X-GitLab-Token': pat },
+                                },
+                            );
+                            const respBody = await resp.json().catch(() => ({}));
+                            if (respBody.vpn_down && this.deps.onVpnDown) {
+                                this.deps.onVpnDown(respBody.error || 'GitLab unreachable.');
+                                return;
+                            }
+                            if (!resp.ok || !respBody.ok) {
+                                this.deletingNoteError = respBody.error || `Failed to delete note (HTTP ${resp.status}).`;
+                                this.rehydrateSingleItem(fileKey);
+                                return;
+                            }
+                            disc.notes = (disc.notes || []).filter((n) => String(n.id) !== String(note.id));
+                            if (disc.notes.length === 0) {
+                                this.discussions = this.discussions.filter((d) => String(d.id) !== String(disc.id));
+                            }
+                            this.sessionNoteIds.delete(String(note.id));
+                            this.confirmDeleteNoteKey = null;
+                            this.confirmDeleteFileKey = null;
+                            this.deletingNoteError = '';
+                            this.deps.onToast('Discussion note deleted', 'info');
+                            this.rehydrateSingleItem(fileKey);
+                            this.scheduleMinimapDraw();
+                        } finally {
+                            confirmBtn.disabled = false;
+                        }
+                    });
+                    confirmBar.append(confirmBtn, cancelDelBtn);
+                    if (this.deletingNoteError) {
+                        const errEl = el('div', 'inline-note-error', this.deletingNoteError);
+                        errEl.setAttribute('role', 'alert');
+                        confirmBar.appendChild(errEl);
+                    }
+                    item.appendChild(confirmBar);
+                }
+
                 notesWrap.appendChild(item);
             }
 
@@ -2858,12 +3176,16 @@ export class CrViewerController {
                         return;
                     }
                     disc.notes = disc.notes || [];
-                    disc.notes.push(body.note || {
+                    const createdNote = body.note || {
                         id: `n-${Date.now()}`,
                         body: text,
                         created_at: new Date().toISOString(),
-                        author: this.deps.getActiveUser() || { id: 0, name: 'You' },
-                    });
+                        author: this.getCurrentReviewerIdentity() || { id: 0, name: 'You' },
+                    };
+                    if (createdNote.id != null) {
+                        this.sessionNoteIds.add(String(createdNote.id));
+                    }
+                    disc.notes.push(createdNote);
                     this.deps.onToast('Reply posted to inline discussion', 'ok');
                     this.rehydrateSingleItem(fileKey);
                 } finally {
@@ -2955,6 +3277,11 @@ export class CrViewerController {
                     return;
                 }
                 if (body.discussion) {
+                    for (const n of body.discussion.notes || []) {
+                        if (n && n.id != null) {
+                            this.sessionNoteIds.add(String(n.id));
+                        }
+                    }
                     this.discussions.push(body.discussion);
                 }
                 this.composerDrafts.delete(composerKey);

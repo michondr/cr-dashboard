@@ -27,10 +27,12 @@ use function trim;
 
 /**
  * Phase 4 Inline GitLab Discussions endpoints:
- *  - GET   /api/mrs/{id}/discussions
- *  - POST  /api/mrs/{id}/discussions                         (personal PAT)
- *  - POST  /api/mrs/{id}/discussions/{discussionId}/notes    (personal PAT)
- *  - PATCH /api/mrs/{id}/discussions/{discussionId}          (personal PAT)
+ *  - GET    /api/mrs/{id}/discussions
+ *  - POST   /api/mrs/{id}/discussions                                   (personal PAT)
+ *  - POST   /api/mrs/{id}/discussions/{discussionId}/notes              (personal PAT)
+ *  - PUT    /api/mrs/{id}/discussions/{discussionId}/notes/{noteId}     (personal PAT)
+ *  - DELETE /api/mrs/{id}/discussions/{discussionId}/notes/{noteId}     (personal PAT)
+ *  - PATCH  /api/mrs/{id}/discussions/{discussionId}                    (personal PAT)
  */
 final class DiscussionController
 {
@@ -281,6 +283,99 @@ final class DiscussionController
         ]);
     }
 
+    #[Route(
+        '/api/mrs/{id}/discussions/{discussionId}/notes/{noteId}',
+        name: 'api_mr_discussion_note_update',
+        methods: ['PUT'],
+        requirements: ['id' => '\d+', 'discussionId' => '[A-Za-z0-9_-]+', 'noteId' => '\d+'],
+    )]
+    public function updateNote(int $id, string $discussionId, string $noteId, Request $request): JsonResponse
+    {
+        $pat = trim((string) $request->headers->get('X-GitLab-Token', ''));
+        if ($pat === '') {
+            return $this->missingPatResponse();
+        }
+
+        $mr = $this->mergeRequests->findById($id);
+        if ($mr === null) {
+            return new JsonResponse(['ok' => false, 'error' => 'Merge request not found.'], 404);
+        }
+
+        $input = $this->decodeJson($request);
+        if ($input === null) {
+            return new JsonResponse(['ok' => false, 'error' => 'Invalid JSON payload.'], 400);
+        }
+
+        $body = is_string($input['body'] ?? null) ? trim($input['body']) : '';
+        if ($body === '') {
+            return new JsonResponse(['ok' => false, 'error' => 'Note body is required.'], 400);
+        }
+
+        $now = time();
+        $probe = $this->reviewClient->updateDiscussionNote(
+            (int) $mr['project_id'],
+            (int) $mr['iid'],
+            $discussionId,
+            $noteId,
+            $pat,
+            $body,
+        );
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to update discussion note.', $pat);
+        if ($error !== null) {
+            return $error;
+        }
+        $this->healthService->reportSuccess($now);
+
+        $mrWebUrl = is_string($mr['web_url'] ?? null) ? trim($mr['web_url']) : '';
+        $decoded = json_decode($probe['body'], true);
+        $note = is_array($decoded) ? $this->normalizeNote($decoded, $mrWebUrl) : null;
+
+        return new JsonResponse([
+            'ok' => true,
+            'discussion_id' => $discussionId,
+            'note' => $note,
+        ]);
+    }
+
+    #[Route(
+        '/api/mrs/{id}/discussions/{discussionId}/notes/{noteId}',
+        name: 'api_mr_discussion_note_delete',
+        methods: ['DELETE'],
+        requirements: ['id' => '\d+', 'discussionId' => '[A-Za-z0-9_-]+', 'noteId' => '\d+'],
+    )]
+    public function deleteNote(int $id, string $discussionId, string $noteId, Request $request): JsonResponse
+    {
+        $pat = trim((string) $request->headers->get('X-GitLab-Token', ''));
+        if ($pat === '') {
+            return $this->missingPatResponse();
+        }
+
+        $mr = $this->mergeRequests->findById($id);
+        if ($mr === null) {
+            return new JsonResponse(['ok' => false, 'error' => 'Merge request not found.'], 404);
+        }
+
+        $now = time();
+        $probe = $this->reviewClient->deleteDiscussionNote(
+            (int) $mr['project_id'],
+            (int) $mr['iid'],
+            $discussionId,
+            $noteId,
+            $pat,
+        );
+        $error = $this->errorResponseForProbe($probe, $now, 'Failed to delete discussion note.', $pat);
+        if ($error !== null) {
+            return $error;
+        }
+        $this->healthService->reportSuccess($now);
+
+        return new JsonResponse([
+            'ok' => true,
+            'discussion_id' => $discussionId,
+            'note_id' => $noteId,
+        ]);
+    }
+
     /**
      * @param array<array-key, mixed> $raw
      *
@@ -373,6 +468,7 @@ final class DiscussionController
             'web_url' => $webUrl,
             'body' => is_string($note['body'] ?? null) ? $note['body'] : '',
             'created_at' => is_string($note['created_at'] ?? null) ? $note['created_at'] : '',
+            'updated_at' => is_string($note['updated_at'] ?? null) ? $note['updated_at'] : '',
             'author' => [
                 'id' => is_numeric($author['id'] ?? null) ? (int) $author['id'] : 0,
                 'name' => is_string($author['name'] ?? null) ? $author['name'] : 'Reviewer',

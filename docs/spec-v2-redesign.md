@@ -285,8 +285,9 @@ Clicking any MR opens a full-workspace CR Viewer (overlay or dedicated route wit
 - **Interactive capabilities (using user's personal GitLab PAT):**
   - Click `+` gutter button on any diff line to compose and submit a new inline discussion (`POST /projects/:id/merge_requests/:iid/discussions`).
   - Reply to an existing thread (`POST .../discussions/:discussion_id/notes`).
+  - Edit or delete notes authored by the current reviewer (`PUT` / `DELETE /api/mrs/{id}/discussions/{discussionId}/notes/{noteId}` → GitLab `.../discussions/:discussion_id/notes/:note_id`) with inline Darcula editor (`Ctrl+Enter` save / `Escape` cancel), compact inline delete confirmation (`Confirm` / `Cancel`, removing the thread cleanly if its last note is deleted), and automatic updates across virtualization and review modals.
   - Resolve / unresolve thread (`PUT .../discussions/:discussion_id`).
-  - Top-level **Approve** (`POST .../approve`) and **Request changes** (`PUT .../merge_requests/:iid` / GitLab reviewer state + optional summary note).
+  - Top-level **Approve** (`POST .../approve`) and **Request changes** (`PUT .../merge_requests/:iid` / GitLab reviewer state + optional summary note), whose confirmation dialog includes a compact scrollable **"Your discussions on this MR (N)"** summary listing each authored discussion's file/line location, resolved/unresolved status, text preview, and `#note_<id>` GitLab link.
   - Backend proxies these requests to GitLab using the request's `X-GitLab-Token` header and never persists the PAT.
 
 ### 6.4 Line-Level Coverage Overlay (Cobertura XML)
