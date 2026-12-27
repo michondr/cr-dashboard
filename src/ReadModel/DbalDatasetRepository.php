@@ -45,7 +45,10 @@ final class DbalDatasetRepository implements DatasetRepository
 
     public function projectInfos(): array
     {
-        $rows = DbRows::list($this->connection, 'SELECT id, path_with_namespace, name, avatar_url FROM projects');
+        $rows = DbRows::list(
+            $this->connection,
+            'SELECT id, path_with_namespace, name, avatar_url, default_branch FROM projects',
+        );
         $infos = [];
         foreach ($rows as $row) {
             $infos[(int) $row['id']] = [
@@ -53,6 +56,7 @@ final class DbalDatasetRepository implements DatasetRepository
                 'path_with_namespace' => (string) $row['path_with_namespace'],
                 'name' => (string) $row['name'],
                 'avatar_url' => $row['avatar_url'] === null ? null : (string) $row['avatar_url'],
+                'default_branch' => ($row['default_branch'] ?? null) === null ? null : (string) $row['default_branch'],
             ];
         }
 

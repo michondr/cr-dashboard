@@ -13,6 +13,7 @@
 
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
+import { createTargetMrPill } from './stacked.js';
 import { highlightHunkLines } from './syntax.js';
 import { renderMarkdown } from './markdown.js';
 import {
@@ -821,12 +822,12 @@ export class CrViewerController {
 
     // --- Backend Data Loading (Manifest-First + Lazy Per-File Chunk Queue) ---
 
-    diffCacheKey(mrId, headSha, mode) {
-        return `mr:${mrId}:${headSha || 'latest'}:${mode}:manifest-v3`;
+    diffCacheKey(mrId, headSha, mode, targetBranch = '') {
+        return `mr:${mrId}:${headSha || 'latest'}:${targetBranch || 'master'}:${mode}:manifest-v4`;
     }
 
     async loadDiffManifestAndStream(mr, token) {
-        const cacheKey = this.diffCacheKey(mr.id, mr.head_sha, this.diffMode);
+        const cacheKey = this.diffCacheKey(mr.id, mr.head_sha, this.diffMode, mr.target_branch);
         const cached = await this.cache.get(cacheKey);
         if (token !== this.diffToken) return;
 
@@ -835,6 +836,7 @@ export class CrViewerController {
             if (typeof cached.manifest.description === 'string') {
                 this.mrDescription = cached.manifest.description;
             }
+            this.syncMrTargetMetaFromManifest(cached.manifest);
             this.fileDiffCache = new Map(Object.entries(cached.filesByKey));
             const totalFiles = Math.max(0, Number(this.manifest.total_files) || this.fileDiffCache.size);
             this.diffState = {
@@ -902,11 +904,17 @@ export class CrViewerController {
             head_sha: body.head_sha || mr.head_sha || '',
             base_sha: body.base_sha ?? null,
             target_branch: body.target_branch || mr.target_branch || 'master',
+            source_branch: body.source_branch ?? mr.source_branch ?? null,
+            is_non_default_target: typeof body.is_non_default_target === 'boolean'
+                ? body.is_non_default_target
+                : Boolean(mr.is_non_default_target),
+            target_mr: body.target_mr ?? mr.target_mr ?? null,
             description: this.mrDescription,
             total_files: Math.max(0, Number(body.total_files ?? body.total_blocks) || 0),
             commits: Array.isArray(body.commits) ? body.commits : [],
             files: Array.isArray(body.files) ? body.files : [],
         };
+        this.syncMrTargetMetaFromManifest(this.manifest);
 
         this.fileDiffCache = new Map();
         if (body.initial_files && typeof body.initial_files === 'object') {
@@ -946,12 +954,57 @@ export class CrViewerController {
 
     async persistCompleteDiffCache() {
         if (!this.mr || !this.manifest) return;
-        const cacheKey = this.diffCacheKey(this.mr.id, this.manifest.head_sha || this.mr.head_sha, this.diffMode);
+        const cacheKey = this.diffCacheKey(
+            this.mr.id,
+            this.manifest.head_sha || this.mr.head_sha,
+            this.diffMode,
+            this.manifest.target_branch || this.mr.target_branch,
+        );
         await this.cache.set(cacheKey, {
             manifest: this.manifest,
             filesByKey: Object.fromEntries(this.fileDiffCache),
             complete: true,
         });
+    }
+
+    syncMrTargetMetaFromManifest(manifest) {
+        if (!this.mr || !manifest) return;
+        if (typeof manifest.target_branch === 'string' && manifest.target_branch) {
+            this.mr = { ...this.mr, target_branch: manifest.target_branch };
+        }
+        if (typeof manifest.source_branch === 'string' && manifest.source_branch) {
+            this.mr = { ...this.mr, source_branch: manifest.source_branch };
+        }
+        if (typeof manifest.is_non_default_target === 'boolean') {
+            this.mr = { ...this.mr, is_non_default_target: manifest.is_non_default_target };
+        }
+        if (manifest.target_mr !== undefined) {
+            this.mr = { ...this.mr, target_mr: manifest.target_mr };
+        }
+        this.renderTargetBranchPill();
+    }
+
+    renderTargetBranchPill() {
+        const slot = this.root.querySelector('#cr-target-branch-slot');
+        if (!slot || !this.mr) return;
+        slot.textContent = '';
+        const pill = createTargetMrPill(this.mr, {
+            compact: false,
+            enableHoverHighlight: false,
+            onOpenTargetMr: (targetMr) => {
+                if (this.deps.onOpenTargetMr) {
+                    this.deps.onOpenTargetMr(targetMr);
+                } else if (targetMr.web_url) {
+                    window.open(targetMr.web_url, '_blank', 'noopener,noreferrer');
+                }
+            },
+        });
+        if (pill) {
+            slot.hidden = false;
+            slot.append(el('span', 'sep-dot', '·'), pill);
+        } else {
+            slot.hidden = true;
+        }
     }
 
     async pumpFetchQueue(token) {
@@ -1678,6 +1731,10 @@ export class CrViewerController {
         if (headerCiPill) {
             subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
         }
+        const targetSlot = el('span', 'cr-target-branch-slot');
+        targetSlot.id = 'cr-target-branch-slot';
+        targetSlot.hidden = true;
+        subLine.append(targetSlot);
         subLine.append(el('span', 'sep-dot', '·'), cpPill);
         meta.append(topLine, subLine);
         left.append(backBtn, meta);
@@ -1937,6 +1994,7 @@ export class CrViewerController {
         this.updateCachePill();
         this.updateCheckpointStatusBadge(false);
         this.updateCheckpointJumpButton();
+        this.renderTargetBranchPill();
         this.updateTimerDisplay();
     }
 

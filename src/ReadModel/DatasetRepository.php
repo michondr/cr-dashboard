@@ -16,7 +16,13 @@ interface DatasetRepository
     public function load(): Dataset;
 
     /**
-     * @return array<int, array{id: int, path_with_namespace: string, name: string, avatar_url: string|null}>
+     * @return array<int, array{
+     *   id: int,
+     *   path_with_namespace: string,
+     *   name: string,
+     *   avatar_url: string|null,
+     *   default_branch: string|null
+     * }>
      */
     public function projectInfos(): array;
 }

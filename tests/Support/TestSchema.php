@@ -15,6 +15,7 @@ use DoctrineMigrations\Version20261222000002;
 use DoctrineMigrations\Version20261222000003;
 use DoctrineMigrations\Version20261224000001;
 use DoctrineMigrations\Version20261227000001;
+use DoctrineMigrations\Version20261227000002;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -67,6 +68,10 @@ final class TestSchema
         $cronErrorDismissed = new Version20261227000001($connection, new NullLogger());
         $cronErrorDismissed->up(new Schema());
         self::executeQueries($connection, $cronErrorDismissed);
+
+        $projectDefaultBranch = new Version20261227000002($connection, new NullLogger());
+        $projectDefaultBranch->up(new Schema());
+        self::executeQueries($connection, $projectDefaultBranch);
 
         $connection->close();
     }

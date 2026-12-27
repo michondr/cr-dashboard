@@ -104,6 +104,18 @@ final class DbalMergeRequestRepository implements MergeRequestRepository
         );
     }
 
+    public function updateBranches(int $id, null|string $targetBranch, null|string $sourceBranch): void
+    {
+        $this->connection->executeStatement(
+            'UPDATE merge_requests
+             SET target_branch = COALESCE(?, target_branch),
+                 source_branch = COALESCE(?, source_branch)
+             WHERE id = ?',
+            [$targetBranch, $sourceBranch, $id],
+            [ParameterType::STRING, ParameterType::STRING, ParameterType::INTEGER],
+        );
+    }
+
     public function findById(int $id): null|array
     {
         $row = DbRows::first($this->connection, 'SELECT * FROM merge_requests WHERE id = ?', [$id]);

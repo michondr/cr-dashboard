@@ -42,6 +42,7 @@ import {
     filterVisibleUsers,
 } from './hidden-users.js';
 import { renderCiStatusIcon } from './ci-status.js';
+import { createTargetMrPill, isNonDefaultTargetMr } from './stacked.js';
 
 const REFRESH_MS = 60_000;
 
@@ -1092,11 +1093,60 @@ function renderKanban() {
                 crViewer.open(mr);
             }
         },
+        onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
         getMrTimerElapsed: (mrId) => (togglTimer ? togglTimer.getElapsed(mrId) : 0),
         getMrSeenCount: (mrId) => (crViewer ? crViewer.getSeenCountForMr(mrId) : 0),
         renderPipeline,
         avatarImage,
     });
+}
+
+async function openTargetMrByRef(targetMr) {
+    if (!targetMr || targetMr.id == null) return;
+    const targetId = Number(targetMr.id);
+
+    const findInCurrentData = () => {
+        if (!chartData) return null;
+        for (const m of chartData.mrs || []) {
+            if (Number(m.id) === targetId) return m;
+        }
+        const kb = chartData.kanban;
+        if (kb) {
+            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.authored]) {
+                for (const m of list || []) {
+                    if (Number(m.id) === targetId) return m;
+                }
+            }
+        }
+        return null;
+    };
+
+    const localMr = findInCurrentData();
+    if (localMr && crViewer) {
+        await crViewer.open(localMr);
+        return;
+    }
+
+    if (crViewer) {
+        try {
+            const resp = await fetch(`/api/mr/${encodeURIComponent(String(targetId))}`);
+            if (resp.ok) {
+                const body = await resp.json().catch(() => null);
+                if (body && body.mr) {
+                    await crViewer.open(body.mr);
+                    return;
+                }
+            }
+        } catch {
+            // Fall through to GitLab link fallback
+        }
+    }
+
+    if (targetMr.web_url) {
+        window.open(targetMr.web_url, '_blank', 'noopener,noreferrer');
+    } else {
+        showToast(`Target MR !${targetMr.iid || targetId} is not open locally.`, 'info');
+    }
 }
 
 async function clearStandupApproved() {
@@ -1750,6 +1800,13 @@ function renderMrCell(colKey, mr) {
                 tag.textContent = 'Returned';
                 title.appendChild(tag);
             }
+            const targetPill = createTargetMrPill(mr, {
+                compact: true,
+                onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
+            });
+            if (targetPill) {
+                title.appendChild(targetPill);
+            }
             const titleLink = el('a');
             titleLink.href = mr.web_url;
             titleLink.target = '_blank';
@@ -1832,7 +1889,9 @@ function renderMrCell(colKey, mr) {
             if (typeof count === 'number' && Number.isFinite(count)) {
                 if (count <= 0) {
                     const pill = el('span', 'status-pill pill-ok behind-pill');
-                    pill.textContent = 'On master';
+                    const targetName = mr.target_branch || 'master';
+                    pill.textContent = isNonDefaultTargetMr(mr) ? 'Up to date' : `On ${targetName}`;
+                    pill.title = `Up to date with ${targetName}`;
                     behind.appendChild(pill);
                 } else {
                     const cls = count > 5 ? 'pill-fail' : 'pill-warn';
@@ -3472,6 +3531,7 @@ document.addEventListener('DOMContentLoaded', () => {
             onReviewAction: (mr, action) => {
                 openTogglLogModal(mr, action);
             },
+            onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
             onToast: showToast,
             onVpnDown: (errMsg) => {
                 if (phase2Ui) {

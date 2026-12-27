@@ -166,14 +166,21 @@ final class GitMirrorService
      * Exact commits-behind-target count using `git rev-list --count <head>..<targetRef>`.
      * Returns null when the bare mirror is not yet cloned or either ref cannot be resolved.
      */
-    public function commitsBehindTarget(int $projectId, string $headSha, string $targetBranch): null|int
-    {
+    public function commitsBehindTarget(
+        int $projectId,
+        string $headSha,
+        string $targetBranch,
+        null|string $fallbackBaseSha = null,
+    ): null|int {
         if (!$this->hasMirror($projectId) || trim($headSha) === '' || trim($targetBranch) === '') {
             return null;
         }
 
         $repoPath = $this->repoPath($projectId);
         $targetRef = $this->resolveTargetRef($repoPath, $targetBranch);
+        if ($targetRef === null && $fallbackBaseSha !== null && trim($fallbackBaseSha) !== '') {
+            $targetRef = $this->resolveCommitRef($repoPath, trim($fallbackBaseSha));
+        }
         if ($targetRef === null) {
             return null;
         }
@@ -370,6 +377,7 @@ final class GitMirrorService
         int $offset = 0,
         int $limit = 0,
         array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
+        null|string $fallbackBaseSha = null,
     ): array {
         if (!$this->hasMirror($projectId)) {
             throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
@@ -386,7 +394,7 @@ final class GitMirrorService
             ));
         }
 
-        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch, $fallbackBaseSha);
         $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
         $safeOffset = max(0, $offset);
 
@@ -440,6 +448,7 @@ final class GitMirrorService
         string $mode = 'commits',
         array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
         int $initialFilesLimit = 4,
+        null|string $fallbackBaseSha = null,
     ): array {
         if (!$this->hasMirror($projectId)) {
             throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
@@ -456,7 +465,7 @@ final class GitMirrorService
             ));
         }
 
-        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch, $fallbackBaseSha);
         $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
         $safeInitial = max(0, min(12, $initialFilesLimit));
 
@@ -614,6 +623,7 @@ final class GitMirrorService
         null|string $commitSha = null,
         array $paths = [],
         array $testPatterns = GitDiffParser::DEFAULT_TEST_PATTERNS,
+        null|string $fallbackBaseSha = null,
     ): array {
         if (!$this->hasMirror($projectId)) {
             throw new RuntimeException(sprintf('Local git mirror for project %d is not initialized.', $projectId));
@@ -630,7 +640,7 @@ final class GitMirrorService
             ));
         }
 
-        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch);
+        $baseSha = $this->resolveMergeBase($repoPath, $resolvedHead, $targetBranch, $fallbackBaseSha);
         $normalizedMode = $mode === 'squashed' ? 'squashed' : 'commits';
         $range = $baseSha !== null ? sprintf('%s..%s', $baseSha, $resolvedHead) : $resolvedHead;
 
@@ -1284,20 +1294,39 @@ final class GitMirrorService
         return $sha !== '' ? $sha : null;
     }
 
-    private function resolveMergeBase(string $repoPath, string $headSha, string $targetBranch): null|string
-    {
+    private function resolveMergeBase(
+        string $repoPath,
+        string $headSha,
+        string $targetBranch,
+        null|string $fallbackBaseSha = null,
+    ): null|string {
         $targetRef = $this->resolveTargetRef($repoPath, $targetBranch);
-        if ($targetRef === null) {
-            return null;
-        }
-        $res = $this->runner->run(['--git-dir=' . $repoPath, 'merge-base', $targetRef, $headSha]);
-        if (!$res->isSuccess()) {
-            return null;
+        if ($targetRef !== null) {
+            $res = $this->runner->run(['--git-dir=' . $repoPath, 'merge-base', $targetRef, $headSha]);
+            if ($res->isSuccess()) {
+                $sha = trim($res->stdout);
+                if ($sha !== '') {
+                    return $sha;
+                }
+            }
         }
 
-        $sha = trim($res->stdout);
+        if ($fallbackBaseSha !== null && trim($fallbackBaseSha) !== '') {
+            $fallbackCommit = $this->resolveCommitRef($repoPath, trim($fallbackBaseSha));
+            if ($fallbackCommit !== null) {
+                $res = $this->runner->run(['--git-dir=' . $repoPath, 'merge-base', $fallbackCommit, $headSha]);
+                if ($res->isSuccess()) {
+                    $sha = trim($res->stdout);
+                    if ($sha !== '') {
+                        return $sha;
+                    }
+                }
 
-        return $sha !== '' ? $sha : null;
+                return $fallbackCommit;
+            }
+        }
+
+        return null;
     }
 
     private function gitlabUrl(): string

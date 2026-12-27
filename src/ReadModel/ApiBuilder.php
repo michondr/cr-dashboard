@@ -85,7 +85,16 @@ final class ApiBuilder
             'meta' => $this->buildMeta($now),
             'users' => $this->buildUsers($dataset),
             'all_users' => $this->buildUsers($fullDataset),
-            'mrs' => $this->buildMrs($dataset, $projects, $now, $user, $reviewStates, $standupClear, $includeStale),
+            'mrs' => $this->buildMrs(
+                $dataset,
+                $projects,
+                $now,
+                $user,
+                $reviewStates,
+                $standupClear,
+                $includeStale,
+                $fullDataset->mrs,
+            ),
             'kanban' => $user === null
                 ? null
                 : $this->buildKanbanFromDataset(
@@ -96,6 +105,7 @@ final class ApiBuilder
                     $reviewStates,
                     $standupClear,
                     $includeStale,
+                    $fullDataset->mrs,
                 ),
             'metrics' => $metrics,
         ];
@@ -133,7 +143,8 @@ final class ApiBuilder
         array $excludeUsers = [],
         bool $includeStale = false,
     ): array {
-        $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
+        $fullDataset = $this->dataset->load();
+        $dataset = $fullDataset->excludingUsers($excludeUsers);
         $projects = $this->dataset->projectInfos();
         $reviewStates = $this->reviewStates?->forUser($userId) ?? [];
         $standupClear = $this->standupClears?->getForUser($userId);
@@ -146,6 +157,7 @@ final class ApiBuilder
             $reviewStates,
             $standupClear,
             $includeStale,
+            $fullDataset->mrs,
         );
     }
 
@@ -165,7 +177,8 @@ final class ApiBuilder
         array $excludeUsers = [],
         bool $includeStale = false,
     ): null|array {
-        $dataset = $this->dataset->load()->excludingUsers($excludeUsers);
+        $fullDataset = $this->dataset->load();
+        $dataset = $fullDataset->excludingUsers($excludeUsers);
         $approvedByUser = $user === null ? [] : $this->approverMrIdsByUser($dataset, $user);
         $reviewStates = $user === null ? [] : ($this->reviewStates?->forUser($user) ?? []);
         $standupClear = $user === null ? null : $this->standupClears?->getForUser($user);
@@ -188,7 +201,14 @@ final class ApiBuilder
                         $includeStale,
                     );
 
-                return $this->buildMrRow($mr, $this->dataset->projectInfos(), $dataset, $now, $classification);
+                return $this->buildMrRow(
+                    $mr,
+                    $this->dataset->projectInfos(),
+                    $dataset,
+                    $now,
+                    $classification,
+                    $fullDataset->mrs,
+                );
             }
         }
 
@@ -244,7 +264,13 @@ final class ApiBuilder
      * kept in the cache for the merge/review metrics (and Standup Approved in
      * Kanban) but are not shown in the open MR table.
      *
-     * @param array<int, array{id: int, path_with_namespace: string, name: string, avatar_url: string|null}> $projects
+     * @param array<int, array{
+     *   id: int,
+     *   path_with_namespace: string,
+     *   name: string,
+     *   avatar_url: string|null,
+     *   default_branch: string|null
+     * }> $projects
      * @param array<int, array{
      *   merge_request_id: int,
      *   user_id: int,
@@ -256,6 +282,7 @@ final class ApiBuilder
      *   updated_at: int
      * }> $reviewStates
      * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|list<array<string, int|float|string|null>> $allMrs
      *
      * @return list<array<string, mixed>>
      */
@@ -267,8 +294,10 @@ final class ApiBuilder
         array $reviewStates,
         null|array $standupClear,
         bool $includeStale = false,
+        null|array $allMrs = null,
     ): array {
         $approvedByUser = $user === null ? [] : $this->approverMrIdsByUser($dataset, $user);
+        $mrPool = $allMrs ?? $dataset->mrs;
 
         $rows = [];
         foreach ($dataset->mrs as $mr) {
@@ -290,7 +319,7 @@ final class ApiBuilder
                     $now,
                     $includeStale,
                 );
-            $rows[] = $this->buildMrRow($mr, $projects, $dataset, $now, $classification);
+            $rows[] = $this->buildMrRow($mr, $projects, $dataset, $now, $classification, $mrPool);
         }
 
         return $rows;
@@ -302,7 +331,13 @@ final class ApiBuilder
      * MRs excluded by default unless `$includeStale` is true) -> Approved
      * (Standup) (right, including already-merged & approved stale MRs until cleared).
      *
-     * @param array<int, array{id: int, path_with_namespace: string, name: string, avatar_url: string|null}> $projects
+     * @param array<int, array{
+     *   id: int,
+     *   path_with_namespace: string,
+     *   name: string,
+     *   avatar_url: string|null,
+     *   default_branch: string|null
+     * }> $projects
      * @param array<int, array{
      *   merge_request_id: int,
      *   user_id: int,
@@ -314,6 +349,7 @@ final class ApiBuilder
      *   updated_at: int
      * }> $reviewStates
      * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|list<array<string, int|float|string|null>> $allMrs
      *
      * @return array{
      *   user_id: int,
@@ -333,7 +369,9 @@ final class ApiBuilder
         array $reviewStates,
         null|array $standupClear,
         bool $includeStale = false,
+        null|array $allMrs = null,
     ): array {
+        $mrPool = $allMrs ?? $dataset->mrs;
         $rejected = [];
         $needsReturned = [];
         $needsUntouched = [];
@@ -372,7 +410,7 @@ final class ApiBuilder
                 continue;
             }
 
-            $row = $this->buildMrRow($mr, $projects, $dataset, $now, $classification);
+            $row = $this->buildMrRow($mr, $projects, $dataset, $now, $classification, $mrPool);
             if ($bucket === KanbanClassifier::BUCKET_REJECTED) {
                 $rejected[] = $row;
             } elseif ($bucket === KanbanClassifier::BUCKET_NEEDS_REVIEW) {
@@ -468,7 +506,13 @@ final class ApiBuilder
 
     /**
      * @param array<string, int|float|string|null> $mr
-     * @param array<int, array{id: int, path_with_namespace: string, name: string, avatar_url: string|null}> $projects
+     * @param array<int, array{
+     *   id: int,
+     *   path_with_namespace: string,
+     *   name: string,
+     *   avatar_url: string|null,
+     *   default_branch: string|null
+     * }> $projects
      * @param null|array{
      *   bucket: null|string,
      *   returned_after_changes: bool,
@@ -478,6 +522,7 @@ final class ApiBuilder
      *   user_unresolved_discussions: int,
      *   approved_by_user: bool
      * } $classification
+     * @param null|list<array<string, int|float|string|null>> $allMrs
      *
      * @return array<string, mixed>
      */
@@ -487,6 +532,7 @@ final class ApiBuilder
         Dataset $dataset,
         int $now,
         null|array $classification = null,
+        null|array $allMrs = null,
     ): array {
         $id = (int) $mr['id'];
         $state = (string) $mr['state'];
@@ -536,6 +582,18 @@ final class ApiBuilder
         $headSha = $classification !== null
             ? $classification['head_sha']
             : $this->kanbanClassifier->headShaFor($mr, $dataset);
+        $targetBranch = ($mr['target_branch'] ?? null) === null ? null : (string) $mr['target_branch'];
+        $sourceBranch = ($mr['source_branch'] ?? null) === null ? null : (string) $mr['source_branch'];
+        $projectDefaultBranch = $project['default_branch'] ?? null;
+        $isNonDefaultTarget = TargetBranchResolver::isNonDefaultTarget($targetBranch, $projectDefaultBranch);
+        $targetMr = $isNonDefaultTarget
+            ? TargetBranchResolver::toApiTargetMr(TargetBranchResolver::resolveTargetMr(
+                $id,
+                (int) $mr['project_id'],
+                $targetBranch,
+                $allMrs ?? $dataset->mrs,
+            ))
+            : null;
 
         return [
             'id' => $id,
@@ -567,8 +625,10 @@ final class ApiBuilder
             'ready' => $ready,
             'labels' => $this->labelsFor($mr),
             'head_sha' => $headSha,
-            'target_branch' => ($mr['target_branch'] ?? null) === null ? null : (string) $mr['target_branch'],
-            'source_branch' => ($mr['source_branch'] ?? null) === null ? null : (string) $mr['source_branch'],
+            'target_branch' => $targetBranch,
+            'source_branch' => $sourceBranch,
+            'is_non_default_target' => $isNonDefaultTarget,
+            'target_mr' => $targetMr,
             'commits_behind_target' => ($mr['commits_behind_target'] ?? null) === null
                 ? null
                 : (int) $mr['commits_behind_target'],

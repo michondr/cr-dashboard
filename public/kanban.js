@@ -5,6 +5,7 @@
 //   3. Approved (Standup)               [right: includes merged MRs + Clear approved]
 
 import { normalizeCiState, renderCiPill } from './ci-status.js';
+import { createTargetMrPill } from './stacked.js';
 
 export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved'];
 
@@ -216,6 +217,7 @@ export function renderKanbanBoard(container, {
     onApproveMr,
     onRequestChangesMr,
     onOpenMr,
+    onOpenTargetMr,
     getMrTimerElapsed,
     getMrSeenCount,
     renderPipeline,
@@ -273,6 +275,7 @@ export function renderKanbanBoard(container, {
         onApproveMr,
         onRequestChangesMr,
         onOpenMr,
+        onOpenTargetMr,
         elapsedSec: getMrTimerElapsed ? getMrTimerElapsed(mr.id) : 0,
         seenCount: getMrSeenCount ? getMrSeenCount(mr.id) : 0,
         renderPipeline,
@@ -441,6 +444,7 @@ function buildKanbanCard(mr, variant, {
     refreshQueued = false,
     refreshFetching = false,
     onOpenMr,
+    onOpenTargetMr,
     elapsedSec,
     seenCount,
     avatarImage,
@@ -515,6 +519,10 @@ function buildKanbanCard(mr, variant, {
     const ciEl = renderCiPill(mr.pipeline, { iconSize: 13, fallbackUrl: mr.pipeline_url || null });
     if (ciEl) {
         badges.appendChild(ciEl);
+    }
+    const targetPill = createTargetMrPill(mr, { compact: true, onOpenTargetMr });
+    if (targetPill) {
+        badges.appendChild(targetPill);
     }
     if (variant === 'returned') {
         const delta = mr.new_commits_since_review || 1;

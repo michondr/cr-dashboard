@@ -25,12 +25,21 @@ class Project
     #[ORM\Column(type: Types::STRING, length: 500, nullable: true)]
     private null|string $avatarUrl = null;
 
-    public function __construct(int $id, string $pathWithNamespace, string $name = '', null|string $avatarUrl = null)
-    {
+    #[ORM\Column(type: Types::STRING, length: 255, nullable: true)]
+    private null|string $defaultBranch = null;
+
+    public function __construct(
+        int $id,
+        string $pathWithNamespace,
+        string $name = '',
+        null|string $avatarUrl = null,
+        null|string $defaultBranch = null,
+    ) {
         $this->id = $id;
         $this->pathWithNamespace = $pathWithNamespace;
         $this->name = $name;
         $this->avatarUrl = $avatarUrl;
+        $this->defaultBranch = $defaultBranch;
     }
 
     public function id(): int
@@ -51,5 +60,10 @@ class Project
     public function avatarUrl(): null|string
     {
         return $this->avatarUrl;
+    }
+
+    public function defaultBranch(): null|string
+    {
+        return $this->defaultBranch;
     }
 }

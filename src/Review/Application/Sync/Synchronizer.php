@@ -584,6 +584,7 @@ final class Synchronizer
                 'path_with_namespace' => $path,
                 'name' => $this->stringValue($project, 'name'),
                 'avatar_url' => $this->nullableStringValue($project, 'avatar_url'),
+                'default_branch' => $this->nullableStringValue($project, 'default_branch'),
             ]);
         }
 

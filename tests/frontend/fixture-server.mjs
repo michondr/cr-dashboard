@@ -676,10 +676,57 @@ function classifyMrForUser(mr, userId, includeStale = false) {
     };
 }
 
+function resolveFixtureTargetMeta(mr) {
+    const targetBranch = typeof mr.target_branch === 'string' && mr.target_branch.trim() !== ''
+        ? mr.target_branch.trim()
+        : 'master';
+    const sourceBranch = typeof mr.source_branch === 'string' && mr.source_branch.trim() !== ''
+        ? mr.source_branch.trim()
+        : null;
+    const defaultBranch = mr.project && typeof mr.project.default_branch === 'string' && mr.project.default_branch.trim() !== ''
+        ? mr.project.default_branch.trim()
+        : null;
+    const isNonDefaultTarget = defaultBranch
+        ? targetBranch !== defaultBranch
+        : (targetBranch !== 'master' && targetBranch !== 'main');
+
+    let targetMr = null;
+    if (isNonDefaultTarget) {
+        const projId = Number(mr.project?.id || 0);
+        const candidates = (fixture.mrs || []).filter(
+            (c) => Number(c.id) !== Number(mr.id)
+                && Number(c.project?.id || 0) === projId
+                && typeof c.source_branch === 'string'
+                && c.source_branch.trim() === targetBranch,
+        );
+        const chosen = candidates.find((c) => c.state === 'opened')
+            || candidates.find((c) => c.state === 'merged')
+            || null;
+        if (chosen) {
+            targetMr = {
+                id: chosen.id,
+                iid: chosen.iid,
+                title: chosen.title,
+                state: chosen.state,
+                web_url: chosen.web_url,
+            };
+        }
+    }
+
+    return {
+        target_branch: targetBranch,
+        source_branch: sourceBranch,
+        is_non_default_target: isNonDefaultTarget,
+        target_mr: targetMr,
+    };
+}
+
 function enrichMr(mr, userId, includeStale = false) {
     const cls = classifyMrForUser(mr, userId, includeStale);
+    const targetMeta = resolveFixtureTargetMeta(mr);
     return {
         ...mr,
+        ...targetMeta,
         head_sha: mr.head_sha || `sha${mr.id}_v1`,
         kanban_bucket: cls.bucket,
         returned_after_changes: cls.returned_after_changes,
@@ -1049,7 +1096,8 @@ const server = http.createServer((req, res) => {
         ].map((s) => s.trim()).filter(Boolean);
         const offset = Math.max(0, Number(url.searchParams.get('offset') || '0'));
         const limit = Math.max(0, Number(url.searchParams.get('limit') || '0'));
-        const commits = buildFixtureCommitsForMr(mr);
+        const commits = Array.isArray(mr.__customCommits) ? mr.__customCommits : buildFixtureCommitsForMr(mr);
+        const targetMeta = resolveFixtureTargetMeta(mr);
 
         if (manifestOnly) {
             if (mode === 'squashed') {
@@ -1068,11 +1116,11 @@ const server = http.createServer((req, res) => {
                     project_id: mr.project?.id || 1,
                     commits_behind_target: mr.commits_behind_target ?? 0,
                     description: mr.description ?? '',
+                    ...targetMeta,
                     manifest: true,
                     mode: 'squashed',
                     head_sha: mr.head_sha,
                     base_sha: 'base0000',
-                    target_branch: mr.target_branch || 'master',
                     total_blocks: ordered.length,
                     total_files: ordered.length,
                     commits: [],
@@ -1106,11 +1154,11 @@ const server = http.createServer((req, res) => {
                 project_id: mr.project?.id || 1,
                 commits_behind_target: mr.commits_behind_target ?? 0,
                 description: mr.description ?? '',
+                ...targetMeta,
                 manifest: true,
                 mode: 'commits',
                 head_sha: mr.head_sha,
                 base_sha: 'base0000',
-                target_branch: mr.target_branch || 'master',
                 total_blocks: totalFiles,
                 total_files: totalFiles,
                 commits: manifestCommits,

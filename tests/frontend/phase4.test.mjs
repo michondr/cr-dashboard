@@ -70,6 +70,10 @@ import {
     formatKeyCombo,
     computeSmoothScrollStep,
 } from '../../public/shortcuts.js';
+import {
+    isNonDefaultTargetMr,
+    formatTargetBadgeInfo,
+} from '../../public/stacked.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -791,4 +795,32 @@ test('isOwnDiscussionNote and collectMyDiscussions filter reviewer notes by iden
     assert.equal(mine[1].locationLabel, 'General comment');
     assert.equal(mine[1].resolved, true);
     assert.equal(mine[1].webUrl, 'https://gitlab.example.test/g/a/-/merge_requests/10#note_999');
+});
+
+test('stacked MR helpers detect non-default targets and format compact and header badges cleanly', () => {
+    assert.equal(isNonDefaultTargetMr({ target_branch: 'master' }), false);
+    assert.equal(isNonDefaultTargetMr({ target_branch: 'main' }), false);
+    assert.equal(isNonDefaultTargetMr({ target_branch: 'feature/parent' }), true);
+    assert.equal(isNonDefaultTargetMr({ target_branch: 'develop', project: { default_branch: 'develop' } }), false);
+    assert.equal(isNonDefaultTargetMr({ target_branch: 'master', is_non_default_target: true }), true);
+
+    assert.equal(formatTargetBadgeInfo({ target_branch: 'master' }), null);
+
+    const stackedWithMr = {
+        target_branch: 'feature/parent',
+        is_non_default_target: true,
+        target_mr: { id: 9901, iid: 991, title: 'REC-991 - Parent stack foundation', state: 'opened', web_url: 'https://gitlab.example.test/g/a/-/merge_requests/991' },
+    };
+    const compact = formatTargetBadgeInfo(stackedWithMr, { compact: true });
+    assert.equal(compact.label, '↳ !991');
+    assert.equal(compact.clickable, true);
+    assert.match(compact.tooltip, /Targets !991 \(feature\/parent\)/);
+
+    const header = formatTargetBadgeInfo(stackedWithMr, { compact: false });
+    assert.match(header.label, /^↳ Targets !991 · REC-991/);
+    assert.equal(header.clickable, true);
+
+    const branchOnly = formatTargetBadgeInfo({ target_branch: 'release/2026', is_non_default_target: true, target_mr: null }, { compact: false });
+    assert.equal(branchOnly.label, '↳ Base: release/2026');
+    assert.equal(branchOnly.clickable, false);
 });

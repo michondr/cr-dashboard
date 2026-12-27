@@ -2223,7 +2223,11 @@ a.ci-icon-link:focus-visible {
     gap: 7px;
     white-space: nowrap;
 }
-.cr-title-group { min-width: 0; }
+.cr-title-group {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+}
 .cr-title-line {
     display: flex;
     align-items: center;
@@ -2238,14 +2242,19 @@ a.ci-icon-link:focus-visible {
     overflow: hidden;
     text-overflow: ellipsis;
 }
-.cr-iid { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+.cr-iid { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
 .cr-sub-line {
     display: flex;
     align-items: center;
-    gap: 7px;
-    margin-top: 2px;
+    flex-wrap: wrap;
+    gap: 4px 7px;
+    margin-top: 3px;
     font-size: 12px;
     color: var(--text-dim);
+    min-width: 0;
+}
+.cr-sub-line > span {
+    white-space: nowrap;
 }
 .sep-dot { color: var(--text-muted); }
 
@@ -2362,6 +2371,74 @@ a.ci-icon-link:focus-visible {
 .cr-commit-card.is-vim-flash {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.cr-target-branch-slot {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    flex-shrink: 1;
+}
+.cr-target-branch-slot[hidden] {
+    display: none;
+}
+.target-mr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.45;
+    white-space: nowrap;
+    flex-shrink: 0;
+    color: color-mix(in srgb, var(--accent) 85%, var(--text));
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+    border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--border-subtle));
+    transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.target-mr-pill.is-clickable {
+    cursor: pointer;
+}
+.target-mr-pill.is-clickable:hover,
+.target-mr-pill.is-clickable:focus-visible {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 28%, var(--bg));
+    border-color: var(--accent);
+    outline: none;
+}
+.target-mr-pill.is-branch-only {
+    color: var(--text-dim);
+    background: color-mix(in srgb, var(--panel-2) 70%, var(--bg));
+    border-color: var(--border-subtle);
+}
+.target-mr-pill.is-header {
+    display: inline-block;
+    font-size: 11.5px;
+    padding: 1px 9px;
+    max-width: min(360px, 100%);
+    min-width: 0;
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.col-title .target-mr-pill {
+    margin-right: 6px;
+}
+.k-card.is-target-mr-highlighted {
+    border-color: var(--accent) !important;
+    background: color-mix(in srgb, var(--accent) 14%, var(--panel)) !important;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent), 0 6px 20px color-mix(in srgb, var(--accent) 22%, transparent);
+    position: relative;
+    z-index: 4;
+}
+.mr-row.is-target-mr-highlighted {
+    background: color-mix(in srgb, var(--accent) 16%, var(--panel)) !important;
+    box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent);
 }
 
 .cr-banners {

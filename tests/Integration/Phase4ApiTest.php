@@ -19,6 +19,7 @@ use App\ReadModel\ApiBuilder;
 use App\ReadModel\Dataset;
 use App\ReadModel\DbalDatasetRepository;
 use App\ReadModel\KanbanClassifier;
+use App\ReadModel\TargetBranchResolver;
 use App\Review\Application\Sync\Synchronizer;
 use App\Review\Infrastructure\Coverage\CoverageCacheStore;
 use App\Review\Infrastructure\Coverage\CoverageService;
@@ -1120,6 +1121,202 @@ final class Phase4ApiTest extends TestCase
         self::assertSame(503, $vpnResp->getStatusCode());
         $vpnBody = $this->decodeJson($vpnResp->getContent());
         self::assertTrue($vpnBody['vpn_down']);
+    }
+
+    public function testStackedMrDiffsOnlyChildCommitsResolvesTargetMrAndBackfillsBranches(): void
+    {
+        // 1. Create a real bare Git mirror with master -> feature/parent (P1, P2) -> feature/child (C1)
+        $runner = new ProcessGitCommandRunner();
+        $workDir = sys_get_temp_dir() . '/cr-stacked-' . uniqid('', true);
+        mkdir($workDir, 0775, true);
+        $this->runGit($runner, $workDir, ['init', '-b', 'master']);
+        $this->runGit($runner, $workDir, ['config', 'user.name', 'Test User']);
+        $this->runGit($runner, $workDir, ['config', 'user.email', 'test@example.test']);
+
+        file_put_contents($workDir . '/base.php', "<?php\nreturn 'base';\n");
+        $this->runGit($runner, $workDir, ['add', 'base.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Base commit on master']);
+
+        $this->runGit($runner, $workDir, ['checkout', '-b', 'feature/parent']);
+        file_put_contents($workDir . '/parent.php', "<?php\nreturn 'parent-1';\n");
+        $this->runGit($runner, $workDir, ['add', 'parent.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Parent commit P1']);
+        file_put_contents($workDir . '/parent.php', "<?php\nreturn 'parent-2';\n");
+        $this->runGit($runner, $workDir, ['add', 'parent.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Parent commit P2']);
+        $parentHeadSha = trim($this->runGit($runner, $workDir, ['rev-parse', 'HEAD']));
+
+        $this->runGit($runner, $workDir, ['checkout', '-b', 'feature/child']);
+        file_put_contents($workDir . '/child.php', "<?php\nreturn 'child-only';\n");
+        $this->runGit($runner, $workDir, ['add', 'child.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Child commit C1']);
+        $childHeadSha = trim($this->runGit($runner, $workDir, ['rev-parse', 'HEAD']));
+
+        // Advance feature/parent by 1 extra commit P3 to verify commitsBehindTarget against feature/parent
+        $this->runGit($runner, $workDir, ['checkout', 'feature/parent']);
+        file_put_contents($workDir . '/parent.php', "<?php\nreturn 'parent-3';\n");
+        $this->runGit($runner, $workDir, ['add', 'parent.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Parent commit P3']);
+
+        $mirror = new GitMirrorService($this->config, null, $runner);
+        mkdir($mirror->reposDir(), 0775, true);
+        $barePath = $mirror->repoPath(30);
+        $this->runGit($runner, $workDir, ['clone', '--bare', $workDir, $barePath]);
+
+        // 2. Commit-by-commit manifest for feature/child targeting feature/parent -> ONLY C1 & child.php!
+        $commitsManifest = $mirror->extractDiffManifest(30, $childHeadSha, 'feature/parent', 'commits');
+        self::assertSame($parentHeadSha, $commitsManifest['base_sha']);
+        self::assertCount(1, $commitsManifest['commits']);
+        self::assertSame('Child commit C1', $commitsManifest['commits'][0]['title']);
+        /** @var list<array{path: string}> $c1Files */
+        $c1Files = $commitsManifest['commits'][0]['files'];
+        self::assertSame(['child.php'], array_column($c1Files, 'path'));
+
+        // Squashed manifest for feature/child targeting feature/parent -> ONLY child.php (NO parent.php!)
+        $squashedManifest = $mirror->extractDiffManifest(30, $childHeadSha, 'feature/parent', 'squashed');
+        self::assertSame($parentHeadSha, $squashedManifest['base_sha']);
+        /** @var list<array{path: string}> $sqFiles */
+        $sqFiles = $squashedManifest['files'];
+        self::assertSame(['child.php'], array_column($sqFiles, 'path'));
+
+        // commitsBehindTarget against feature/parent = 1 (P3), NOT master's count!
+        self::assertSame(1, $mirror->commitsBehindTarget(30, $childHeadSha, 'feature/parent'));
+
+        // Fallback base SHA still diffs cleanly even when target branch ref is removed from bare mirror
+        $this->runGit($runner, $barePath, ['branch', '-D', 'feature/parent']);
+        $fallbackDiff = $mirror->extractDiffManifest(
+            30,
+            $childHeadSha,
+            'feature/parent',
+            'commits',
+            [],
+            4,
+            $parentHeadSha,
+        );
+        self::assertSame($parentHeadSha, $fallbackDiff['base_sha']);
+        self::assertCount(1, $fallbackDiff['commits']);
+        self::assertSame('Child commit C1', $fallbackDiff['commits'][0]['title']);
+
+        // 3. TargetBranchResolver + ApiBuilder + DiffController integration (including lazy branch backfill)
+        self::assertFalse(TargetBranchResolver::isNonDefaultTarget('master', null));
+        self::assertFalse(TargetBranchResolver::isNonDefaultTarget('main', 'main'));
+        self::assertTrue(TargetBranchResolver::isNonDefaultTarget('feature/parent', 'master'));
+
+        (new DbalProjectRepository($this->connection))->upsert([
+            'id' => 30,
+            'path_with_namespace' => 'group/stacked',
+            'name' => 'Stacked',
+            'avatar_url' => null,
+            'default_branch' => 'master',
+        ]);
+        (new DbalUserRepository($this->connection))->upsert([
+            'id' => 1,
+            'name' => 'Alice',
+            'username' => 'alice',
+            'avatar_url' => null,
+        ]);
+        $mrRepo = new DbalMergeRequestRepository($this->connection);
+        $now = time();
+        // Parent MR targeting master
+        $mrRepo->upsert([
+            'id' => 940,
+            'iid' => 94,
+            'project_id' => 30,
+            'title' => 'REC-94 - Parent MR',
+            'description' => 'Parent desc',
+            'author_id' => 1,
+            'state' => 'opened',
+            'draft' => 0,
+            'created_at' => $now - 7200,
+            'merged_at' => null,
+            'closed_at' => null,
+            'updated_at' => $now - 100,
+            'web_url' => 'https://gitlab.example.test/group/stacked/-/merge_requests/94',
+            'merge_status' => 'can_be_merged',
+            'has_conflicts' => 0,
+            'labels' => '[]',
+            'head_sha' => $parentHeadSha,
+            'target_branch' => 'master',
+            'source_branch' => 'feature/parent',
+            'commits_behind_target' => 0,
+        ]);
+        // Child MR with NULL branches initially to verify lazy backfill via DiffController
+        $mrRepo->upsert([
+            'id' => 941,
+            'iid' => 95,
+            'project_id' => 30,
+            'title' => 'REC-95 - Child MR',
+            'description' => 'Child desc',
+            'author_id' => 1,
+            'state' => 'opened',
+            'draft' => 0,
+            'created_at' => $now - 3600,
+            'merged_at' => null,
+            'closed_at' => null,
+            'updated_at' => $now,
+            'web_url' => 'https://gitlab.example.test/group/stacked/-/merge_requests/95',
+            'merge_status' => 'can_be_merged',
+            'has_conflicts' => 0,
+            'labels' => '[]',
+            'head_sha' => $childHeadSha,
+            'target_branch' => null,
+            'source_branch' => null,
+            'commits_behind_target' => 0,
+        ]);
+
+        $fakeGitLab = new FakeGitLabClient();
+        $fakeGitLab->mergeRequestByIid[95] = [
+            'id' => 941,
+            'iid' => 95,
+            'description' => 'Child desc',
+            'target_branch' => 'feature/parent',
+            'source_branch' => 'feature/child',
+            'diff_refs' => ['base_sha' => $parentHeadSha],
+        ];
+
+        $datasetRepo = new DbalDatasetRepository($this->connection);
+        $diffController = new DiffController(
+            $mrRepo,
+            $datasetRepo,
+            $mirror,
+            new KanbanClassifier(),
+            $fakeGitLab,
+        );
+        $diffResp = $diffController->diff(941, Request::create('/api/mrs/941/diff?manifest=1&mode=commits'));
+        self::assertSame(200, $diffResp->getStatusCode());
+        $diffBody = $this->decodeJson($diffResp->getContent());
+        self::assertTrue($diffBody['is_non_default_target']);
+        self::assertSame('feature/parent', $diffBody['target_branch']);
+        self::assertSame('feature/child', $diffBody['source_branch']);
+        /** @var array{id: int, iid: int, title: string} $diffTargetMr */
+        $diffTargetMr = $diffBody['target_mr'];
+        self::assertSame(940, $diffTargetMr['id']);
+        self::assertSame(94, $diffTargetMr['iid']);
+        /** @var list<array{title: string}> $diffCommits */
+        $diffCommits = $diffBody['commits'];
+        self::assertCount(1, $diffCommits);
+        self::assertSame('Child commit C1', $diffCommits[0]['title']);
+
+        // ApiBuilder now reflects backfilled branches + target_mr across /api/data, /api/mr/{id}, and /api/kanban
+        $builder = new ApiBuilder(
+            $datasetRepo,
+            new MetricCalculator(),
+            $this->config,
+            new SyncStateStore($this->connection),
+        );
+        $childApi = $builder->buildMr(941, $now);
+        self::assertNotNull($childApi);
+        self::assertTrue($childApi['is_non_default_target']);
+        self::assertSame('feature/parent', $childApi['target_branch']);
+        /** @var array{id: int, iid: int} $apiTargetMr */
+        $apiTargetMr = $childApi['target_mr'];
+        self::assertSame(940, $apiTargetMr['id']);
+        self::assertSame(94, $apiTargetMr['iid']);
+
+        $parentApi = $builder->buildMr(940, $now);
+        self::assertNotNull($parentApi);
+        self::assertFalse($parentApi['is_non_default_target']);
+        self::assertNull($parentApi['target_mr']);
     }
 
     protected function tearDown(): void

@@ -128,12 +128,24 @@ final class RepositoriesTest extends TestCase
     public function testProjectUpsertIsIdempotent(): void
     {
         $repo = new DbalProjectRepository($this->connection);
-        $repo->upsert(['id' => 3, 'path_with_namespace' => 'group/app', 'name' => 'app', 'avatar_url' => null]);
-        $repo->upsert(['id' => 3, 'path_with_namespace' => 'group/app', 'name' => 'Application', 'avatar_url' => 'x']);
+        $repo->upsert([
+            'id' => 3,
+            'path_with_namespace' => 'group/app',
+            'name' => 'app',
+            'avatar_url' => null,
+            'default_branch' => 'main',
+        ]);
+        $repo->upsert([
+            'id' => 3,
+            'path_with_namespace' => 'group/app',
+            'name' => 'Application',
+            'avatar_url' => 'x',
+        ]);
 
         self::assertSame([3], $repo->allIds());
         self::assertSame('Application', $this->column('projects', 'name'));
         self::assertSame('x', $this->column('projects', 'avatar_url'));
+        self::assertSame('main', $this->column('projects', 'default_branch'));
     }
 
     public function testApprovalReplaceWipesPreviousRows(): void

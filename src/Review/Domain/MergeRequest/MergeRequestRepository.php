@@ -24,6 +24,12 @@ interface MergeRequestRepository
     public function updateDescription(int $id, string $description): void;
 
     /**
+     * Persists lazily backfilled `target_branch` and `source_branch` values for
+     * already-synced MRs whose branch columns were NULL.
+     */
+    public function updateBranches(int $id, null|string $targetBranch, null|string $sourceBranch): void;
+
+    /**
      * @return array<string, int|float|string|null>|null
      */
     public function findById(int $id): null|array;

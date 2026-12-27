@@ -3287,3 +3287,231 @@ test('Scheduled cron failure banner permanently dismisses on Dismiss and Run syn
     await request.post('/__test/state', { data: { resetSchedules: true } });
     expect(errors).toEqual([]);
 });
+
+test('Stacked MRs show only child commits in diff, render clickable target link in CR top bar, and hover-highlight + click-to-open target MR in Table and Kanban', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+
+    // Seed parent MR (9901: feature/stack-parent -> master), stacked child MR (9902: feature/stack-child -> feature/stack-parent),
+    // and non-default branch-only MR (9903: feat/hotfix -> release/2026 with no matching target MR)
+    await request.post('/__test/mr', {
+        data: {
+            id: 9901,
+            iid: 991,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-991',
+            title: 'REC-991 - Parent stack foundation',
+            description: 'Parent MR description',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T14:00:00+00:00',
+            updated_at: '2026-11-24T14:30:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/991',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 24,
+            deletions: 4,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feature/stack-parent',
+            head_sha: 'p9901head',
+            __customCommits: [
+                {
+                    index: 0,
+                    sha: 'p9901head',
+                    short_sha: 'p9901hea',
+                    title: 'Parent commit P1',
+                    description: 'Parent foundation work',
+                    author_name: 'Jane Doe',
+                    committed_at: '2026-11-24T14:15:00+00:00',
+                    additions: 2,
+                    deletions: 0,
+                    files: [{
+                        path: 'src/ParentFoundation.php',
+                        old_path: 'src/ParentFoundation.php',
+                        status: 'added',
+                        blob_sha: 'blob_parent_1',
+                        is_test: false,
+                        additions: 2,
+                        deletions: 0,
+                        binary: false,
+                        total_lines: 2,
+                        hunks: [{
+                            header: '@@ -0,0 +1,2 @@',
+                            old_start: 0,
+                            new_start: 1,
+                            lines: [
+                                { type: 'add', old_no: null, new_no: 1, text: '<?php' },
+                                { type: 'add', old_no: null, new_no: 2, text: 'final class ParentFoundation {}' },
+                            ],
+                        }],
+                    }],
+                },
+            ],
+        },
+    });
+
+    await request.post('/__test/mr', {
+        data: {
+            id: 9902,
+            iid: 992,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-992',
+            title: 'REC-992 - Child feature on top of parent stack',
+            description: 'Child MR description',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:00:00+00:00',
+            updated_at: '2026-11-24T15:30:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/992',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 2,
+            deletions: 0,
+            commits_behind_target: 0,
+            target_branch: 'feature/stack-parent',
+            source_branch: 'feature/stack-child',
+            head_sha: 'c9902head',
+            __customCommits: [
+                {
+                    index: 0,
+                    sha: 'c9902head',
+                    short_sha: 'c9902hea',
+                    title: 'Child stacked commit C1',
+                    description: 'Only child commit changes',
+                    author_name: 'Jane Doe',
+                    committed_at: '2026-11-24T15:20:00+00:00',
+                    additions: 2,
+                    deletions: 0,
+                    files: [{
+                        path: 'src/ChildFeature.php',
+                        old_path: 'src/ChildFeature.php',
+                        status: 'added',
+                        blob_sha: 'blob_child_1',
+                        is_test: false,
+                        additions: 2,
+                        deletions: 0,
+                        binary: false,
+                        total_lines: 2,
+                        hunks: [{
+                            header: '@@ -0,0 +1,2 @@',
+                            old_start: 0,
+                            new_start: 1,
+                            lines: [
+                                { type: 'add', old_no: null, new_no: 1, text: '<?php' },
+                                { type: 'add', old_no: null, new_no: 2, text: 'final class ChildFeature {}' },
+                            ],
+                        }],
+                    }],
+                },
+            ],
+        },
+    });
+
+    await request.post('/__test/mr', {
+        data: {
+            id: 9903,
+            iid: 993,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-993',
+            title: 'REC-993 - Release branch patch',
+            description: 'Release patch',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:40:00+00:00',
+            updated_at: '2026-11-24T15:45:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/993',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 4,
+            deletions: 1,
+            commits_behind_target: 0,
+            target_branch: 'release/2026',
+            source_branch: 'fix/release-patch',
+            head_sha: 'r9903head',
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9902"]');
+
+    // 1. Table view: child row displays target pill `↳ !991`, hover highlights parent row 9901, leave clears, click opens parent 9901!
+    const tableTargetPill = page.locator('.mr-row[data-mr-id="9902"] button.target-mr-pill');
+    await expect(tableTargetPill).toHaveText('↳ !991');
+    const parentRow = page.locator('.mr-row[data-mr-id="9901"]');
+    await tableTargetPill.hover();
+    await expect(parentRow).toHaveClass(/is-target-mr-highlighted/);
+    await page.mouse.move(5, 5);
+    await expect(parentRow).not.toHaveClass(/is-target-mr-highlighted/);
+
+    // Branch-only MR 9903 renders non-clickable pill `↳ release/2026`
+    await expect(page.locator('.mr-row[data-mr-id="9903"] span.target-mr-pill.is-branch-only')).toHaveText('↳ release/2026');
+
+    // Click table target pill -> opens parent MR !991 directly (NOT child !992)
+    await tableTargetPill.click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991');
+    await expect(page.locator('.cr-file-card[data-file-path="src/ParentFoundation.php"]')).toBeVisible();
+    await page.locator('#btn-cr-back').click();
+
+    // 2. Open child MR 9902 in CR Viewer -> shows ONLY child commit C1 & src/ChildFeature.php + top-bar target link!
+    await page.locator('.mr-row[data-mr-id="9902"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
+    await expect(page.locator('.cr-commit-section')).toHaveCount(1);
+    await expect(page.locator('.cr-commit-title').first()).toHaveText('Child stacked commit C1');
+    await expect(page.locator('.cr-file-card[data-file-path="src/ChildFeature.php"]')).toBeVisible();
+    await expect(page.locator('.cr-file-card[data-file-path="src/ParentFoundation.php"]')).toHaveCount(0);
+
+    const headerTargetBtn = page.locator('#cr-target-branch-slot button.target-mr-pill');
+    await expect(headerTargetBtn).toBeVisible();
+    await expect(headerTargetBtn).toContainText('↳ Targets !991');
+
+    // Click target MR link in CR diff top bar -> switches smoothly to parent MR !991 diff inside CR Viewer!
+    await headerTargetBtn.click();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991');
+    await expect(page.locator('.cr-file-card[data-file-path="src/ParentFoundation.php"]')).toBeVisible();
+    await expect(page.locator('#cr-target-branch-slot')).toBeHidden();
+    await page.locator('#btn-cr-back').click();
+
+    // 3. Kanban view: child card 9902 displays `↳ !991`, hover highlights parent card 9901, leave clears, click opens parent !991!
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.k-card[data-mr-id="9902"]');
+    const kanbanTargetPill = page.locator('.k-card[data-mr-id="9902"] button.target-mr-pill');
+    await expect(kanbanTargetPill).toHaveText('↳ !991');
+    const parentCard = page.locator('.k-card[data-mr-id="9901"]');
+    await kanbanTargetPill.hover();
+    await expect(parentCard).toHaveClass(/is-target-mr-highlighted/);
+    await page.mouse.move(5, 5);
+    await expect(parentCard).not.toHaveClass(/is-target-mr-highlighted/);
+
+    await kanbanTargetPill.click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991');
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
