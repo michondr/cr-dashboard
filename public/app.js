@@ -3192,6 +3192,7 @@ function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
 
     if (wsProjects.length > 0) {
         projSel.hidden = false;
+        projInput.hidden = true;
         projSel.textContent = '';
         const noneOpt = document.createElement('option');
         noneOpt.value = '';
@@ -3205,9 +3206,14 @@ function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
         }
         const matchedId = resolveTogglProjectId(currentProjectVal, wsProjects, activeWsId);
         projSel.value = matchedId ? String(matchedId) : '';
+        const matchedObj = matchedId ? wsProjects.find((p) => Number(p.id) === Number(matchedId)) : null;
+        if (matchedObj) {
+            projInput.value = matchedObj.name;
+        }
     } else {
         projSel.hidden = true;
         projSel.textContent = '';
+        projInput.hidden = false;
     }
 }
 

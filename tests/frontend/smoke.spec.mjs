@@ -1532,13 +1532,14 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(page.locator('#toggl-ws-select')).toBeVisible();
     await expect(page.locator('#toggl-ws-select')).toHaveValue('4242');
     await expect(page.locator('#toggl-project-select')).toBeVisible();
+    await expect(page.locator('#toggl-project-input')).toBeHidden();
     await expect(page.locator('#toggl-minutes-input')).toHaveValue('15');
     await expect(page.locator('#toggl-desc-input')).toHaveValue('REC-200');
 
     // Switch template to Feature — Detailed and submit -> sends real numeric workspace_id + project_id
     await page.locator('#toggl-tpl-select').selectOption('tpl-feature');
-    await expect(page.locator('#toggl-project-input')).toHaveValue('feature');
     await expect(page.locator('#toggl-project-select')).toHaveValue('7002');
+    await expect(page.locator('#toggl-project-input')).toBeHidden();
 
     const [togglReq] = await Promise.all([
         page.waitForRequest((req) => req.url().includes('/api/toggl/time-entries') && req.method() === 'POST'),
@@ -2967,11 +2968,18 @@ test('CR Viewer lets reviewer edit and delete own discussion notes inline and li
     await composerArea.press('Control+Enter');
     await expect(page.locator('.inline-note-body', { hasText: 'Session note to delete later' })).toBeVisible();
 
-    // 4. Open Request changes modal -> shows "Your discussions on this MR (2)" with file/line, status, updated body & #note link
+    // 4. Open Request changes modal -> wide layout with full-width "Your discussions on this MR (2)" on top and multi-column Toggl grid below
     await page.locator('#btn-cr-request-changes').click();
     await expect(page.locator('#toggl-modal')).toBeVisible();
+    const modalBox = await page.locator('#toggl-modal .modal-dialog').boundingBox();
+    expect(modalBox.width).toBeGreaterThanOrEqual(860);
     const myDiscBox = page.locator('#toggl-my-discussions');
     await expect(myDiscBox).toBeVisible();
+    const discBox = await myDiscBox.boundingBox();
+    const descInputBox = await page.locator('#toggl-desc-input').boundingBox();
+    const minutesInputBox = await page.locator('#toggl-minutes-input').boundingBox();
+    expect(discBox.width).toBeGreaterThanOrEqual(modalBox.width - 64);
+    expect(Math.abs(descInputBox.y - minutesInputBox.y)).toBeLessThanOrEqual(4);
     await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (2)');
     await expect(myDiscBox.locator('.review-my-disc-item')).toHaveCount(2);
     await expect(myDiscBox).toContainText('src/Service/ReviewHandler.php:21');
