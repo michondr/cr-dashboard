@@ -584,6 +584,8 @@ export class CrViewerController {
         this.checkpointLoaded = false;
         this.initialLoadsSettled = false;
         this.pendingRestoreAnchor = null;
+        this.savedCheckpointTarget = null;
+        this.preserveCheckpointOnJump = false;
         this.restoreScrollUnlockTimer = null;
         this.lastSavedFlashTimer = null;
         this.scrollSaveTimer = null;
@@ -691,6 +693,8 @@ export class CrViewerController {
         this.checkpointLoaded = false;
         this.initialLoadsSettled = false;
         this.pendingRestoreAnchor = null;
+        this.savedCheckpointTarget = null;
+        this.preserveCheckpointOnJump = false;
         clearTimeout(this.restoreScrollUnlockTimer);
         clearTimeout(this.scrollSaveTimer);
         this.openComposerKey = null;
@@ -771,6 +775,8 @@ export class CrViewerController {
         clearTimeout(this.scrollSaveTimer);
         clearTimeout(this.restoreScrollUnlockTimer);
         this.pendingRestoreAnchor = null;
+        this.savedCheckpointTarget = null;
+        this.preserveCheckpointOnJump = false;
         if (this.checkpointLoaded && !this.isRestoringScroll) {
             await this.persistCheckpointImmediate();
         }
@@ -1164,6 +1170,7 @@ export class CrViewerController {
             this.checkpointFallbackReason = 'No personal GitLab PAT configured in Settings — review checkpoints are stored in browser localStorage.';
             this.checkpoint = this.getLocalCheckpoint(mr.id);
             this.checkpointLoaded = true;
+            this.setSavedCheckpointTarget(this.checkpoint);
             this.renderBannersOnly();
             this.syncSeenStateToShell();
             this.updateCheckpointStatusBadge(false);
@@ -1216,10 +1223,113 @@ export class CrViewerController {
         }
 
         this.checkpointLoaded = true;
+        this.setSavedCheckpointTarget(this.checkpoint);
         this.renderBannersOnly();
         this.syncSeenStateToShell();
         this.updateCheckpointStatusBadge(false);
         this.restoreCheckpointPosition();
+    }
+
+    setSavedCheckpointTarget(cp) {
+        if (cp && (cp.last_file_path || Number(cp.scroll_offset) > 0)) {
+            this.savedCheckpointTarget = {
+                last_commit_sha: cp.last_commit_sha || null,
+                last_file_path: cp.last_file_path || null,
+                scroll_offset: Math.max(0, Number(cp.scroll_offset) || 0),
+            };
+        }
+        this.updateCheckpointJumpButton();
+    }
+
+    snapshotCheckpointBeforeJump() {
+        if (!this.mr || !this.checkpointLoaded) return;
+        if (!this.preserveCheckpointOnJump) {
+            const current = this.buildCheckpointPayload();
+            if (current.last_file_path) {
+                this.setSavedCheckpointTarget(current);
+            }
+        }
+        this.preserveCheckpointOnJump = true;
+    }
+
+    updateCheckpointJumpButton() {
+        const btn = this.root.querySelector('#btn-cr-jump-checkpoint');
+        if (!btn) return;
+        const target = this.savedCheckpointTarget;
+        const hasTarget = Boolean(target && (target.last_file_path || target.scroll_offset > 0));
+        btn.disabled = !hasTarget;
+        if (!hasTarget) {
+            btn.title = 'No saved checkpoint for this MR yet';
+            return;
+        }
+        if (target.last_file_path) {
+            const commitHint = target.last_commit_sha && target.last_commit_sha !== 'squashed'
+                ? ` (${String(target.last_commit_sha).slice(0, 8)})`
+                : '';
+            btn.title = `Jump to last saved checkpoint: ${target.last_file_path}${commitHint}`;
+        } else {
+            btn.title = 'Jump to last saved checkpoint';
+        }
+    }
+
+    jumpToSavedCheckpoint() {
+        if (!this.mr) return;
+        const target = this.savedCheckpointTarget;
+        if (!target || (!target.last_file_path && !(target.scroll_offset > 0))) {
+            this.deps.onToast('No saved checkpoint for this MR yet.', 'info');
+            return;
+        }
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (!scroller) return;
+
+        this.preserveCheckpointOnJump = false;
+        this.lockedCommitNavIndex = null;
+        this.lockedCommitNavScrollTop = null;
+
+        const savedOffset = Math.max(0, Number(target.scroll_offset) || 0);
+        const match = this.findCheckpointTargetItem(target.last_commit_sha, target.last_file_path);
+
+        if (match) {
+            this.pendingRestoreAnchor = {
+                key: match.key,
+                commitSha: match.commitSha,
+                path: match.path,
+                relativeOffset: savedOffset,
+                fallbackScroll: savedOffset,
+            };
+            if (!this.fileDiffCache.has(match.key)) {
+                this.priorityKeys.add(match.key);
+                this.pumpFetchQueue(this.diffToken);
+            }
+            const stickyOffset = this.getStickyOffsetForCard(match.cardEl);
+            const targetScroll = computeRestoredScrollTop(
+                match.cardEl.offsetTop,
+                stickyOffset,
+                savedOffset,
+                match.cardEl.offsetHeight,
+                match.mounted,
+            );
+            this.applyScrollWithoutSave(scroller, targetScroll);
+            this.updateVirtualWindow();
+            this.reapplyPendingRestoreAnchor();
+            this.settlePendingRestoreIfReady();
+            match.cardEl.classList.add('is-vim-flash');
+            setTimeout(() => match.cardEl.classList.remove('is-vim-flash'), 650);
+            return;
+        }
+
+        if (savedOffset > 0) {
+            this.pendingRestoreAnchor = {
+                key: null,
+                commitSha: null,
+                path: null,
+                relativeOffset: 0,
+                fallbackScroll: savedOffset,
+            };
+            this.applyScrollWithoutSave(scroller, savedOffset);
+            this.updateVirtualWindow();
+            this.settlePendingRestoreIfReady();
+        }
     }
 
     findCheckpointTargetItem(commitSha, filePath) {
@@ -1410,6 +1520,9 @@ export class CrViewerController {
         const payload = this.buildCheckpointPayload();
         this.checkpoint = { ...this.checkpoint, ...payload };
         this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
+        if (!this.preserveCheckpointOnJump && payload.last_file_path) {
+            this.setSavedCheckpointTarget(payload);
+        }
 
         const pat = this.deps.getPersonalPat();
         if (!pat) {
@@ -1706,6 +1819,15 @@ export class CrViewerController {
         });
         commitNav.append(prevCommitBtn, commitCounter, nextCommitBtn);
 
+        const checkpointJumpBtn = el('button', 'btn btn-ghost btn-xs cr-checkpoint-jump-btn', '↺ Checkpoint');
+        checkpointJumpBtn.id = 'btn-cr-jump-checkpoint';
+        checkpointJumpBtn.type = 'button';
+        checkpointJumpBtn.disabled = true;
+        checkpointJumpBtn.title = 'No saved checkpoint for this MR yet';
+        checkpointJumpBtn.addEventListener('click', () => {
+            this.jumpToSavedCheckpoint();
+        });
+
         const cachePill = el('span', 'cr-cache-pill mono-sm', 'Caching diffs…');
         cachePill.id = 'cr-cache-status';
 
@@ -1743,7 +1865,7 @@ export class CrViewerController {
             this.renderVimHelpOverlay();
         });
 
-        crTools.append(commitNav, cachePill, mapPosSel, vimBtn);
+        crTools.append(commitNav, checkpointJumpBtn, cachePill, mapPosSel, vimBtn);
         subBar.append(togglBar, crTools);
         this.root.appendChild(subBar);
 
@@ -1758,9 +1880,18 @@ export class CrViewerController {
         const scroller = el('div', 'cr-diff-scroll');
         scroller.id = 'cr-diff-scroll';
 
-        scroller.addEventListener('wheel', () => this.clearPendingRestoreAnchor(), { passive: true });
-        scroller.addEventListener('touchstart', () => this.clearPendingRestoreAnchor(), { passive: true });
-        scroller.addEventListener('pointerdown', () => this.clearPendingRestoreAnchor(), { passive: true });
+        scroller.addEventListener('wheel', () => {
+            this.clearPendingRestoreAnchor();
+            this.preserveCheckpointOnJump = false;
+        }, { passive: true });
+        scroller.addEventListener('touchstart', () => {
+            this.clearPendingRestoreAnchor();
+            this.preserveCheckpointOnJump = false;
+        }, { passive: true });
+        scroller.addEventListener('pointerdown', () => {
+            this.clearPendingRestoreAnchor();
+            this.preserveCheckpointOnJump = false;
+        }, { passive: true });
 
         scroller.addEventListener('scroll', () => {
             this.scheduleVirtualUpdate();
@@ -1805,6 +1936,7 @@ export class CrViewerController {
 
         this.updateCachePill();
         this.updateCheckpointStatusBadge(false);
+        this.updateCheckpointJumpButton();
         this.updateTimerDisplay();
     }
 
@@ -3412,6 +3544,7 @@ export class CrViewerController {
         let dragging = false;
         canvasWrap.addEventListener('pointerdown', (e) => {
             dragging = true;
+            this.snapshotCheckpointBeforeJump();
             this.clearPendingRestoreAnchor();
             this.hideMinimapCommitPopover();
             try { canvasWrap.setPointerCapture(e.pointerId); } catch {}
@@ -3745,6 +3878,7 @@ export class CrViewerController {
         const sectionEl = sections[clampedIdx];
         if (!sectionEl) return;
 
+        this.snapshotCheckpointBeforeJump();
         this.activeCommitIndex = clampedIdx;
         const commitSha = sectionEl.dataset.commitSha || '';
         if (commitSha) {
@@ -3854,6 +3988,7 @@ export class CrViewerController {
         if (action === 'scrollDown' || action === 'scrollUp') {
             e.preventDefault();
             this.clearPendingRestoreAnchor();
+            this.preserveCheckpointOnJump = false;
             const combo = eventToKeyCombo(e) || action;
             const direction = action === 'scrollDown' ? 1 : -1;
             if (!this.heldScrollKeys.has(combo)) {
@@ -3918,6 +4053,11 @@ export class CrViewerController {
             this.jumpToCommit(this.activeCommitIndex - 1);
             return;
         }
+        if (action === 'jumpToCheckpoint') {
+            e.preventDefault();
+            this.jumpToSavedCheckpoint();
+            return;
+        }
         if (action === 'toggleDiffLayout') {
             e.preventDefault();
             const nextLayout = this.diffLayout === 'unified' ? 'split' : 'unified';
@@ -3949,6 +4089,7 @@ export class CrViewerController {
         const target = this.virtualItems[idx];
         const scroller = this.root.querySelector('#cr-diff-scroll');
         if (!target || !scroller) return;
+        this.snapshotCheckpointBeforeJump();
         this.activeFileIndex = idx;
         if (!this.fileDiffCache.has(target.key)) {
             this.priorityKeys.add(target.key);

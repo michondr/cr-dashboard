@@ -708,9 +708,10 @@ test('buildFileDisplaySegments produces top/between/bottom expand actions, align
 });
 
 test('shortcuts module normalizes, persists, matches, detects conflicts, and computes smooth rAF scroll steps', () => {
-    assert.equal(CR_SHORTCUT_ACTIONS.length, 13);
+    assert.equal(CR_SHORTCUT_ACTIONS.length, 14);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.nextCommit, [']']);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.prevCommit, ['[']);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.jumpToCheckpoint, ["'"]);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.scrollDown, ['j', 'ArrowDown']);
 
     assert.equal(normalizeKeyCombo('ctrl+D'), 'Ctrl+d');

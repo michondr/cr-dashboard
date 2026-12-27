@@ -2877,7 +2877,7 @@ test('CR Viewer supports Prev/Next commit jump controls & shortcuts, customizabl
     await page.locator('#btn-cr-back').click();
     await page.locator('#btn-settings').click();
     await page.locator('#settings-nav [data-stab="shortcuts"]').click();
-    await expect(page.locator('#settings-shortcut-list .shortcut-row')).toHaveCount(13);
+    await expect(page.locator('#settings-shortcut-list .shortcut-row')).toHaveCount(14);
 
     await page.locator('[data-record-action="nextCommit"]').click();
     await expect(page.locator('.shortcut-row[data-shortcut-action="nextCommit"] .shortcut-recording-pill')).toBeVisible();
@@ -3008,6 +3008,202 @@ test('CR Viewer lets reviewer edit and delete own discussion notes inline and li
     await expect(myDiscBox.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (0)');
     await expect(myDiscBox).toContainText('You haven\'t left any discussions on this MR yet.');
     await page.locator('#btn-toggl-close').click();
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('CR Viewer renders GFM Markdown tables inside MR description with alignment, inline formatting, escaped pipes, and XSS safety', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9851,
+            iid: 986,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-986',
+            title: 'REC-986 - MR description with GFM Markdown table',
+            description: [
+                '## Summary',
+                '',
+                '| Service | Mode | Latency |',
+                '| :--- | :---: | ---: |',
+                '| `CalendarOAuth` **store** | [Spec](https://docs.example.test/spec) | 14ms |',
+                '| Pipe `a \\| b` | *fast* <script>alert(1)</script> | 2ms |',
+            ].join('\n'),
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:30:00+00:00',
+            updated_at: '2026-11-24T15:35:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/986',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 12,
+            deletions: 4,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/md-table',
+            head_sha: 'c9851a100',
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9851"]');
+    await page.locator('.mr-row[data-mr-id="9851"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+
+    const tableWrap = page.locator('#cr-mr-desc .cr-md-table-wrap');
+    await expect(tableWrap).toBeVisible();
+    const table = tableWrap.locator('table.cr-md-table');
+    await expect(table.locator('thead th')).toHaveCount(3);
+    await expect(table.locator('tbody tr')).toHaveCount(2);
+
+    // Alignment styles preserved cleanly
+    await expect(table.locator('thead th').nth(0)).toHaveCSS('text-align', 'left');
+    await expect(table.locator('thead th').nth(1)).toHaveCSS('text-align', 'center');
+    await expect(table.locator('thead th').nth(2)).toHaveCSS('text-align', 'right');
+
+    // Inline code, bold, safe external link, escaped pipe, and XSS escaping inside cells
+    const row0 = table.locator('tbody tr').nth(0);
+    await expect(row0.locator('td').nth(0).locator('code')).toHaveText('CalendarOAuth');
+    await expect(row0.locator('td').nth(0).locator('strong')).toHaveText('store');
+    await expect(row0.locator('td').nth(1).locator('a')).toHaveAttribute('href', 'https://docs.example.test/spec');
+    await expect(row0.locator('td').nth(1).locator('a')).toHaveAttribute('target', '_blank');
+    await expect(row0.locator('td').nth(2)).toHaveText('14ms');
+
+    const row1 = table.locator('tbody tr').nth(1);
+    await expect(row1.locator('td').nth(0)).toContainText('a | b');
+    await expect(row1.locator('td').nth(1).locator('em')).toHaveText('fast');
+    await expect(row1.locator('td').nth(1)).toContainText('<script>alert(1)</script>');
+    expect(await page.locator('#cr-mr-desc script').count()).toBe(0);
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('CR Viewer Jump to last saved checkpoint button and shortcut return accurately to saved file and row after scrolling away or jumping commits', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9852,
+            iid: 987,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-987',
+            title: 'REC-987 - Jump to saved checkpoint verification',
+            description: '## Context\n\nTall description block.\n\n- Item 1\n- Item 2\n- Item 3\n- Item 4\n- Item 5',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:30:00+00:00',
+            updated_at: '2026-11-24T15:35:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/987',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 168,
+            deletions: 48,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/jump-checkpoint',
+            head_sha: 'c9852big200',
+            __largeFileCount: 12,
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9852"]');
+    await page.locator('.mr-row[data-mr-id="9852"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Initially disabled when no checkpoint has been saved yet
+    const cpBtn = page.locator('#btn-cr-jump-checkpoint');
+    await expect(cpBtn).toBeVisible();
+    await expect(cpBtn).toBeDisabled();
+
+    // Scroll to file #6 partway down its rows and wait for checkpoint auto-save
+    const targetCard = page.locator('.cr-file-card').nth(5);
+    const targetPath = await targetCard.getAttribute('data-file-path');
+    await page.evaluate((idx) => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = document.querySelectorAll('.cr-file-card')[idx];
+        scroller.scrollTop = card.offsetTop;
+    }, 5);
+    await expect(targetCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 10000 });
+
+    await page.evaluate((idx) => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = document.querySelectorAll('.cr-file-card')[idx];
+        const row = card.querySelectorAll('.diff-line')[8];
+        const section = card.closest('.cr-commit-section');
+        const stickyH = section ? section.querySelector('.cr-commit-boundary').getBoundingClientRect().height : 0;
+        const scTop = scroller.getBoundingClientRect().top;
+        scroller.scrollTop += (row.getBoundingClientRect().top - (scTop + stickyH + 64));
+    }, 5);
+    await page.waitForTimeout(450);
+
+    // Button is now enabled with tooltip naming the saved file!
+    await expect(cpBtn).toBeEnabled();
+    await expect(cpBtn).toHaveAttribute('title', new RegExp(targetPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+    const savedRow = await page.evaluate((path) => {
+        const card = document.querySelector(`.cr-file-card[data-file-path="${path}"]`);
+        const row = card ? card.querySelectorAll('.diff-line')[8] : null;
+        return { text: row?.textContent?.trim() || '', top: row ? row.getBoundingClientRect().top : null };
+    }, targetPath);
+
+    // 1. Scroll all the way up to the MR description -> wait >300ms (debounce must NOT erase saved diff checkpoint!) -> click Jump to checkpoint
+    await page.evaluate(() => { document.getElementById('cr-diff-scroll').scrollTop = 0; });
+    await page.waitForTimeout(400);
+    await expect(cpBtn).toBeEnabled();
+    await cpBtn.click();
+    await expect(targetCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 10000 });
+    await page.waitForTimeout(200);
+
+    const afterBtnJump = await page.evaluate((path) => {
+        const card = document.querySelector(`.cr-file-card[data-file-path="${path}"]`);
+        const row = card ? card.querySelectorAll('.diff-line')[8] : null;
+        return { text: row?.textContent?.trim() || '', top: row ? row.getBoundingClientRect().top : null };
+    }, targetPath);
+    expect(afterBtnJump.text).toBe(savedRow.text);
+    expect(Math.abs(afterBtnJump.top - savedRow.top)).toBeLessThanOrEqual(4);
+
+    // 2. Jump to Commit 2 via Next commit button -> press `'` shortcut -> snaps right back to exact saved file & row!
+    await page.locator('#btn-cr-next-commit').click();
+    await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 2 / 2');
+    await page.waitForTimeout(350);
+    await page.keyboard.press("'");
+    await expect(targetCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 10000 });
+    await page.waitForTimeout(200);
+
+    const afterKeyJump = await page.evaluate((path) => {
+        const card = document.querySelector(`.cr-file-card[data-file-path="${path}"]`);
+        const row = card ? card.querySelectorAll('.diff-line')[8] : null;
+        return { text: row?.textContent?.trim() || '', top: row ? row.getBoundingClientRect().top : null };
+    }, targetPath);
+    expect(afterKeyJump.text).toBe(savedRow.text);
+    expect(Math.abs(afterKeyJump.top - savedRow.top)).toBeLessThanOrEqual(4);
 
     await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });

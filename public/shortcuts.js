@@ -12,6 +12,7 @@ export const CR_SHORTCUT_ACTIONS = [
     { id: 'prevFile', label: 'Previous file', defaults: ['p'] },
     { id: 'nextCommit', label: 'Next commit', defaults: [']'] },
     { id: 'prevCommit', label: 'Previous commit', defaults: ['['] },
+    { id: 'jumpToCheckpoint', label: 'Jump to last saved checkpoint', defaults: ["'"] },
     { id: 'toggleDiffLayout', label: 'Toggle Unified / Side-by-side', defaults: ['s'] },
     { id: 'toggleDiffMode', label: 'Toggle Commit-by-commit / Squashed', defaults: ['c'] },
     { id: 'toggleSeenCurrent', label: 'Toggle Seen on current file', defaults: ['v'] },

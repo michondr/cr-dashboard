@@ -96,3 +96,40 @@ test('externalLinks option adds target=_blank rel=noopener noreferrer and safely
     assert.ok(html.includes('<input type="checkbox" disabled checked>'));
     assert.ok(html.includes('<input type="checkbox" disabled>'));
 });
+
+test('renders GFM pipe tables with alignment, inline formatting, escaped pipes, and strict XSS escaping', () => {
+    const md = [
+        '| Feature | Status | Count |',
+        '| :--- | :---: | ---: |',
+        '| `OAuth` **flow** | [Docs](https://docs.example.test/oauth) | 12 |',
+        '| Escaped `a \\| b` pipe | *italic* <img src=x onerror=alert(1)> | 3 |',
+    ].join('\n');
+
+    const html = renderMarkdown(md, { externalLinks: true });
+    assert.ok(html.includes('<div class="cr-md-table-wrap"><table class="cr-md-table">'));
+    assert.ok(html.includes('<th style="text-align:left">Feature</th>'));
+    assert.ok(html.includes('<th style="text-align:center">Status</th>'));
+    assert.ok(html.includes('<th style="text-align:right">Count</th>'));
+    assert.ok(html.includes('<td style="text-align:left"><code>OAuth</code> <strong>flow</strong></td>'));
+    assert.ok(html.includes('<td style="text-align:center"><a href="https://docs.example.test/oauth" target="_blank" rel="noopener noreferrer">Docs</a></td>'));
+    assert.ok(html.includes('<td style="text-align:right">12</td>'));
+    assert.ok(html.includes('<td style="text-align:left">Escaped <code>a | b</code> pipe</td>'));
+    assert.ok(html.includes('<em>italic</em> &lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(!html.includes('<img '));
+});
+
+test('supports outer-pipe-free GFM tables and leaves non-table pipe text intact', () => {
+    const tableNoOuter = [
+        'Col A | Col B',
+        '--- | ---:',
+        'foo | 42',
+    ].join('\n');
+    const html = renderMarkdown(tableNoOuter);
+    assert.ok(html.includes('<thead><tr><th>Col A</th><th style="text-align:right">Col B</th></tr></thead>'));
+    assert.ok(html.includes('<tbody><tr><td>foo</td><td style="text-align:right">42</td></tr></tbody>'));
+
+    const notATable = 'Use `A | B` for union types\nnext line with | pipe';
+    const plainHtml = renderMarkdown(notATable);
+    assert.ok(!plainHtml.includes('<table'));
+    assert.ok(plainHtml.includes('<code>A | B</code>'));
+});

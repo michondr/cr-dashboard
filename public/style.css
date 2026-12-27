@@ -2351,6 +2351,14 @@ a.ci-icon-link:focus-visible {
     color: var(--text-dim);
     white-space: nowrap;
 }
+.cr-checkpoint-jump-btn {
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+}
+.cr-checkpoint-jump-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
 .cr-commit-card.is-vim-flash {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
@@ -2518,6 +2526,55 @@ a.ci-icon-link:focus-visible {
     text-underline-offset: 2px;
 }
 .cr-mr-desc-body a:hover { filter: brightness(1.15); }
+
+.cr-md-table-wrap {
+    margin: 10px 0;
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+}
+.cr-md-table-wrap:last-child { margin-bottom: 0; }
+.cr-md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.cr-md-table th,
+.cr-md-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+    text-align: left;
+    vertical-align: top;
+}
+.cr-md-table th:last-child,
+.cr-md-table td:last-child {
+    border-right: none;
+}
+.cr-md-table thead th {
+    background: color-mix(in srgb, var(--panel-2) 85%, var(--bg));
+    color: var(--text);
+    font-weight: 600;
+    white-space: nowrap;
+}
+.cr-md-table tbody tr:nth-child(even) {
+    background: color-mix(in srgb, var(--panel-2) 32%, transparent);
+}
+.cr-md-table tbody tr:last-child td {
+    border-bottom: none;
+}
+.desc-tip .cr-md-table-wrap {
+    margin: 6px 0;
+}
+.desc-tip .cr-md-table {
+    font-size: 11.5px;
+}
+.desc-tip .cr-md-table th,
+.desc-tip .cr-md-table td {
+    padding: 4px 7px;
+}
 
 /* Commit Section & Sticky Commit Boundary + Test Separators */
 .cr-commit-section {
