@@ -29,8 +29,11 @@ export function isNonDefaultTargetMr(mr) {
 }
 
 /**
- * Extracts normalized branch-flow metadata (`source_branch -> target_branch`)
- * for always-visible CR diff header display, including default-branch MRs.
+ * Extracts normalized branch-flow metadata (`source_branch -> target`)
+ * for always-visible CR diff header display:
+ * - Default target (e.g. `master`): plain non-clickable branch name.
+ * - Non-default target with an OPEN target MR: clickable target MR title.
+ * - Non-default target with no open target MR: plain non-clickable branch name.
  */
 export function formatBranchFlowMeta(mr) {
     if (!mr || typeof mr !== 'object') {
@@ -39,6 +42,10 @@ export function formatBranchFlowMeta(mr) {
             targetBranch: 'master',
             isNonDefaultTarget: false,
             targetMr: null,
+            openTargetMr: null,
+            targetLabel: 'master',
+            targetClickable: false,
+            targetTooltip: 'Target branch: master',
         };
     }
     const sourceBranch = typeof mr.source_branch === 'string' ? mr.source_branch.trim() : '';
@@ -51,12 +58,39 @@ export function formatBranchFlowMeta(mr) {
     const targetMr = isNonDefaultTarget && mr.target_mr && typeof mr.target_mr === 'object' && mr.target_mr.id != null
         ? mr.target_mr
         : null;
+    const openTargetMr = targetMr && String(targetMr.state || '').trim().toLowerCase() === 'opened'
+        ? targetMr
+        : null;
+
+    if (openTargetMr) {
+        const iid = openTargetMr.iid != null ? String(openTargetMr.iid) : String(openTargetMr.id);
+        const fullTitle = typeof openTargetMr.title === 'string' ? openTargetMr.title.trim() : '';
+        const targetLabel = fullTitle || `!${iid}`;
+        const branchPart = targetBranch ? ` (${targetBranch})` : '';
+        const titlePart = fullTitle ? `: ${fullTitle}` : '';
+        return {
+            sourceBranch,
+            targetBranch,
+            isNonDefaultTarget,
+            targetMr,
+            openTargetMr,
+            targetLabel,
+            targetClickable: true,
+            targetTooltip: `!${iid}${branchPart}${titlePart} — click to open target MR diff`,
+        };
+    }
 
     return {
         sourceBranch,
         targetBranch,
         isNonDefaultTarget,
         targetMr,
+        openTargetMr: null,
+        targetLabel: targetBranch,
+        targetClickable: false,
+        targetTooltip: isNonDefaultTarget
+            ? `Target branch (non-default): ${targetBranch}`
+            : `Target branch: ${targetBranch}`,
     };
 }
 

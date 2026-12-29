@@ -3545,15 +3545,33 @@ test('Stacked MRs show only child commits in diff, render clickable target link 
     await expect(page.locator('.cr-file-card[data-file-path="src/ChildFeature.php"]')).toBeVisible();
     await expect(page.locator('.cr-file-card[data-file-path="src/ParentFoundation.php"]')).toHaveCount(0);
 
-    const headerTargetBtn = page.locator('#cr-target-branch-slot button.target-mr-pill');
+    // No separate target pill in CR Viewer header; target slot itself is a clickable button showing the open target MR title!
+    await expect(page.locator('#cr-target-branch-slot')).toHaveCount(0);
+    await expect(page.locator('.cr-header .target-mr-pill')).toHaveCount(0);
+    const headerTargetBtn = page.locator('button#cr-target-branch-name.is-clickable');
     await expect(headerTargetBtn).toBeVisible();
-    await expect(headerTargetBtn).toContainText('↳ Targets !991');
+    await expect(headerTargetBtn).toHaveText('REC-991 - Parent stack foundation');
+    await expect(headerTargetBtn).toHaveAttribute(
+        'title',
+        '!991 (feature/stack-parent): REC-991 - Parent stack foundation — click to open target MR diff',
+    );
 
-    // Click target MR link in CR diff top bar -> switches smoothly to parent MR !991 diff inside CR Viewer!
+    // Click target MR title in CR diff branch flow -> switches smoothly to parent MR !991 diff inside CR Viewer!
+    // Parent MR !991 targets master -> renders plain non-clickable `span#cr-target-branch-name` (`master`) with no target pill!
     await headerTargetBtn.click();
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991');
     await expect(page.locator('.cr-file-card[data-file-path="src/ParentFoundation.php"]')).toBeVisible();
-    await expect(page.locator('#cr-target-branch-slot')).toBeHidden();
+    await expect(page.locator('span#cr-target-branch-name')).toHaveText('master');
+    await expect(page.locator('button#cr-target-branch-name')).toHaveCount(0);
+    await expect(page.locator('.cr-header .target-mr-pill')).toHaveCount(0);
+    await page.locator('#btn-cr-back').click();
+
+    // 2b. Open non-default branch-only MR 9903 (targets `release/2026` with NO open MR) -> plain non-clickable branch name & no target pill!
+    await page.locator('.mr-row[data-mr-id="9903"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('span#cr-target-branch-name')).toHaveText('release/2026');
+    await expect(page.locator('button#cr-target-branch-name')).toHaveCount(0);
+    await expect(page.locator('.cr-header .target-mr-pill')).toHaveCount(0);
     await page.locator('#btn-cr-back').click();
 
     // 3. Kanban view: child card 9902 displays `↳ !991`, hover highlights parent card 9901, leave clears, click opens parent !991!
@@ -3818,8 +3836,25 @@ test('CR Diff View shows source -> target branch for default and stacked MRs, co
     await expect(copyBtn).toBeVisible();
     await expect(copyBtn.locator('.cr-branch-name')).toHaveText('feature/rec-970-copy-branch');
     await expect(copyBtn).toHaveAttribute('title', /Shortcut: b/);
-    await expect(page.locator('#cr-target-branch-name')).toHaveText('master');
-    await expect(page.locator('#cr-target-branch-slot')).toBeHidden();
+    await expect(page.locator('span#cr-target-branch-name')).toHaveText('master');
+    await expect(page.locator('button#cr-target-branch-name')).toHaveCount(0);
+    await expect(page.locator('#cr-target-branch-slot')).toHaveCount(0);
+    await expect(page.locator('.cr-header .target-mr-pill')).toHaveCount(0);
+
+    // Checkpoint pill sits to the LEFT of source -> target, and `#cr-branch-flow` has zero phantom trailing width after `master`
+    const headerFlowGeom = await page.evaluate(() => {
+        const cp = document.getElementById('cr-cp-status').getBoundingClientRect();
+        const flow = document.getElementById('cr-branch-flow').getBoundingClientRect();
+        const target = document.getElementById('cr-target-branch-name').getBoundingClientRect();
+        return {
+            cpRight: cp.right,
+            flowLeft: flow.left,
+            flowRight: flow.right,
+            targetRight: target.right,
+        };
+    });
+    expect(headerFlowGeom.cpRight).toBeLessThanOrEqual(headerFlowGeom.flowLeft + 2);
+    expect(Math.abs(headerFlowGeom.flowRight - headerFlowGeom.targetRight)).toBeLessThanOrEqual(2);
 
     // Click branch chip -> copies source_branch & flashes `✓ Copied`
     await copyBtn.click();
@@ -3899,13 +3934,14 @@ test('CR Diff View shows source -> target branch for default and stacked MRs, co
     await page.reload();
     await page.waitForSelector('.mr-row[data-mr-id="9971"]');
 
-    // 4. Open stacked child MR 9971 -> shows `feature/rec-971-stacked-child → feature/rec-970-copy-branch` + clickable `↳ Targets !970` + rebound `y` shortcut!
+    // 4. Open stacked child MR 9971 -> shows `feature/rec-971-stacked-child → <clickable parent MR title>` (NO separate target pill) + rebound `y` shortcut!
     await page.locator('.mr-row[data-mr-id="9971"] .col-title a').click();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('#btn-cr-copy-branch .cr-branch-name')).toHaveText('feature/rec-971-stacked-child');
     await expect(page.locator('#btn-cr-copy-branch')).toHaveAttribute('title', /Shortcut: y/);
-    await expect(page.locator('#cr-target-branch-name')).toHaveText('feature/rec-970-copy-branch');
-    await expect(page.locator('#cr-target-branch-slot button.target-mr-pill')).toContainText('↳ Targets !970');
+    await expect(page.locator('button#cr-target-branch-name.is-clickable')).toHaveText('REC-970 - Branch display and end-of-diff auto-seen verification');
+    await expect(page.locator('#cr-target-branch-slot')).toHaveCount(0);
+    await expect(page.locator('.cr-header .target-mr-pill')).toHaveCount(0);
 
     await page.evaluate(() => { window.__copiedTexts = []; });
     await page.keyboard.press('b'); // old binding no longer copies

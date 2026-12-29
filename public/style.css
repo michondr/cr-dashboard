@@ -2394,9 +2394,9 @@ a.ci-icon-link:focus-visible {
     font-size: 11px;
     font-weight: 600;
     line-height: 1.45;
-    max-width: min(260px, 100%);
+    max-width: 260px;
     min-width: 0;
-    flex-shrink: 1;
+    flex: 0 1 auto;
     color: var(--text);
     background: color-mix(in srgb, var(--panel-2) 85%, var(--bg));
     border: 1px solid var(--border);
@@ -2436,11 +2436,11 @@ a.ci-icon-link:focus-visible {
     font-size: 11px;
     font-weight: 600;
     line-height: 1.45;
-    max-width: min(200px, 100%);
+    max-width: 200px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    flex-shrink: 1;
+    flex: 0 1 auto;
     color: var(--text-dim);
     background: color-mix(in srgb, var(--panel-2) 65%, var(--bg));
     border: 1px solid var(--border-subtle);
@@ -2449,6 +2449,19 @@ a.ci-icon-link:focus-visible {
     color: color-mix(in srgb, var(--accent) 85%, var(--text));
     background: color-mix(in srgb, var(--accent) 12%, var(--bg));
     border-color: color-mix(in srgb, var(--accent) 38%, var(--border-subtle));
+}
+.cr-target-branch-chip.is-clickable {
+    font-family: var(--font-sans);
+    max-width: 320px;
+    cursor: pointer;
+    transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.cr-target-branch-chip.is-clickable:hover,
+.cr-target-branch-chip.is-clickable:focus-visible {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+    border-color: var(--accent);
+    outline: none;
 }
 .cr-diff-end-footer {
     display: flex;
@@ -2471,17 +2484,6 @@ a.ci-icon-link:focus-visible {
     color: var(--text-muted);
 }
 
-.cr-target-branch-slot {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    max-width: 100%;
-    flex-shrink: 1;
-}
-.cr-target-branch-slot[hidden] {
-    display: none;
-}
 .target-mr-pill {
     display: inline-flex;
     align-items: center;

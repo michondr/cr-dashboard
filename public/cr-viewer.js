@@ -13,7 +13,7 @@
 
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
-import { createTargetMrPill, formatBranchFlowMeta } from './stacked.js';
+import { formatBranchFlowMeta } from './stacked.js';
 import { highlightHunkLines } from './syntax.js';
 import { renderMarkdown } from './markdown.js';
 import {
@@ -1505,73 +1505,68 @@ export class CrViewerController {
 
     renderTargetBranchPill() {
         const flowSlot = this.root.querySelector('#cr-branch-flow');
-        const slot = this.root.querySelector('#cr-target-branch-slot');
-        if (!this.mr) return;
+        if (!this.mr || !flowSlot) return;
 
         const info = formatBranchFlowMeta(this.mr);
+        flowSlot.textContent = '';
+        const hasBranches = Boolean(info.sourceBranch || info.targetBranch);
+        flowSlot.hidden = !hasBranches;
+        if (!hasBranches) return;
 
-        if (flowSlot) {
-            flowSlot.textContent = '';
-            const hasBranches = Boolean(info.sourceBranch || info.targetBranch);
-            flowSlot.hidden = !hasBranches;
-            if (hasBranches) {
-                flowSlot.appendChild(el('span', 'sep-dot', '·'));
-                if (info.sourceBranch) {
-                    const shortcutHint = this.formatShortcutLabelForAction('copyBranchName');
-                    const copyBtn = el('button', 'cr-branch-copy-btn');
-                    copyBtn.type = 'button';
-                    copyBtn.id = 'btn-cr-copy-branch';
-                    copyBtn.dataset.sourceBranch = info.sourceBranch;
-                    copyBtn.title = shortcutHint
-                        ? `Click to copy branch name (${info.sourceBranch}) · Shortcut: ${shortcutHint}`
-                        : `Click to copy branch name (${info.sourceBranch})`;
-                    copyBtn.setAttribute('aria-label', `Copy source branch ${info.sourceBranch}`);
-                    copyBtn.innerHTML = `<svg class="cr-branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.8"/><circle cx="11.5" cy="5.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M4.5 5.3v5.4M11.5 7.3c0 2.6-2 3.4-7 3.4"/></svg>`;
-                    const nameSpan = el('span', 'cr-branch-name', info.sourceBranch);
-                    copyBtn.appendChild(nameSpan);
-                    copyBtn.addEventListener('click', (e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        this.copySourceBranchName();
-                    });
-                    flowSlot.appendChild(copyBtn);
-                    flowSlot.appendChild(el('span', 'cr-branch-arrow', '→'));
-                }
-                const targetChip = el(
-                    'span',
-                    `cr-target-branch-chip${info.isNonDefaultTarget ? ' is-non-default' : ''}`,
-                    info.targetBranch,
-                );
-                targetChip.id = 'cr-target-branch-name';
-                targetChip.dataset.targetBranch = info.targetBranch;
-                targetChip.title = info.isNonDefaultTarget
-                    ? `Target branch (non-default): ${info.targetBranch}`
-                    : `Target branch: ${info.targetBranch}`;
-                flowSlot.appendChild(targetChip);
-            }
-        }
-
-        if (!slot) return;
-        slot.textContent = '';
-        if (info.isNonDefaultTarget && info.targetMr) {
-            const pill = createTargetMrPill(this.mr, {
-                compact: false,
-                enableHoverHighlight: false,
-                onOpenTargetMr: (targetMr) => {
-                    if (this.deps.onOpenTargetMr) {
-                        this.deps.onOpenTargetMr(targetMr);
-                    } else if (targetMr.web_url) {
-                        window.open(targetMr.web_url, '_blank', 'noopener,noreferrer');
-                    }
-                },
+        flowSlot.appendChild(el('span', 'sep-dot', '·'));
+        if (info.sourceBranch) {
+            const shortcutHint = this.formatShortcutLabelForAction('copyBranchName');
+            const copyBtn = el('button', 'cr-branch-copy-btn');
+            copyBtn.type = 'button';
+            copyBtn.id = 'btn-cr-copy-branch';
+            copyBtn.dataset.sourceBranch = info.sourceBranch;
+            copyBtn.title = shortcutHint
+                ? `Click to copy branch name (${info.sourceBranch}) · Shortcut: ${shortcutHint}`
+                : `Click to copy branch name (${info.sourceBranch})`;
+            copyBtn.setAttribute('aria-label', `Copy source branch ${info.sourceBranch}`);
+            copyBtn.innerHTML = `<svg class="cr-branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.8"/><circle cx="11.5" cy="5.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M4.5 5.3v5.4M11.5 7.3c0 2.6-2 3.4-7 3.4"/></svg>`;
+            const nameSpan = el('span', 'cr-branch-name', info.sourceBranch);
+            copyBtn.appendChild(nameSpan);
+            copyBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.copySourceBranchName();
             });
-            if (pill) {
-                slot.hidden = false;
-                slot.append(el('span', 'sep-dot', '·'), pill);
-                return;
-            }
+            flowSlot.appendChild(copyBtn);
+            flowSlot.appendChild(el('span', 'cr-branch-arrow', '→'));
         }
-        slot.hidden = true;
+
+        if (info.targetClickable && info.openTargetMr) {
+            const targetBtn = el('button', 'cr-target-branch-chip is-non-default is-clickable', info.targetLabel);
+            targetBtn.type = 'button';
+            targetBtn.id = 'cr-target-branch-name';
+            targetBtn.dataset.targetBranch = info.targetBranch;
+            targetBtn.dataset.targetMrId = String(info.openTargetMr.id);
+            targetBtn.dataset.targetMrIid = String(info.openTargetMr.iid ?? '');
+            targetBtn.title = info.targetTooltip;
+            targetBtn.setAttribute('aria-label', info.targetTooltip);
+            targetBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (this.deps.onOpenTargetMr) {
+                    this.deps.onOpenTargetMr(info.openTargetMr);
+                } else if (info.openTargetMr.web_url) {
+                    window.open(info.openTargetMr.web_url, '_blank', 'noopener,noreferrer');
+                }
+            });
+            flowSlot.appendChild(targetBtn);
+            return;
+        }
+
+        const targetChip = el(
+            'span',
+            `cr-target-branch-chip${info.isNonDefaultTarget ? ' is-non-default' : ''}`,
+            info.targetLabel,
+        );
+        targetChip.id = 'cr-target-branch-name';
+        targetChip.dataset.targetBranch = info.targetBranch;
+        targetChip.title = info.targetTooltip;
+        flowSlot.appendChild(targetChip);
     }
 
     async pumpFetchQueue(token) {
@@ -2308,11 +2303,7 @@ export class CrViewerController {
         const branchFlow = el('span', 'cr-branch-flow');
         branchFlow.id = 'cr-branch-flow';
         branchFlow.hidden = true;
-        const targetSlot = el('span', 'cr-target-branch-slot');
-        targetSlot.id = 'cr-target-branch-slot';
-        targetSlot.hidden = true;
-        subLine.append(branchFlow, targetSlot);
-        subLine.append(el('span', 'sep-dot', '·'), cpPill);
+        subLine.append(el('span', 'sep-dot', '·'), cpPill, branchFlow);
         meta.append(topLine, subLine);
         left.append(backBtn, meta);
 

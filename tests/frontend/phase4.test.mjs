@@ -957,18 +957,46 @@ test('formatBranchFlowMeta and collectAutoSeenItems handle branch flow and botto
         targetBranch: 'master',
         isNonDefaultTarget: false,
         targetMr: null,
+        openTargetMr: null,
+        targetLabel: 'master',
+        targetClickable: false,
+        targetTooltip: 'Target branch: master',
     });
 
-    const stackedMeta = formatBranchFlowMeta({
+    const stackedOpenMeta = formatBranchFlowMeta({
         source_branch: 'feat/child',
         target_branch: 'feat/parent',
         is_non_default_target: true,
-        target_mr: { id: 10, iid: 100, title: 'Parent' },
+        target_mr: { id: 10, iid: 100, title: 'Parent MR Title', state: 'opened' },
     });
-    assert.equal(stackedMeta.sourceBranch, 'feat/child');
-    assert.equal(stackedMeta.targetBranch, 'feat/parent');
-    assert.equal(stackedMeta.isNonDefaultTarget, true);
-    assert.equal(stackedMeta.targetMr.iid, 100);
+    assert.equal(stackedOpenMeta.sourceBranch, 'feat/child');
+    assert.equal(stackedOpenMeta.targetBranch, 'feat/parent');
+    assert.equal(stackedOpenMeta.isNonDefaultTarget, true);
+    assert.equal(stackedOpenMeta.targetMr.iid, 100);
+    assert.equal(stackedOpenMeta.openTargetMr.iid, 100);
+    assert.equal(stackedOpenMeta.targetLabel, 'Parent MR Title');
+    assert.equal(stackedOpenMeta.targetClickable, true);
+    assert.equal(stackedOpenMeta.targetTooltip, '!100 (feat/parent): Parent MR Title — click to open target MR diff');
+
+    const stackedMergedMeta = formatBranchFlowMeta({
+        source_branch: 'feat/child',
+        target_branch: 'feat/parent',
+        is_non_default_target: true,
+        target_mr: { id: 10, iid: 100, title: 'Already Merged Parent', state: 'merged' },
+    });
+    assert.equal(stackedMergedMeta.openTargetMr, null);
+    assert.equal(stackedMergedMeta.targetLabel, 'feat/parent');
+    assert.equal(stackedMergedMeta.targetClickable, false);
+
+    const stackedNoMrMeta = formatBranchFlowMeta({
+        source_branch: 'fix/patch',
+        target_branch: 'release/2026',
+        is_non_default_target: true,
+        target_mr: null,
+    });
+    assert.equal(stackedNoMrMeta.openTargetMr, null);
+    assert.equal(stackedNoMrMeta.targetLabel, 'release/2026');
+    assert.equal(stackedNoMrMeta.targetClickable, false);
 
     // Multi-file scrollable diff: reaching bottom marks trailing hydrated visible files,
     // skips manually unchecked files, and waits if any trailing file is unhydrated!
