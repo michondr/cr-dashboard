@@ -414,7 +414,9 @@ final class DiscussionController
                 }
             }
 
-            $position = $noteRaw['position'] ?? null;
+            $position = is_array($noteRaw['position'] ?? null)
+                ? $noteRaw['position']
+                : (is_array($noteRaw['original_position'] ?? null) ? $noteRaw['original_position'] : null);
             if ($filePath === null && is_array($position)) {
                 $filePath = is_string($position['new_path'] ?? null)
                     ? $position['new_path']
@@ -434,6 +436,18 @@ final class DiscussionController
             return null;
         }
 
+        $positionOut = $filePath !== null
+            ? [
+                'old_path' => $oldPath ?? $filePath,
+                'new_path' => $filePath,
+                'old_line' => $oldLine,
+                'new_line' => $newLine,
+                'head_sha' => $headSha,
+                'base_sha' => $baseSha,
+                'start_sha' => $startSha,
+            ]
+            : null;
+
         return [
             'id' => is_string($raw['id'] ?? null) || is_int($raw['id'] ?? null) ? (string) $raw['id'] : '',
             'file_path' => $filePath,
@@ -444,6 +458,7 @@ final class DiscussionController
             'head_sha' => $headSha,
             'base_sha' => $baseSha,
             'start_sha' => $startSha,
+            'position' => $positionOut,
             'resolvable' => $resolvable,
             'resolved' => $resolvable ? $resolved : false,
             'notes' => $notes,
@@ -469,6 +484,8 @@ final class DiscussionController
             'body' => is_string($note['body'] ?? null) ? $note['body'] : '',
             'created_at' => is_string($note['created_at'] ?? null) ? $note['created_at'] : '',
             'updated_at' => is_string($note['updated_at'] ?? null) ? $note['updated_at'] : '',
+            'resolvable' => ($note['resolvable'] ?? false) === true,
+            'resolved' => ($note['resolved'] ?? false) === true,
             'author' => [
                 'id' => is_numeric($author['id'] ?? null) ? (int) $author['id'] : 0,
                 'name' => is_string($author['name'] ?? null) ? $author['name'] : 'Reviewer',

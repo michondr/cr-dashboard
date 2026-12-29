@@ -311,13 +311,48 @@ final class Client implements
             ? trim($personalToken)
             : $this->gitlabToken();
 
-        return $this->probeWithCredentials(
-            $this->gitlabUrl(),
-            $token,
-            'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions',
-            ['per_page' => 100],
-            15,
-        );
+        $path = 'projects/' . $projectId . '/merge_requests/' . $iid . '/discussions';
+        $url = rtrim($this->gitlabUrl(), '/') . '/api/v4/' . $path . '?' . http_build_query(['per_page' => 100]);
+        $start = microtime(true);
+        $allDiscussions = [];
+        $maxPages = 30;
+        $page = 0;
+
+        while ($url !== null && $page < $maxPages) {
+            $page++;
+            try {
+                $response = $this->execute($url, $token, 15);
+            } catch (RuntimeException $e) {
+                return ['status' => 0, 'body' => $e->getMessage(), 'seconds' => microtime(true) - $start];
+            }
+
+            if ($response['status'] < 200 || $response['status'] >= 300) {
+                return [
+                    'status' => $response['status'],
+                    'body' => $response['body'],
+                    'seconds' => microtime(true) - $start,
+                ];
+            }
+
+            $decoded = json_decode($response['body'], true);
+            if (is_array($decoded)) {
+                foreach ($decoded as $item) {
+                    if (is_array($item)) {
+                        $allDiscussions[] = $item;
+                    }
+                }
+            }
+
+            $url = LinkHeader::nextUrl($response['headers']);
+        }
+
+        $encoded = json_encode($allDiscussions);
+
+        return [
+            'status' => 200,
+            'body' => $encoded === false ? '[]' : $encoded,
+            'seconds' => microtime(true) - $start,
+        ];
     }
 
     public function createInlineDiscussion(

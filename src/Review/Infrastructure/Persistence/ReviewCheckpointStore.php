@@ -15,6 +15,9 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function max;
+use function preg_match;
+use function str_starts_with;
+use function strtolower;
 use function time;
 
 /**
@@ -56,7 +59,7 @@ final class ReviewCheckpointStore
                 array_key_exists($path, $currentFileBlobs)
                 && $currentFileBlobs[$path] !== ''
                 && $savedSig !== ''
-                && $currentFileBlobs[$path] !== $savedSig
+                && !self::blobShasMatch($savedSig, $currentFileBlobs[$path])
             ) {
                 $invalidated[] = $path;
                 continue;
@@ -69,6 +72,28 @@ final class ReviewCheckpointStore
             'seen_files' => $kept,
             'invalidated_files' => $invalidated,
         ];
+    }
+
+    /**
+     * Compares two blob signatures while treating abbreviated (7-39 hex chars)
+     * and full 40-char Git blob SHAs for the same object as equal.
+     */
+    private static function blobShasMatch(string $savedSig, string $currentBlob): bool
+    {
+        if ($savedSig === $currentBlob) {
+            return true;
+        }
+
+        $a = strtolower($savedSig);
+        $b = strtolower($currentBlob);
+        if (
+            preg_match('/^[0-9a-f]{7,40}$/', $a) === 1
+            && preg_match('/^[0-9a-f]{7,40}$/', $b) === 1
+        ) {
+            return str_starts_with($a, $b) || str_starts_with($b, $a);
+        }
+
+        return false;
     }
 
     /**

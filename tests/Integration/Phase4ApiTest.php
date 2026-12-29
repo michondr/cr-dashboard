@@ -359,6 +359,123 @@ final class Phase4ApiTest extends TestCase
         self::assertSame(['src/Foo.php' => 'blob_foo'], $cp['seen_files']);
     }
 
+    public function testCheckpointsPreserveSeenFilesOnSameHeadAndFullVsAbbrevBlobShas(): void
+    {
+        // 1. Abbreviated vs full 40-char Git blob SHA prefix matching never falsely invalidates
+        $fullSha = '6423f1a538a1750aa3a6aa2fd28733365182ef9f';
+        $abbrevSha = '6423f1a538';
+        $otherFullSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        $inv = ReviewCheckpointStore::applySelectiveInvalidation(
+            [
+                'src/SameFull.php' => $fullSha,
+                'src/SameAbbrev.php' => $abbrevSha,
+                'src/Changed.php' => $fullSha,
+            ],
+            [
+                'src/SameFull.php' => $abbrevSha,
+                'src/SameAbbrev.php' => $fullSha,
+                'src/Changed.php' => $otherFullSha,
+            ],
+        );
+        self::assertSame(
+            ['src/SameFull.php' => $fullSha, 'src/SameAbbrev.php' => $abbrevSha],
+            $inv['seen_files'],
+        );
+        self::assertSame(['src/Changed.php'], $inv['invalidated_files']);
+
+        // 2. Real local bare mirror: currentFileBlobShas returns full 40-char SHAs matching commit manifest,
+        //    AND returning to an MR at the same head_sha NEVER wipes seen_files (even for multi-commit files!)
+        $runner = new ProcessGitCommandRunner();
+        $tmpDir = sys_get_temp_dir() . '/cr-cp-test-' . uniqid('', true);
+        $workDir = $tmpDir . '/cp-work';
+        mkdir($workDir, 0775, true);
+        $this->runGit($runner, $workDir, ['init', '-b', 'master']);
+        $this->runGit($runner, $workDir, ['config', 'user.email', 'dev@example.test']);
+        $this->runGit($runner, $workDir, ['config', 'user.name', 'Dev']);
+        file_put_contents($workDir . '/a.php', "<?php\nreturn 1;\n");
+        file_put_contents($workDir . '/b.php', "<?php\nreturn 1;\n");
+        $this->runGit($runner, $workDir, ['add', '.']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Initial']);
+
+        $this->runGit($runner, $workDir, ['checkout', '-b', 'feat/cp']);
+        file_put_contents($workDir . '/a.php', "<?php\nreturn 2;\n");
+        $this->runGit($runner, $workDir, ['add', 'a.php']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Commit 1']);
+
+        file_put_contents($workDir . '/a.php', "<?php\nreturn 3;\n");
+        file_put_contents($workDir . '/b.php', "<?php\nreturn 2;\n");
+        $this->runGit($runner, $workDir, ['add', '.']);
+        $this->runGit($runner, $workDir, ['commit', '-m', 'Commit 2']);
+        $headSha = trim($this->runGit($runner, $workDir, ['rev-parse', 'HEAD']));
+
+        $mirrorConfig = TestAppConfig::create(null, ['gitReposDir' => $tmpDir . '/repos']);
+        $mirror = new GitMirrorService($mirrorConfig, null, $runner);
+        mkdir($mirror->reposDir(), 0775, true);
+        $this->runGit($runner, $workDir, ['clone', '--bare', $workDir, $mirror->repoPath(40)]);
+
+        $currentBlobs = $mirror->currentFileBlobShas(40, $headSha, 'master');
+        self::assertMatchesRegularExpression('/^[0-9a-f]{40}$/', $currentBlobs['a.php'] ?? '');
+        self::assertMatchesRegularExpression('/^[0-9a-f]{40}$/', $currentBlobs['b.php'] ?? '');
+
+        $manifest = $mirror->extractDiffManifest(40, $headSha, 'master', 'commits');
+        /** @var list<array{path: string, blob_sha: string}> $c1Files */
+        $c1Files = $manifest['commits'][0]['files'];
+        $commit1ABlob = $c1Files[0]['blob_sha'];
+        self::assertMatchesRegularExpression('/^[0-9a-f]{40}$/', $commit1ABlob);
+        self::assertNotSame($commit1ABlob, $currentBlobs['a.php']);
+
+        $this->seedMr(811, 40, 811, $headSha);
+        $store = new ReviewCheckpointStore($this->connection);
+        $controller = new CheckpointController(
+            new DbalMergeRequestRepository($this->connection),
+            new DbalDatasetRepository($this->connection),
+            $store,
+            $this->createFakeReviewActionClient(),
+            $this->createHealthService(),
+            $mirror,
+        );
+
+        // Save seen_files with Commit 1's intermediate blob SHA for a.php AND HEAD's blob SHA for b.php
+        $putReq = Request::create(
+            '/api/mrs/811/checkpoint',
+            'PUT',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => 'glpat-reviewer'],
+            (string) json_encode([
+                'head_sha' => $headSha,
+                'last_file_path' => 'b.php',
+                'scroll_offset' => 180,
+                'seen_files' => [
+                    'a.php' => $commit1ABlob,
+                    'b.php' => $currentBlobs['b.php'],
+                ],
+            ]),
+        );
+        self::assertSame(200, $controller->put(811, $putReq)->getStatusCode());
+
+        // Reopen MR at the SAME head_sha -> BOTH seen files are preserved (0 invalidated!)
+        $getReq = Request::create(
+            '/api/mrs/811/checkpoint',
+            'GET',
+            [],
+            [],
+            [],
+            ['HTTP_X_GITLAB_TOKEN' => 'glpat-reviewer'],
+        );
+        $getResp = $controller->get(811, $getReq);
+        self::assertSame(200, $getResp->getStatusCode());
+        $getBody = $this->decodeJson($getResp->getContent());
+        /** @var array<string, mixed> $cp */
+        $cp = $getBody['checkpoint'];
+        self::assertSame([], $cp['invalidated_files']);
+        self::assertSame(
+            ['a.php' => $commit1ABlob, 'b.php' => $currentBlobs['b.php']],
+            $cp['seen_files'],
+        );
+    }
+
     public function testTogglProxyRoundingAndHeaderForwarding(): void
     {
         self::assertSame(15, TogglController::roundBillableMinutes(1));
@@ -686,6 +803,203 @@ final class Phase4ApiTest extends TestCase
         self::assertSame(200, $resolveResp->getStatusCode());
         $resolveBody = $this->decodeJson($resolveResp->getContent());
         self::assertTrue($resolveBody['resolved']);
+    }
+
+    public function testDiscussionListPreservesRepliesOutdatedOriginalPositionGeneralAndResolvedThreads(): void
+    {
+        $this->seedMr(821, 10, 821, 'sha_821_new');
+        $rawDiscussions = [
+            // Pure system activity discussion -> skipped
+            [
+                'id' => 'd-sys',
+                'notes' => [
+                    ['id' => 200, 'system' => true, 'body' => 'added 2 commits'],
+                ],
+            ],
+            // Outdated diff discussion (position null, original_position populated) with reviewer + author reply
+            [
+                'id' => 'd-outdated',
+                'notes' => [
+                    [
+                        'id' => 201,
+                        'system' => false,
+                        'body' => 'Please extract an enum here.',
+                        'created_at' => '2026-12-28T10:00:00Z',
+                        'updated_at' => '2026-12-28T10:00:00Z',
+                        'resolvable' => true,
+                        'resolved' => false,
+                        'position' => null,
+                        'original_position' => [
+                            'old_path' => 'src/Old.php',
+                            'new_path' => 'src/Old.php',
+                            'old_line' => null,
+                            'new_line' => 42,
+                            'head_sha' => 'sha_821_old',
+                            'base_sha' => 'sha_base',
+                            'start_sha' => 'sha_base',
+                        ],
+                        'author' => ['id' => 2, 'name' => 'Reviewer', 'username' => 'rev', 'avatar_url' => null],
+                    ],
+                    [
+                        'id' => 202,
+                        'system' => false,
+                        'body' => 'Done in latest commit.',
+                        'created_at' => '2026-12-28T11:00:00Z',
+                        'updated_at' => '2026-12-28T11:00:00Z',
+                        'resolvable' => true,
+                        'resolved' => false,
+                        'author' => ['id' => 3, 'name' => 'Author', 'username' => 'auth', 'avatar_url' => null],
+                    ],
+                ],
+            ],
+            // General MR discussion (no position) + resolved with reply
+            [
+                'id' => 'd-general',
+                'notes' => [
+                    [
+                        'id' => 203,
+                        'system' => false,
+                        'body' => 'Overall looks great!',
+                        'created_at' => '2026-12-28T12:00:00Z',
+                        'updated_at' => '2026-12-28T12:00:00Z',
+                        'resolvable' => true,
+                        'resolved' => true,
+                        'author' => ['id' => 2, 'name' => 'Reviewer', 'username' => 'rev', 'avatar_url' => null],
+                    ],
+                    [
+                        'id' => 204,
+                        'system' => false,
+                        'body' => 'Thanks!',
+                        'created_at' => '2026-12-28T12:05:00Z',
+                        'updated_at' => '2026-12-28T12:05:00Z',
+                        'resolvable' => true,
+                        'resolved' => true,
+                        'author' => ['id' => 3, 'name' => 'Author', 'username' => 'auth', 'avatar_url' => null],
+                    ],
+                ],
+            ],
+        ];
+        $encoded = (string) json_encode($rawDiscussions);
+        $client = new class ($encoded) implements GitLabReviewActionClientInterface {
+            public function __construct(private readonly string $body)
+            {
+            }
+
+            public function verifyPersonalUser(string $personalToken): array
+            {
+                return [
+                    'status' => 200,
+                    'body' => '{"id":2,"name":"Bob","username":"bob"}',
+                    'seconds' => 0.01,
+                ];
+            }
+
+            public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function requestChangesMergeRequest(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                string $note = '',
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequestDiscussions(
+                int $projectId,
+                int $iid,
+                null|string $personalToken = null,
+            ): array {
+                return ['status' => 200, 'body' => $this->body, 'seconds' => 0.01];
+            }
+
+            public function createInlineDiscussion(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                array $payload,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function replyToDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                return ['status' => 204, 'body' => '', 'seconds' => 0.01];
+            }
+
+            public function resolveDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                bool $resolved,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+        };
+
+        $controller = new DiscussionController(
+            new DbalMergeRequestRepository($this->connection),
+            $client,
+            $this->createHealthService(),
+        );
+        $resp = $controller->list(821, Request::create('/api/mrs/821/discussions', 'GET'));
+        self::assertSame(200, $resp->getStatusCode());
+        $body = $this->decodeJson($resp->getContent());
+        /** @var list<array<string, mixed>> $discs */
+        $discs = $body['discussions'];
+        self::assertCount(2, $discs);
+
+        self::assertSame('d-outdated', $discs[0]['id']);
+        self::assertSame('src/Old.php', $discs[0]['file_path']);
+        self::assertSame(42, $discs[0]['new_line']);
+        self::assertSame('sha_821_old', $discs[0]['head_sha']);
+        self::assertFalse($discs[0]['resolved']);
+        /** @var array<string, mixed> $pos */
+        $pos = $discs[0]['position'];
+        self::assertSame('src/Old.php', $pos['new_path']);
+        /** @var list<array<string, mixed>> $outdatedNotes */
+        $outdatedNotes = $discs[0]['notes'];
+        self::assertCount(2, $outdatedNotes);
+        self::assertSame('Done in latest commit.', $outdatedNotes[1]['body']);
+
+        self::assertSame('d-general', $discs[1]['id']);
+        self::assertNull($discs[1]['file_path']);
+        self::assertNull($discs[1]['position']);
+        self::assertTrue($discs[1]['resolved']);
+        /** @var list<array<string, mixed>> $genNotes */
+        $genNotes = $discs[1]['notes'];
+        self::assertCount(2, $genNotes);
+        self::assertSame('Thanks!', $genNotes[1]['body']);
     }
 
     public function testDiscussionCreateUsesCallerPersonalPatAndSurfaces403ScopeWithRedaction(): void

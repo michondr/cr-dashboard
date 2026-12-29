@@ -430,11 +430,132 @@ function resetPhase4State() {
     coverageOverrides = new Map();
     loggedTogglEntries = [];
 
-    // Pre-seed one realistic inline discussion on MR 201, 204, and 207
+    // Pre-seed one realistic inline discussion on MR 201 and 204, plus a rich returned-MR discussion set on MR 207
     for (const mrId of [201, 204, 207]) {
         const mrObj = (fixture.mrs || []).find((m) => Number(m.id) === mrId);
         const mrBase = String((mrObj && mrObj.web_url) || `https://gitlab.example.test/group/app/-/merge_requests/${mrId}`).replace(/\/+$/, '');
         const noteId = mrId * 100 + 1;
+        if (mrId === 207) {
+            mrDiscussions.set(mrId, [
+                {
+                    id: 'disc_207_1',
+                    file_path: 'src/Service/ReviewHandler.php',
+                    old_path: 'src/Service/ReviewHandler.php',
+                    old_line: null,
+                    new_line: 21,
+                    line_no: 21,
+                    head_sha: 'deadbeef0000',
+                    base_sha: 'base0000',
+                    start_sha: 'base0000',
+                    resolvable: true,
+                    resolved: false,
+                    notes: [
+                        {
+                            id: String(noteId),
+                            web_url: `${mrBase}#note_${noteId}`,
+                            body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
+                            created_at: '2026-11-24T13:10:00+00:00',
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                        },
+                        {
+                            id: String(noteId + 1),
+                            web_url: `${mrBase}#note_${noteId + 1}`,
+                            body: 'Good catch — extracted to RuntimeConfig::maxRetries() in the latest commit.',
+                            created_at: '2026-11-24T14:05:00+00:00',
+                            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+                        },
+                    ],
+                },
+                {
+                    id: 'disc_207_outdated_file',
+                    file_path: 'src/Service/ReviewHandler.php',
+                    old_path: 'src/Service/ReviewHandler.php',
+                    old_line: null,
+                    new_line: 999,
+                    line_no: 999,
+                    head_sha: 'deadbeef0000',
+                    base_sha: 'base0000',
+                    start_sha: 'base0000',
+                    resolvable: true,
+                    resolved: false,
+                    notes: [
+                        {
+                            id: String(noteId + 10),
+                            web_url: `${mrBase}#note_${noteId + 10}`,
+                            body: 'Old line 999 guard looked unreachable before the rebase.',
+                            created_at: '2026-11-24T13:15:00+00:00',
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                        },
+                        {
+                            id: String(noteId + 11),
+                            web_url: `${mrBase}#note_${noteId + 11}`,
+                            body: 'Removed that dead branch during the rework.',
+                            created_at: '2026-11-24T14:08:00+00:00',
+                            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+                        },
+                    ],
+                },
+                {
+                    id: 'disc_207_general',
+                    file_path: null,
+                    old_path: null,
+                    old_line: null,
+                    new_line: null,
+                    line_no: null,
+                    head_sha: null,
+                    base_sha: null,
+                    start_sha: null,
+                    resolvable: true,
+                    resolved: false,
+                    notes: [
+                        {
+                            id: String(noteId + 20),
+                            web_url: `${mrBase}#note_${noteId + 20}`,
+                            body: 'General MR question: did we verify migration rollback on staging?',
+                            created_at: '2026-11-24T13:20:00+00:00',
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                        },
+                        {
+                            id: String(noteId + 21),
+                            web_url: `${mrBase}#note_${noteId + 21}`,
+                            body: 'Yes, ran migrate down + up cleanly on staging.',
+                            created_at: '2026-11-24T14:12:00+00:00',
+                            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+                        },
+                    ],
+                },
+                {
+                    id: 'disc_207_removed_file',
+                    file_path: 'src/Service/DeletedAfterRework.php',
+                    old_path: 'src/Service/DeletedAfterRework.php',
+                    old_line: null,
+                    new_line: 14,
+                    line_no: 14,
+                    head_sha: 'deadbeef0000',
+                    base_sha: 'base0000',
+                    start_sha: 'base0000',
+                    resolvable: true,
+                    resolved: true,
+                    notes: [
+                        {
+                            id: String(noteId + 30),
+                            web_url: `${mrBase}#note_${noteId + 30}`,
+                            body: 'Please drop this temporary adapter file before merge.',
+                            created_at: '2026-11-24T13:25:00+00:00',
+                            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+                        },
+                        {
+                            id: String(noteId + 31),
+                            web_url: `${mrBase}#note_${noteId + 31}`,
+                            body: 'Confirmed deleted in the latest push!',
+                            created_at: '2026-11-24T14:18:00+00:00',
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                        },
+                    ],
+                },
+            ]);
+            continue;
+        }
         mrDiscussions.set(mrId, [
             {
                 id: `disc_${mrId}_1`,

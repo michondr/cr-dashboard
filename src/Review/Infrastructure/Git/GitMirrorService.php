@@ -259,6 +259,7 @@ final class GitMirrorService
             '--git-dir=' . $repoPath,
             'diff',
             '--raw',
+            '--no-abbrev',
             '--find-renames',
             sprintf('%s..%s', $baseSha, trim($headSha)),
         ]);
@@ -475,6 +476,7 @@ final class GitMirrorService
                 '--git-dir=' . $repoPath,
                 'diff',
                 '--raw',
+                '--no-abbrev',
                 '--find-renames',
                 $range,
             ]);
@@ -682,6 +684,7 @@ final class GitMirrorService
                 '--git-dir=' . $repoPath,
                 'diff',
                 '--raw',
+                '--no-abbrev',
                 '--find-renames',
                 $range,
                 '--',
@@ -999,6 +1002,7 @@ final class GitMirrorService
             '--git-dir=' . $repoPath,
             'diff',
             '--raw',
+            '--no-abbrev',
             '--find-renames',
             $range,
         ]);

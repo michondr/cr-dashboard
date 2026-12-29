@@ -98,24 +98,32 @@ final class CheckpointController
 
         $changedPaths = [];
         $currentBlobs = [];
-        if (
-            $this->gitMirror !== null
-            && $this->gitMirror->hasMirror($projectId)
+        $savedHeadSha = $checkpoint['head_sha'];
+        $headChanged = $savedHeadSha !== null
+            && $savedHeadSha !== ''
             && $currentHeadSha !== null
             && $currentHeadSha !== ''
+            && $savedHeadSha !== $currentHeadSha;
+
+        if (
+            $headChanged
+            && $this->gitMirror !== null
+            && $this->gitMirror->hasMirror($projectId)
         ) {
             $currentBlobs = $this->gitMirror->currentFileBlobShas($projectId, $currentHeadSha, $targetBranch);
-            $savedHeadSha = $checkpoint['head_sha'];
-            if ($savedHeadSha !== null && $savedHeadSha !== '' && $savedHeadSha !== $currentHeadSha) {
-                $changedPaths = $this->gitMirror->changedFilesBetween($projectId, $savedHeadSha, $currentHeadSha);
-            }
+            $changedPaths = $this->gitMirror->changedFilesBetween($projectId, $savedHeadSha, $currentHeadSha);
         }
 
-        $invalidation = ReviewCheckpointStore::applySelectiveInvalidation(
-            $checkpoint['seen_files'],
-            $currentBlobs,
-            $changedPaths,
-        );
+        $invalidation = $headChanged
+            ? ReviewCheckpointStore::applySelectiveInvalidation(
+                $checkpoint['seen_files'],
+                $currentBlobs,
+                $changedPaths,
+            )
+            : [
+                'seen_files' => $checkpoint['seen_files'],
+                'invalidated_files' => [],
+            ];
 
         if ($invalidation['invalidated_files'] !== []) {
             $checkpoint = $this->checkpoints->save(

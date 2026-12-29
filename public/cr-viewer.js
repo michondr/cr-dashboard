@@ -183,6 +183,7 @@ export function collectMyDiscussions(discussions, currentUser = null, sessionNot
             ? `${filePath}${lineNo != null ? `:${lineNo}` : ''}`
             : 'General comment';
         const resolved = Boolean(disc.resolved);
+        const resolvable = disc.resolvable !== false;
 
         for (const note of disc.notes) {
             if (!isOwnDiscussionNote(note, currentUser, sessionNoteIds)) continue;
@@ -192,6 +193,7 @@ export function collectMyDiscussions(discussions, currentUser = null, sessionNot
                 filePath,
                 lineNo,
                 locationLabel,
+                resolvable,
                 resolved,
                 body: String(note.body || ''),
                 webUrl: resolveNoteWebUrl(note, mrWebUrl),
@@ -201,6 +203,167 @@ export function collectMyDiscussions(discussions, currentUser = null, sessionNot
         }
     }
     return items;
+}
+
+/**
+ * Collects all discussion threads where the current reviewer authored at least
+ * one note (root or reply), preserving the full chronological `notes[]` list
+ * (including replies from other participants such as the MR author).
+ */
+export function collectMyDiscussionThreads(discussions, currentUser = null, sessionNoteIds = null, mrWebUrl = '') {
+    if (!Array.isArray(discussions) || discussions.length === 0) return [];
+    const threads = [];
+    for (const disc of discussions) {
+        if (!disc || !Array.isArray(disc.notes) || disc.notes.length === 0) continue;
+        const normalizedNotes = disc.notes.map((note) => {
+            const author = note && typeof note.author === 'object' && note.author ? note.author : {};
+            return {
+                id: String(note?.id || ''),
+                body: String(note?.body || ''),
+                authorName: String(author.name || 'Reviewer'),
+                authorUsername: String(author.username || ''),
+                createdAt: String(note?.created_at || ''),
+                updatedAt: String(note?.updated_at || ''),
+                webUrl: resolveNoteWebUrl(note, mrWebUrl),
+                isOwn: isOwnDiscussionNote(note, currentUser, sessionNoteIds),
+            };
+        });
+        const ownNotes = normalizedNotes.filter((n) => n.isOwn);
+        if (ownNotes.length === 0) continue;
+
+        const filePath = typeof disc.file_path === 'string' && disc.file_path.trim() !== ''
+            ? disc.file_path.trim()
+            : null;
+        const lineNo = disc.new_line ?? disc.old_line ?? disc.line_no ?? null;
+        const locationLabel = filePath
+            ? `${filePath}${lineNo != null ? `:${lineNo}` : ''}`
+            : 'General comment';
+
+        threads.push({
+            discussionId: String(disc.id || ''),
+            filePath,
+            lineNo,
+            locationLabel,
+            resolvable: disc.resolvable !== false,
+            resolved: Boolean(disc.resolved),
+            webUrl: normalizedNotes[0]?.webUrl || null,
+            notes: normalizedNotes,
+            ownNotes,
+        });
+    }
+    return threads;
+}
+
+function discussionLineMatchesHunks(disc, fileDiff) {
+    if (!disc || !fileDiff || !Array.isArray(fileDiff.hunks) || fileDiff.hunks.length === 0) {
+        return false;
+    }
+    for (const hunk of fileDiff.hunks) {
+        for (const line of hunk.lines || []) {
+            const oldNo = line.old_no ?? line.oldNo ?? null;
+            const newNo = line.new_no ?? line.newNo ?? null;
+            if (disc.new_line != null) {
+                if (newNo != null && disc.new_line === newNo) return true;
+            } else if (disc.old_line != null) {
+                if (oldNo != null && disc.old_line === oldNo) return true;
+            } else if (disc.line_no != null) {
+                if (disc.line_no === newNo || (newNo == null && disc.line_no === oldNo)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Pure 3-tier discussion placement engine guaranteeing 0 dropped human discussions:
+ *  - Tier 1 (`inlineByFileKey`): discussions whose file is in `virtualItems` and
+ *    whose line matches a rendered hunk line in the chosen file card.
+ *  - Tier 2 (`outdatedByFileKey`): discussions whose file is in `virtualItems`
+ *    but whose line no longer matches any hunk in the current diff.
+ *  - Tier 3 (`mrLevel`): general MR discussions (no file position) AND outdated
+ *    discussions whose file is no longer present in the current diff at all.
+ */
+export function classifyDiscussionPlacements(discussions, virtualItems, fileDiffCache = null, currentHeadSha = '') {
+    const assignedByFileKey = new Map();
+    const inlineByFileKey = new Map();
+    const outdatedByFileKey = new Map();
+    const mrLevel = [];
+
+    if (!Array.isArray(discussions) || discussions.length === 0) {
+        return { assignedByFileKey, inlineByFileKey, outdatedByFileKey, mrLevel, currentHeadSha };
+    }
+
+    const items = Array.isArray(virtualItems) ? virtualItems : [];
+    const getCachedFile = (key) => (fileDiffCache && typeof fileDiffCache.get === 'function' ? fileDiffCache.get(key) : null);
+
+    const pushToMap = (map, key, disc) => {
+        let arr = map.get(key);
+        if (!arr) {
+            arr = [];
+            map.set(key, arr);
+        }
+        arr.push(disc);
+    };
+
+    for (const disc of discussions) {
+        if (!disc || !Array.isArray(disc.notes) || disc.notes.length === 0) continue;
+
+        const candidatePaths = new Set();
+        for (const p of [disc.file_path, disc.old_path, disc.position?.new_path, disc.position?.old_path]) {
+            if (typeof p === 'string' && p.trim() !== '') {
+                candidatePaths.add(p.trim());
+            }
+        }
+
+        if (candidatePaths.size === 0) {
+            mrLevel.push(disc);
+            continue;
+        }
+
+        const matchingItems = items.filter(
+            (it) => candidatePaths.has(it.path) || (it.oldPath && candidatePaths.has(it.oldPath)),
+        );
+        if (matchingItems.length === 0) {
+            mrLevel.push(disc);
+            continue;
+        }
+
+        // Pick a single best target file card (never duplicate a thread across commits):
+        // 1) exact commit SHA match, 2) hydrated card whose hunks contain the line,
+        // 3) latest commit card touching that file in the MR.
+        let targetItem = null;
+        if (disc.head_sha) {
+            targetItem = matchingItems.find((it) => it.commitSha === disc.head_sha) || null;
+        }
+        if (!targetItem) {
+            targetItem = matchingItems.find((it) => {
+                const cached = getCachedFile(it.key);
+                return cached ? discussionLineMatchesHunks(disc, cached) : false;
+            }) || null;
+        }
+        if (!targetItem) {
+            targetItem = matchingItems[matchingItems.length - 1];
+        }
+
+        pushToMap(assignedByFileKey, targetItem.key, disc);
+
+        const cachedFile = getCachedFile(targetItem.key);
+        if (cachedFile) {
+            if (discussionLineMatchesHunks(disc, cachedFile)) {
+                pushToMap(inlineByFileKey, targetItem.key, disc);
+            } else {
+                pushToMap(outdatedByFileKey, targetItem.key, disc);
+            }
+        }
+    }
+
+    return {
+        assignedByFileKey,
+        inlineByFileKey,
+        outdatedByFileKey,
+        mrLevel,
+        currentHeadSha,
+    };
 }
 
 /**
@@ -603,7 +766,7 @@ export class CrViewerController {
         this.fileAnchors = [];
         this.openComposerKey = null;
         this.composerDrafts = new Map();
-        this.collapsedDiscussions = new Set();
+        this.discussionCollapsedOverrides = new Map();
         this.sessionNoteIds = new Set();
         this.editingNoteKey = null;
         this.editingNoteFileKey = null;
@@ -621,6 +784,34 @@ export class CrViewerController {
         this.boundKeydown = (e) => this.handleKeydown(e);
         this.boundKeyup = (e) => this.handleKeyup(e);
         this.boundStopKeyScroll = () => this.stopKeyScrollLoop();
+        this.vimHelpDownOutside = false;
+        this.boundVimHelpPointerDown = (e) => {
+            if (!this.mr || !this.showVimHelp) {
+                this.vimHelpDownOutside = false;
+                return;
+            }
+            const pop = this.root.querySelector('#vim-help-popover');
+            const toggleBtn = this.root.querySelector('#btn-cr-vim-help');
+            const inPop = Boolean(pop && pop.contains(e.target));
+            const inBtn = Boolean(toggleBtn && toggleBtn.contains(e.target));
+            this.vimHelpDownOutside = !inPop && !inBtn;
+        };
+        this.boundVimHelpClick = (e) => {
+            if (!this.mr || !this.showVimHelp) {
+                this.vimHelpDownOutside = false;
+                return;
+            }
+            const pop = this.root.querySelector('#vim-help-popover');
+            const toggleBtn = this.root.querySelector('#btn-cr-vim-help');
+            const inPop = Boolean(pop && pop.contains(e.target));
+            const inBtn = Boolean(toggleBtn && toggleBtn.contains(e.target));
+            const shouldClose = this.vimHelpDownOutside && !inPop && !inBtn;
+            this.vimHelpDownOutside = false;
+            if (shouldClose) {
+                this.showVimHelp = false;
+                this.renderVimHelpOverlay();
+            }
+        };
         this.boundResize = () => {
             if (this.mr) {
                 this.syncAllCommitStickyHeights();
@@ -632,6 +823,9 @@ export class CrViewerController {
         window.addEventListener('keyup', this.boundKeyup);
         window.addEventListener('blur', this.boundStopKeyScroll);
         document.addEventListener('visibilitychange', this.boundStopKeyScroll);
+        document.addEventListener('pointerdown', this.boundVimHelpPointerDown);
+        document.addEventListener('mousedown', this.boundVimHelpPointerDown);
+        document.addEventListener('click', this.boundVimHelpClick);
         window.addEventListener('resize', this.boundResize);
         window.addEventListener('beforeunload', () => this.flushCheckpointBeacon());
     }
@@ -644,6 +838,125 @@ export class CrViewerController {
         return Array.isArray(this.discussions) ? this.discussions : [];
     }
 
+    rehydrateFilesForPath(filePath) {
+        for (const item of this.virtualItems) {
+            if (!filePath || item.path === filePath) {
+                if (item.mounted) {
+                    this.rehydrateSingleItem(item.key);
+                }
+            }
+        }
+        this.refreshItemHeaderBadges();
+        this.scheduleMinimapDraw();
+    }
+
+    async deleteDiscussionNoteById(discussionId, noteId, { silentToast = false } = {}) {
+        if (!this.mr) {
+            return { ok: false, error: 'No active merge request.' };
+        }
+        const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+        if (!pat) {
+            if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+            return { ok: false, error: 'Personal GitLab PAT required to delete notes.' };
+        }
+        try {
+            triggerApiShot('gitlab');
+            const resp = await fetch(
+                `/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(discussionId))}/notes/${encodeURIComponent(String(noteId))}`,
+                {
+                    method: 'DELETE',
+                    headers: { 'X-GitLab-Token': pat },
+                },
+            );
+            const respBody = await resp.json().catch(() => ({}));
+            if (respBody.vpn_down && this.deps.onVpnDown) {
+                this.deps.onVpnDown(respBody.error || 'GitLab unreachable.');
+                return { ok: false, error: respBody.error || 'GitLab unreachable.' };
+            }
+            if (!resp.ok || !respBody.ok) {
+                return { ok: false, error: respBody.error || `Failed to delete note (HTTP ${resp.status}).` };
+            }
+            const disc = this.discussions.find((d) => String(d.id) === String(discussionId));
+            const filePath = disc && typeof disc.file_path === 'string' ? disc.file_path : null;
+            if (disc) {
+                disc.notes = (disc.notes || []).filter((n) => String(n.id) !== String(noteId));
+                if (disc.notes.length === 0) {
+                    this.discussions = this.discussions.filter((d) => String(d.id) !== String(discussionId));
+                }
+            }
+            this.sessionNoteIds.delete(String(noteId));
+            if (this.confirmDeleteNoteKey === `${discussionId}::${noteId}`) {
+                this.confirmDeleteNoteKey = null;
+                this.confirmDeleteFileKey = null;
+                this.deletingNoteError = '';
+            }
+            if (this.editingNoteKey === `${discussionId}::${noteId}`) {
+                this.editingNoteKey = null;
+                this.editingNoteFileKey = null;
+                this.editingNoteDraft = '';
+                this.editingNoteError = '';
+            }
+            this.recomputeDiscussionPlacements();
+            this.renderMrDiscussionsSection();
+            this.rehydrateFilesForPath(filePath);
+            if (!silentToast) {
+                this.deps.onToast?.('Discussion note deleted', 'info');
+            }
+            return { ok: true };
+        } catch (err) {
+            return { ok: false, error: err && err.message ? err.message : 'Failed to delete note.' };
+        }
+    }
+
+    async setDiscussionResolvedById(discussionId, nextResolved, { silentToast = false } = {}) {
+        if (!this.mr) {
+            return { ok: false, error: 'No active merge request.' };
+        }
+        const pat = this.deps.getPersonalPat ? this.deps.getPersonalPat() : '';
+        if (!pat) {
+            if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
+            return { ok: false, error: 'Personal GitLab PAT required to resolve discussions.' };
+        }
+        const resolvedBool = Boolean(nextResolved);
+        try {
+            triggerApiShot('gitlab');
+            const resp = await fetch(
+                `/api/mrs/${encodeURIComponent(String(this.mr.id))}/discussions/${encodeURIComponent(String(discussionId))}`,
+                {
+                    method: 'PATCH',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-GitLab-Token': pat,
+                    },
+                    body: JSON.stringify({ resolved: resolvedBool }),
+                },
+            );
+            const respBody = await resp.json().catch(() => ({}));
+            if (respBody.vpn_down && this.deps.onVpnDown) {
+                this.deps.onVpnDown(respBody.error || 'GitLab unreachable.');
+                return { ok: false, error: respBody.error || 'GitLab unreachable.' };
+            }
+            if (!resp.ok || !respBody.ok) {
+                return { ok: false, error: respBody.error || `Failed to update discussion (HTTP ${resp.status}).` };
+            }
+            const disc = this.discussions.find((d) => String(d.id) === String(discussionId));
+            const filePath = disc && typeof disc.file_path === 'string' ? disc.file_path : null;
+            if (disc) {
+                disc.resolved = resolvedBool;
+                this.discussionCollapsedOverrides.set(String(disc.id), resolvedBool);
+            }
+            this.recomputeDiscussionPlacements();
+            this.renderMrDiscussionsSection();
+            this.rehydrateFilesForPath(filePath);
+            if (!silentToast) {
+                this.deps.onToast?.(resolvedBool ? 'Discussion thread resolved' : 'Discussion thread reopened', 'info');
+            }
+            return { ok: true, resolved: resolvedBool };
+        } catch (err) {
+            return { ok: false, error: err && err.message ? err.message : 'Failed to update discussion.' };
+        }
+    }
+
     getCurrentReviewerIdentity() {
         const verified = this.deps.getVerifiedPatUser ? this.deps.getVerifiedPatUser() : null;
         if (verified && (verified.username || verified.id)) {
@@ -653,13 +966,81 @@ export class CrViewerController {
         return active && (active.username || active.id) ? active : null;
     }
 
-    refreshPrefs() {
-        this.prefs = loadViewerPrefs();
-        if (this.mr) {
-            this.render();
-            this.renderDiffShell();
-            this.updateVirtualWindow();
+    async setDiffMode(nextMode, { persist = true } = {}) {
+        const normalized = nextMode === 'squashed' ? 'squashed' : 'commits';
+        if (this.diffMode === normalized) return;
+        this.diffMode = normalized;
+        if (persist) {
+            this.prefs = saveViewerPrefs({ ...this.prefs, defaultDiffMode: normalized });
         }
+        if (!this.mr) return;
+        const diffToken = ++this.diffToken;
+        this.resetDiffRuntimeState(this.mr);
+        this.render();
+        await this.loadDiffManifestAndStream(this.mr, diffToken);
+    }
+
+    setDiffLayout(nextLayout, { persist = true } = {}) {
+        const normalized = nextLayout === 'split' ? 'split' : 'unified';
+        if (this.diffLayout === normalized) return;
+        const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
+        this.diffLayout = normalized;
+        if (persist) {
+            this.prefs = saveViewerPrefs({ ...this.prefs, diffLayout: normalized });
+        }
+        if (!this.mr) return;
+        // Recompute estimates for unmeasured items & rehydrate only mounted files!
+        for (const item of this.virtualItems) {
+            item.measuredHeight = null;
+            item.estimatedHeight = estimateFileBodyHeight(item.meta, normalized);
+            if (!item.mounted && !item.collapsed) {
+                item.bodyEl.style.minHeight = `${item.estimatedHeight}px`;
+            }
+        }
+        this.rehydrateMountedItems();
+        const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+        if (scrollerAfter) {
+            scrollerAfter.scrollTop = prevScroll;
+            this.updateVirtualWindow();
+            this.syncMinimapViewport();
+        }
+    }
+
+    refreshPrefs() {
+        const prevPrefs = this.prefs || {};
+        const nextPrefs = loadViewerPrefs();
+        this.prefs = nextPrefs;
+        if (!this.mr) return;
+
+        const nextMode = nextPrefs.defaultDiffMode === 'squashed' ? 'squashed' : 'commits';
+        const nextLayout = nextPrefs.diffLayout === 'split' ? 'split' : 'unified';
+        const modeChanged = nextMode !== this.diffMode;
+        const layoutChanged = nextLayout !== this.diffLayout;
+        const minimapChanged = (nextPrefs.minimapPosition || 'right') !== (prevPrefs.minimapPosition || 'right');
+        const placementChanged = (nextPrefs.testPlacement || 'end') !== (prevPrefs.testPlacement || 'end');
+        const patternsChanged = JSON.stringify(nextPrefs.testPatterns || []) !== JSON.stringify(prevPrefs.testPatterns || []);
+
+        if (modeChanged) {
+            this.diffLayout = nextLayout;
+            void this.setDiffMode(nextMode, { persist: false });
+            return;
+        }
+
+        if (layoutChanged && !minimapChanged && !placementChanged && !patternsChanged) {
+            this.setDiffLayout(nextLayout, { persist: false });
+            return;
+        }
+
+        const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
+        this.diffLayout = nextLayout;
+        this.render();
+        this.renderDiffShell();
+        const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
+        if (scrollerAfter) {
+            scrollerAfter.scrollTop = prevScroll;
+        }
+        this.updateVirtualWindow();
+        this.scheduleMinimapDraw();
     }
 
     refreshShortcuts() {
@@ -712,7 +1093,7 @@ export class CrViewerController {
         this.openComposerKey = null;
         this.composerDrafts = new Map();
         this.showVimHelp = false;
-        this.collapsedDiscussions = new Set();
+        this.discussionCollapsedOverrides = new Map();
         this.sessionNoteIds = new Set();
         this.editingNoteKey = null;
         this.editingNoteFileKey = null;
@@ -723,6 +1104,8 @@ export class CrViewerController {
         this.deletingNoteError = '';
         this.mrDescription = typeof mr.description === 'string' ? mr.description : '';
         this.descriptionCollapsed = false;
+        this.mrDiscussionsCollapsed = null;
+        this.discussionPlacements = null;
         this.expandedCommitShas = new Set();
         this.minimapLayout = null;
         this.hoveredCommitSha = null;
@@ -752,6 +1135,8 @@ export class CrViewerController {
 
         if (token !== this.openToken || !this.mr) return;
         this.initialLoadsSettled = true;
+        this.syncSeenStateToShell();
+        this.updateCheckpointStatusBadge(false);
         this.restoreCheckpointPosition();
         this.settlePendingRestoreIfReady();
     }
@@ -1276,6 +1661,8 @@ export class CrViewerController {
             if (token !== this.openToken) return;
             if (resp.ok && body && Array.isArray(body.discussions)) {
                 this.discussions = body.discussions;
+                this.recomputeDiscussionPlacements();
+                this.renderMrDiscussionsSection();
                 this.refreshItemHeaderBadges();
                 this.rehydrateMountedItems();
                 this.reapplyPendingRestoreAnchor();
@@ -1754,8 +2141,12 @@ export class CrViewerController {
     updateCheckpointStatusBadge(flashSaved = false) {
         const badge = this.root.querySelector('#cr-cp-status');
         if (!badge || !this.mr) return;
-        const seenCount = Object.keys(this.checkpoint?.seen_files || {}).length;
-        const totalUnique = this.uniqueFilePaths().length;
+        const uniquePaths = this.uniqueFilePaths();
+        const seenMap = this.checkpoint?.seen_files || {};
+        const seenCount = uniquePaths.length > 0
+            ? uniquePaths.filter((p) => Boolean(seenMap[p])).length
+            : Object.keys(seenMap).length;
+        const totalUnique = uniquePaths.length;
         const suffix = flashSaved ? ' · Saved' : '';
         if (this.checkpointFallback) {
             badge.textContent = `Saved to localStorage · ${seenCount}/${totalUnique} seen${suffix}`;
@@ -1849,64 +2240,6 @@ export class CrViewerController {
         // Right header controls
         const right = el('div', 'cr-header-right');
 
-        const modeGroup = el('div', 'seg-control');
-        modeGroup.id = 'cr-diff-mode-switch';
-        modeGroup.setAttribute('aria-label', 'Diff stream mode');
-        const btnCommits = el('button', `seg-option ${this.diffMode === 'commits' ? 'active' : ''}`, 'Commit-by-commit');
-        const btnSquash = el('button', `seg-option ${this.diffMode === 'squashed' ? 'active' : ''}`, 'Squashed');
-        btnCommits.type = 'button';
-        btnSquash.type = 'button';
-        btnCommits.dataset.mode = 'commits';
-        btnSquash.dataset.mode = 'squashed';
-        const switchMode = async (nextMode) => {
-            if (this.diffMode === nextMode) return;
-            this.diffMode = nextMode;
-            this.prefs = saveViewerPrefs({ ...this.prefs, defaultDiffMode: nextMode });
-            const diffToken = ++this.diffToken;
-            this.resetDiffRuntimeState(this.mr);
-            this.render();
-            await this.loadDiffManifestAndStream(this.mr, diffToken);
-        };
-        btnCommits.addEventListener('click', () => switchMode('commits'));
-        btnSquash.addEventListener('click', () => switchMode('squashed'));
-        modeGroup.append(btnCommits, btnSquash);
-
-        const layoutGroup = el('div', 'seg-control');
-        layoutGroup.id = 'cr-diff-layout-switch';
-        layoutGroup.setAttribute('aria-label', 'Diff layout');
-        const btnUnified = el('button', `seg-option ${this.diffLayout === 'unified' ? 'active' : ''}`, 'Unified');
-        const btnSplit = el('button', `seg-option ${this.diffLayout === 'split' ? 'active' : ''}`, 'Side-by-side');
-        btnUnified.type = 'button';
-        btnSplit.type = 'button';
-        btnUnified.dataset.layout = 'unified';
-        btnSplit.dataset.layout = 'split';
-        const setLayout = (nextLayout) => {
-            if (this.diffLayout === nextLayout) return;
-            const prevScroll = this.root.querySelector('#cr-diff-scroll')?.scrollTop || 0;
-            this.diffLayout = nextLayout;
-            this.prefs = saveViewerPrefs({ ...this.prefs, diffLayout: nextLayout });
-            btnUnified.classList.toggle('active', nextLayout === 'unified');
-            btnSplit.classList.toggle('active', nextLayout === 'split');
-            // Recompute estimates for unmeasured items & rehydrate only mounted files!
-            for (const item of this.virtualItems) {
-                item.measuredHeight = null;
-                item.estimatedHeight = estimateFileBodyHeight(item.meta, nextLayout);
-                if (!item.mounted && !item.collapsed) {
-                    item.bodyEl.style.minHeight = `${item.estimatedHeight}px`;
-                }
-            }
-            this.rehydrateMountedItems();
-            const scrollerAfter = this.root.querySelector('#cr-diff-scroll');
-            if (scrollerAfter) {
-                scrollerAfter.scrollTop = prevScroll;
-                this.updateVirtualWindow();
-                this.syncMinimapViewport();
-            }
-        };
-        btnUnified.addEventListener('click', () => setLayout('unified'));
-        btnSplit.addEventListener('click', () => setLayout('split'));
-        layoutGroup.append(btnUnified, btnSplit);
-
         const reqChangesBtn = el('button', 'btn btn-danger-outline');
         reqChangesBtn.id = 'btn-cr-request-changes';
         reqChangesBtn.type = 'button';
@@ -1919,7 +2252,19 @@ export class CrViewerController {
         approveBtn.textContent = 'Approve';
         approveBtn.addEventListener('click', () => this.deps.onReviewAction(this.mr, 'approve'));
 
-        right.append(modeGroup, layoutGroup, reqChangesBtn, approveBtn);
+        const settingsBtn = el('button', 'icon-btn');
+        settingsBtn.id = 'btn-cr-settings';
+        settingsBtn.type = 'button';
+        settingsBtn.title = 'Settings & Setup';
+        settingsBtn.setAttribute('aria-label', 'Settings');
+        settingsBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M13.2 8a5.2 5.2 0 0 0-.1-.9l1.4-1.1-1.3-2.2-1.7.7a5 5 0 0 0-1.5-.9L9.7 1.8H7.1l-.3 1.8a5 5 0 0 0-1.5.9l-1.7-.7-1.3 2.2 1.4 1.1a5.2 5.2 0 0 0 0 1.8l-1.4 1.1 1.3 2.2 1.7-.7a5 5 0 0 0 1.5.9l.3 1.8h2.6l.3-1.8a5 5 0 0 0 1.5-.9l1.7.7 1.3-2.2-1.4-1.1c.1-.3.1-.6.1-.9z"/></svg>`;
+        settingsBtn.addEventListener('click', () => {
+            if (this.deps.onOpenSettings) {
+                this.deps.onOpenSettings();
+            }
+        });
+
+        right.append(reqChangesBtn, approveBtn, settingsBtn);
         header.append(left, right);
         this.root.appendChild(header);
 
@@ -2147,22 +2492,95 @@ export class CrViewerController {
         return Boolean(this.checkpoint?.seen_files?.[filePath]);
     }
 
+    recomputeDiscussionPlacements() {
+        this.discussionPlacements = classifyDiscussionPlacements(
+            this.discussions,
+            this.virtualItems,
+            this.fileDiffCache,
+            this.diffState?.head_sha || this.mr?.head_sha || '',
+        );
+        return this.discussionPlacements;
+    }
+
     discussionsCountForFile(filePath, commitSha) {
-        let count = 0;
-        for (const d of this.discussions) {
-            if (d.file_path !== filePath) continue;
-            if (
-                commitSha !== 'squashed'
-                && d.head_sha
-                && commitSha
-                && d.head_sha !== commitSha
-                && d.head_sha !== this.diffState?.head_sha
-            ) {
-                continue;
-            }
-            count++;
+        if (!this.discussionPlacements) {
+            this.recomputeDiscussionPlacements();
         }
-        return count;
+        const key = `${commitSha}::${filePath}`;
+        const assigned = this.discussionPlacements?.assignedByFileKey?.get(key);
+        return assigned ? assigned.length : 0;
+    }
+
+    renderMrDiscussionsSection() {
+        const slot = this.root.querySelector('#cr-mr-discussions-slot');
+        if (!slot) return;
+        if (!this.discussionPlacements) {
+            this.recomputeDiscussionPlacements();
+        }
+        const mrDiscs = this.discussionPlacements?.mrLevel || [];
+        slot.textContent = '';
+        if (mrDiscs.length === 0) {
+            slot.hidden = true;
+            return;
+        }
+
+        const unresolvedCount = mrDiscs.filter((d) => !d.resolved).length;
+        const isCollapsed = this.mrDiscussionsCollapsed !== null
+            ? this.mrDiscussionsCollapsed
+            : unresolvedCount === 0;
+
+        slot.hidden = false;
+        const section = el('section', `cr-mr-discussions${isCollapsed ? ' is-collapsed' : ''}`);
+        section.id = 'cr-mr-discussions';
+        section.setAttribute('aria-label', 'Merge request discussions');
+
+        const head = el('div', 'cr-mr-disc-head');
+        const titleWrap = el('div', 'cr-mr-disc-title-wrap');
+        titleWrap.appendChild(el('span', 'cr-mr-desc-label', `MR Discussions (${mrDiscs.length})`));
+        if (unresolvedCount > 0) {
+            titleWrap.appendChild(el('span', 'disc-status-pill is-open', `${unresolvedCount} unresolved`));
+        } else {
+            titleWrap.appendChild(el('span', 'disc-status-pill is-resolved', 'All resolved'));
+        }
+
+        const toggle = el('button', 'btn btn-ghost btn-xs cr-mr-desc-toggle', isCollapsed ? 'Expand' : 'Collapse');
+        toggle.id = 'btn-cr-mr-disc-toggle';
+        toggle.type = 'button';
+        toggle.setAttribute('aria-expanded', String(!isCollapsed));
+        toggle.setAttribute('aria-controls', 'cr-mr-discussions-body');
+
+        const body = el('div', 'cr-mr-disc-body');
+        body.id = 'cr-mr-discussions-body';
+        body.hidden = isCollapsed;
+
+        toggle.addEventListener('click', () => {
+            this.mrDiscussionsCollapsed = !isCollapsed;
+            this.renderMrDiscussionsSection();
+            this.scheduleVirtualUpdate();
+            this.scheduleMinimapDraw();
+        });
+
+        for (const disc of mrDiscs) {
+            const linePart = disc.new_line != null
+                ? `:${disc.new_line}`
+                : (disc.old_line != null ? `:${disc.old_line}` : (disc.line_no != null ? `:${disc.line_no}` : ''));
+            const badgeLabel = disc.file_path
+                ? `Outdated · ${disc.file_path}${linePart}`
+                : 'General discussion';
+            body.appendChild(this.buildInlineDiscussion(disc, null, {
+                outdatedLabel: badgeLabel,
+                onAfterMutate: () => {
+                    this.recomputeDiscussionPlacements();
+                    this.renderMrDiscussionsSection();
+                    this.refreshItemHeaderBadges();
+                    this.scheduleMinimapDraw();
+                },
+            }));
+        }
+
+        head.append(titleWrap, toggle);
+        section.append(head, body);
+        slot.appendChild(section);
     }
 
     disconnectCommitHeaderObserver() {
@@ -2318,6 +2736,10 @@ export class CrViewerController {
         const placement = this.prefs.testPlacement || 'end';
         const frag = document.createDocumentFragment();
         frag.appendChild(this.buildMrDescriptionSection());
+        const mrDiscSlot = el('div', 'cr-mr-discussions-slot');
+        mrDiscSlot.id = 'cr-mr-discussions-slot';
+        mrDiscSlot.hidden = true;
+        frag.appendChild(mrDiscSlot);
 
         if (this.diffMode === 'commits') {
             const commits = this.manifest.commits || [];
@@ -2525,6 +2947,8 @@ export class CrViewerController {
         }
 
         scroller.appendChild(frag);
+        this.recomputeDiscussionPlacements();
+        this.renderMrDiscussionsSection();
         this.observeCommitHeaders(scroller);
         this.refreshItemHeaderBadges();
         this.updateCheckpointStatusBadge(false);
@@ -2791,6 +3215,7 @@ export class CrViewerController {
         const aboveViewport = scroller && (item.cardEl.offsetTop + beforeHeight <= scroller.scrollTop + 4);
 
         const tableWrap = el('div', `cr-hunks ${this.diffLayout === 'split' ? 'is-split-layout' : 'is-unified-layout'}`);
+        const renderedDiscIds = new Set();
         const hunks = file.hunks || [];
         if (hunks.length === 0) {
             const emptyNote = el(
@@ -2810,9 +3235,9 @@ export class CrViewerController {
                     const ctxHunk = { lines: seg.lines };
                     const highlightedMap = this.getHighlightedHunkMap(item.key, `ctx-${seg.startLine}-${seg.lines.length}`, ctxHunk, file.path);
                     if (this.diffLayout === 'split') {
-                        this.renderSplitHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap);
+                        this.renderSplitHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap, renderedDiscIds);
                     } else {
-                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap);
+                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, ctxHunk, item.isTest, showCoverage, highlightedMap, renderedDiscIds);
                     }
                 } else if (seg.type === 'hunk') {
                     if (seg.showHeader) {
@@ -2820,12 +3245,38 @@ export class CrViewerController {
                     }
                     const highlightedMap = this.getHighlightedHunkMap(item.key, seg.hunkIdx ?? segIdx, seg.hunk, file.path);
                     if (this.diffLayout === 'split') {
-                        this.renderSplitHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap);
+                        this.renderSplitHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap, renderedDiscIds);
                     } else {
-                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap);
+                        this.renderUnifiedHunk(tableWrap, item.commitSha, file, seg.hunk, item.isTest, showCoverage, highlightedMap, renderedDiscIds);
                     }
                 }
             });
+        }
+
+        // Tier 2 fallback: any discussion assigned to this file card whose exact
+        // line no longer appears in the rendered hunks (outdated / shifted after
+        // rework) renders cleanly at the top of this file card — never dropped!
+        if (!this.discussionPlacements) {
+            this.recomputeDiscussionPlacements();
+        }
+        const assignedForFile = this.discussionPlacements?.assignedByFileKey?.get(item.key) || [];
+        const unanchored = assignedForFile.filter((d) => !renderedDiscIds.has(d.id));
+        if (unanchored.length > 0) {
+            const outdatedWrap = el('div', 'cr-file-outdated-discs');
+            outdatedWrap.appendChild(el(
+                'div',
+                'cr-file-outdated-head',
+                `Outdated / unanchored discussions on this file (${unanchored.length})`,
+            ));
+            for (const disc of unanchored) {
+                const lineText = disc.new_line != null
+                    ? `Outdated · line ${disc.new_line}`
+                    : (disc.old_line != null
+                        ? `Outdated · old line ${disc.old_line}`
+                        : (disc.line_no != null ? `Outdated · line ${disc.line_no}` : 'Outdated'));
+                outdatedWrap.appendChild(this.buildInlineDiscussion(disc, item.key, { outdatedLabel: lineText }));
+            }
+            tableWrap.prepend(outdatedWrap);
         }
 
         item.bodyEl.hidden = false;
@@ -2963,11 +3414,11 @@ export class CrViewerController {
     }
 
     matchingDiscussionsForLine(filePath, oldNo, newNo, commitSha) {
-        return this.discussions.filter((d) => {
-            if (d.file_path !== filePath) return false;
-            if (commitSha !== 'squashed' && d.head_sha && commitSha && d.head_sha !== commitSha && d.head_sha !== this.diffState?.head_sha) {
-                return false;
-            }
+        if (!this.discussionPlacements) {
+            this.recomputeDiscussionPlacements();
+        }
+        const assigned = this.discussionPlacements?.assignedByFileKey?.get(`${commitSha}::${filePath}`) || [];
+        return assigned.filter((d) => {
             if (d.new_line != null) {
                 return newNo != null && d.new_line === newNo;
             }
@@ -2993,9 +3444,9 @@ export class CrViewerController {
         return byLine;
     }
 
-    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
+    renderUnifiedHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap, sharedRenderedDiscIds = null) {
         const fileKey = `${commitSha}::${file.path}`;
-        const renderedDiscIds = new Set();
+        const renderedDiscIds = sharedRenderedDiscIds || new Set();
         for (const line of hunk.lines || []) {
             const oldNo = line.old_no ?? line.oldNo ?? null;
             const newNo = line.new_no ?? line.newNo ?? null;
@@ -3048,10 +3499,10 @@ export class CrViewerController {
         }
     }
 
-    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap) {
+    renderSplitHunk(tableWrap, commitSha, file, hunk, isTest, showCoverage, highlightedMap, sharedRenderedDiscIds = null) {
         const fileKey = `${commitSha}::${file.path}`;
         const pairs = buildSplitHunkPairs(hunk.lines || []);
-        const renderedDiscIds = new Set();
+        const renderedDiscIds = sharedRenderedDiscIds || new Set();
 
         for (const pair of pairs) {
             const row = el('div', `diff-split-row${(pair.left?.expanded || pair.right?.expanded) ? ' diff-expanded-ctx' : ''}`);
@@ -3156,27 +3607,58 @@ export class CrViewerController {
         }
     }
 
-    buildInlineDiscussion(disc, fileKey) {
-        const collapsed = this.collapsedDiscussions.has(disc.id);
-        const box = el('div', `inline-disc ${disc.resolved ? 'is-resolved' : ''}`);
-        box.dataset.discussionId = String(disc.id);
+    isDiscussionCollapsed(disc) {
+        const key = String(disc?.id ?? '');
+        if (key && this.discussionCollapsedOverrides.has(key)) {
+            return Boolean(this.discussionCollapsedOverrides.get(key));
+        }
+        return Boolean(disc?.resolved);
+    }
+
+    buildInlineDiscussion(disc, fileKey, { outdatedLabel = '', onAfterMutate = null } = {}) {
+        const refreshAfterMutate = () => {
+            if (onAfterMutate) {
+                onAfterMutate();
+            } else if (fileKey) {
+                this.recomputeDiscussionPlacements();
+                this.rehydrateSingleItem(fileKey);
+                this.refreshItemHeaderBadges();
+                this.scheduleMinimapDraw();
+            }
+        };
+        const discKey = String(disc.id);
+        const collapsed = this.isDiscussionCollapsed(disc);
+        const box = el('div', `inline-disc${disc.resolved ? ' is-resolved' : ''}${collapsed ? ' is-collapsed' : ''}${outdatedLabel ? ' is-outdated' : ''}`);
+        box.dataset.discussionId = discKey;
+
+        const toggleCollapsed = () => {
+            this.discussionCollapsedOverrides.set(discKey, !collapsed);
+            refreshAfterMutate();
+        };
 
         const head = el('div', 'inline-disc-head');
-        const toggleBtn = el('button', 'btn btn-ghost btn-xs');
+        head.addEventListener('click', (e) => {
+            if (e.target.closest('button, a, input, textarea')) return;
+            toggleCollapsed();
+        });
+
+        const toggleBtn = el('button', 'btn btn-ghost btn-xs disc-toggle-btn');
         toggleBtn.type = 'button';
-        const noteCount = (disc.notes || []).length;
+        toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+        const notesArr = Array.isArray(disc.notes) ? disc.notes : [];
+        const noteCount = notesArr.length;
         toggleBtn.textContent = `${collapsed ? '▸' : '▾'} ${noteCount} ${noteCount === 1 ? 'comment' : 'comments'}`;
-        toggleBtn.addEventListener('click', () => {
-            if (collapsed) this.collapsedDiscussions.delete(disc.id);
-            else this.collapsedDiscussions.add(disc.id);
-            this.rehydrateSingleItem(fileKey);
+        toggleBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggleCollapsed();
         });
 
         const statusBadge = el('span', `disc-status-pill ${disc.resolved ? 'is-resolved' : 'is-open'}`, disc.resolved ? 'Resolved' : 'Unresolved');
 
-        const resolveBtn = el('button', 'btn btn-secondary btn-xs disc-resolve-btn', disc.resolved ? 'Reopen thread' : 'Resolve thread');
+        const resolveBtn = el('button', 'btn btn-secondary btn-xs disc-resolve-btn', disc.resolved ? 'Unresolve' : 'Resolve thread');
         resolveBtn.type = 'button';
-        resolveBtn.addEventListener('click', async () => {
+        resolveBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
             const pat = this.deps.getPersonalPat();
             if (!pat) {
                 this.deps.onToast('Personal GitLab PAT required to resolve discussions.', 'warn');
@@ -3205,14 +3687,37 @@ export class CrViewerController {
                     return;
                 }
                 disc.resolved = nextResolved;
+                this.discussionCollapsedOverrides.set(discKey, nextResolved);
                 this.deps.onToast(nextResolved ? 'Discussion thread resolved' : 'Discussion thread reopened', 'info');
-                this.rehydrateSingleItem(fileKey);
+                refreshAfterMutate();
             } finally {
                 resolveBtn.disabled = false;
             }
         });
 
-        head.append(toggleBtn, statusBadge, resolveBtn);
+        head.append(toggleBtn, statusBadge);
+        if (outdatedLabel) {
+            head.appendChild(el('span', 'disc-outdated-pill mono-xs', outdatedLabel));
+        } else {
+            const curHeadSha = this.diffState?.head_sha || this.mr?.head_sha || '';
+            const commitPrefix = fileKey ? `${fileKey.split('::')[0]}` : '';
+            if (disc.head_sha && curHeadSha && disc.head_sha !== curHeadSha && disc.head_sha !== commitPrefix) {
+                head.appendChild(el('span', 'disc-revision-pill mono-xs', 'From earlier revision'));
+            }
+        }
+        if (collapsed && notesArr.length > 0) {
+            const rootNote = notesArr[0];
+            const rootAuthor = (rootNote.author && rootNote.author.name) || 'Reviewer';
+            const previewText = String(rootNote.body || '').replace(/\s+/g, ' ').trim();
+            const previewWrap = el('span', 'inline-disc-collapsed-preview');
+            previewWrap.title = `${rootAuthor}: ${previewText}`;
+            previewWrap.append(
+                el('strong', 'inline-disc-preview-author', rootAuthor),
+                el('span', 'inline-disc-preview-body', previewText),
+            );
+            head.appendChild(previewWrap);
+        }
+        head.appendChild(resolveBtn);
         box.appendChild(head);
 
         if (!collapsed) {
@@ -3256,7 +3761,7 @@ export class CrViewerController {
                             this.editingNoteFileKey = fileKey;
                             this.editingNoteDraft = note.body || '';
                             this.editingNoteError = '';
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                         });
 
                         const delBtn = el('button', 'note-action-btn note-delete-btn', 'Delete');
@@ -3270,7 +3775,7 @@ export class CrViewerController {
                             this.confirmDeleteNoteKey = isConfirmingDelete ? null : noteKey;
                             this.confirmDeleteFileKey = isConfirmingDelete ? null : fileKey;
                             this.deletingNoteError = '';
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                         });
 
                         noteActions.append(editBtn, delBtn);
@@ -3329,7 +3834,7 @@ export class CrViewerController {
                         this.editingNoteFileKey = null;
                         this.editingNoteDraft = '';
                         this.editingNoteError = '';
-                        this.rehydrateSingleItem(fileKey);
+                        refreshAfterMutate();
                     };
                     editArea.addEventListener('keydown', (e) => {
                         if (e.key === 'Escape') {
@@ -3366,13 +3871,13 @@ export class CrViewerController {
                         const nextText = editArea.value.trim();
                         if (!nextText) {
                             this.editingNoteError = 'Note body cannot be empty.';
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                             return;
                         }
                         const pat = this.deps.getPersonalPat();
                         if (!pat) {
                             this.editingNoteError = 'Personal GitLab PAT required to edit notes.';
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                             if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
                             return;
                         }
@@ -3397,7 +3902,7 @@ export class CrViewerController {
                             }
                             if (!resp.ok || !respBody.ok) {
                                 this.editingNoteError = respBody.error || `Failed to update note (HTTP ${resp.status}).`;
-                                this.rehydrateSingleItem(fileKey);
+                                refreshAfterMutate();
                                 return;
                             }
                             note.body = (respBody.note && typeof respBody.note.body === 'string') ? respBody.note.body : nextText;
@@ -3412,7 +3917,7 @@ export class CrViewerController {
                             this.editingNoteDraft = '';
                             this.editingNoteError = '';
                             this.deps.onToast('Discussion note updated', 'ok');
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                         } finally {
                             saveBtn.disabled = false;
                         }
@@ -3439,13 +3944,13 @@ export class CrViewerController {
                         this.confirmDeleteNoteKey = null;
                         this.confirmDeleteFileKey = null;
                         this.deletingNoteError = '';
-                        this.rehydrateSingleItem(fileKey);
+                        refreshAfterMutate();
                     });
                     confirmBtn.addEventListener('click', async () => {
                         const pat = this.deps.getPersonalPat();
                         if (!pat) {
                             this.deletingNoteError = 'Personal GitLab PAT required to delete notes.';
-                            this.rehydrateSingleItem(fileKey);
+                            refreshAfterMutate();
                             if (this.deps.onOpenSettings) this.deps.onOpenSettings('gitlab');
                             return;
                         }
@@ -3466,7 +3971,7 @@ export class CrViewerController {
                             }
                             if (!resp.ok || !respBody.ok) {
                                 this.deletingNoteError = respBody.error || `Failed to delete note (HTTP ${resp.status}).`;
-                                this.rehydrateSingleItem(fileKey);
+                                refreshAfterMutate();
                                 return;
                             }
                             disc.notes = (disc.notes || []).filter((n) => String(n.id) !== String(note.id));
@@ -3478,8 +3983,7 @@ export class CrViewerController {
                             this.confirmDeleteFileKey = null;
                             this.deletingNoteError = '';
                             this.deps.onToast('Discussion note deleted', 'info');
-                            this.rehydrateSingleItem(fileKey);
-                            this.scheduleMinimapDraw();
+                            refreshAfterMutate();
                         } finally {
                             confirmBtn.disabled = false;
                         }
@@ -3558,7 +4062,7 @@ export class CrViewerController {
                     }
                     disc.notes.push(createdNote);
                     this.deps.onToast('Reply posted to inline discussion', 'ok');
-                    this.rehydrateSingleItem(fileKey);
+                    refreshAfterMutate();
                 } finally {
                     sendBtn.disabled = false;
                 }
@@ -3658,7 +4162,10 @@ export class CrViewerController {
                 this.composerDrafts.delete(composerKey);
                 this.openComposerKey = null;
                 this.deps.onToast(`Started inline discussion on line ${displayLine}`, 'ok');
+                this.recomputeDiscussionPlacements();
+                this.renderMrDiscussionsSection();
                 this.rehydrateSingleItem(fileKey);
+                this.refreshItemHeaderBadges();
                 this.scheduleMinimapDraw();
             } finally {
                 submitBtn.disabled = false;
@@ -4356,13 +4863,13 @@ export class CrViewerController {
         if (action === 'toggleDiffLayout') {
             e.preventDefault();
             const nextLayout = this.diffLayout === 'unified' ? 'split' : 'unified';
-            this.root.querySelector(`#cr-diff-layout-switch [data-layout="${nextLayout}"]`)?.click();
+            this.setDiffLayout(nextLayout);
             return;
         }
         if (action === 'toggleDiffMode') {
             e.preventDefault();
             const nextMode = this.diffMode === 'commits' ? 'squashed' : 'commits';
-            this.root.querySelector(`#cr-diff-mode-switch [data-mode="${nextMode}"]`)?.click();
+            void this.setDiffMode(nextMode);
             return;
         }
         if (action === 'copyBranchName') {

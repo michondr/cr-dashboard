@@ -1405,15 +1405,18 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     const seenOpacity = await firstCard.evaluate((el) => getComputedStyle(el).opacity);
     expect(seenOpacity).toBe('1');
 
-    // Switch Unified -> Side-by-side & verify aligned split rows WITH syntax highlight tokens
-    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    // Switch Unified -> Side-by-side via CR Viewer Settings cog & verify aligned split rows WITH syntax highlight tokens
+    await page.locator('#btn-cr-settings').click();
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await page.locator('#set-diff-layout [data-dl="split"]').click();
+    await page.locator('#btn-settings-done').click();
     expect(await page.locator('.diff-split-row').count()).toBeGreaterThan(0);
     expect(await page.locator('.diff-split-row .tok-keyword, .diff-split-row .tok-variable, .diff-split-row .tok-function').count()).toBeGreaterThanOrEqual(1);
 
-    // Switch Commit-by-commit -> Squashed -> back to Commit-by-commit
-    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    // Switch Commit-by-commit -> Squashed -> back to Commit-by-commit via 'c' shortcut
+    await page.keyboard.press('c');
     await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
-    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await page.keyboard.press('c');
     await expect(page.locator('.cr-commit-boundary')).toHaveCount(2);
 
     // Sublime minimap: Right -> Left -> Hidden -> Right (stays interactive after 100% cache!)
@@ -1464,7 +1467,7 @@ test('Phase 4: Smooth CR Viewer (Unified & Side-by-side, separators, coverage wa
     await expect(overlay).toBeVisible();
     await expect(page.locator('#cr-checkpoint-fallback-banner')).toHaveCount(0);
     // Side-by-side persisted from earlier toggle!
-    await expect(page.locator('#cr-diff-layout-switch [data-layout="split"]')).toHaveClass(/active/);
+    await expect(page.locator('.diff-split-row').first()).toBeVisible();
     // First file remained Seen!
     await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
     // Uncheck first file so we can interact with its inline discussion
@@ -2066,8 +2069,8 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     }, fileIdx);
 
     // 1. Commit-by-commit + Unified: commit bar pinned at top, file header flush below it
-    await expect(page.locator('#cr-diff-mode-switch [data-mode="commits"]')).toHaveClass(/active/);
-    await expect(page.locator('#cr-diff-layout-switch [data-layout="unified"]')).toHaveClass(/active/);
+    await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(0);
+    await expect(page.locator('.diff-line').first()).toBeVisible();
     const unifiedMetrics = await measureStickyInCommitMode(0);
     expect(unifiedMetrics.headPosition).toBe('sticky');
     expect(unifiedMetrics.commitZ).toBeGreaterThan(unifiedMetrics.headZ);
@@ -2113,7 +2116,7 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     await page.waitForTimeout(150);
 
     // 2. Commit-by-commit + Side-by-side: remains flush with zero overlap
-    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    await page.keyboard.press('s');
     await expect(page.locator('.diff-split-row').first()).toBeVisible();
     const splitMetrics = await measureStickyInCommitMode(0);
     expect(Math.abs(splitMetrics.commitTop - splitMetrics.scrollerTop)).toBeLessThanOrEqual(1);
@@ -2123,7 +2126,7 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     expect(splitMetrics.hitInsideFileHead).toBe(true);
 
     // 3. Squashed mode (both Side-by-side and Unified): file header pins directly at top: 0 of scroll container
-    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await page.keyboard.press('c');
     await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
 
@@ -2160,7 +2163,7 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     expect(squashedSplit.hitInsideFileHead).toBe(true);
 
     // Switch back to Unified in Squashed mode -> still pins cleanly at top: 0
-    await page.locator('#cr-diff-layout-switch [data-layout="unified"]').click();
+    await page.keyboard.press('s');
     await expect(page.locator('.diff-line').first()).toBeVisible();
     const squashedUnified = await measureSquashed();
     expect(Math.abs(squashedUnified.headTop - squashedUnified.scrollerTop)).toBeLessThanOrEqual(1);
@@ -2168,7 +2171,7 @@ test('CR Viewer pins file header flush below sticky commit header (Commit-by-com
     expect(squashedUnified.hitInsideFileHead).toBe(true);
 
     // Restore default mode/layout & verify real mouse-wheel scroll + IndexedDB cache reopen keeps sticky file headers intact
-    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await page.keyboard.press('c');
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
     await page.locator('#btn-cr-back').click();
     await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
@@ -2846,14 +2849,14 @@ test('CR Viewer expands hidden context lines above, between (small & large gaps)
     await expect(firstCard).toContainText('contextLine95');
 
     // 5. Switch Unified -> Side-by-side -> all expanded context lines stay expanded with syntax highlighting!
-    await page.locator('#cr-diff-layout-switch [data-layout="split"]').click();
+    await page.keyboard.press('s');
     await expect(firstCard.locator('.diff-split-row.diff-expanded-ctx').first()).toBeVisible();
     await expect(firstCard).toContainText('contextLine30');
     await expect(firstCard).toContainText('contextLine95');
     expect(await firstCard.locator('.diff-split-row.diff-expanded-ctx .tok-keyword').count()).toBeGreaterThanOrEqual(1);
 
     // 6. Verify expanded context survives virtualization dehydration & re-hydration!
-    await page.locator('#cr-diff-layout-switch [data-layout="unified"]').click();
+    await page.keyboard.press('s');
     await page.evaluate(() => {
         const scroller = document.getElementById('cr-diff-scroll');
         scroller.scrollTop = scroller.scrollHeight;
@@ -2909,9 +2912,9 @@ test('CR Viewer supports Prev/Next commit jump controls & shortcuts, customizabl
     await expect(page.locator('#cr-commit-counter')).toHaveText('Commit 1 / 2');
 
     // Squashed mode hides commit nav cleanly
-    await page.locator('#cr-diff-mode-switch [data-mode="squashed"]').click();
+    await page.keyboard.press('c');
     await expect(commitNav).toBeHidden();
-    await page.locator('#cr-diff-mode-switch [data-mode="commits"]').click();
+    await page.keyboard.press('c');
     await expect(commitNav).toBeVisible();
 
     // 2. Smooth 60fps key-held scrolling via ArrowDown (advances across multiple frames & stops on keyup)
@@ -3919,6 +3922,486 @@ test('CR Diff View shows source -> target branch for default and stacked MRs, co
     await expect(page.locator('.shortcut-row[data-shortcut-action="copyBranchName"] kbd')).toHaveText('b');
     await page.locator('#btn-settings-done').click();
 
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Approve / Request changes modal supports per-note Resolve/Unresolve, Resolve all, per-note Delete, and Delete all synced live with CR Viewer diff', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+
+    // Configure & verify personal PAT (verifies as John Roe @jroe id=2, matching pre-seeded note 20101)
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // Open MR 201 (starts with 1 existing unresolved discussion authored by John Roe)
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await expect(page.locator('.inline-disc')).toHaveCount(1);
+
+    // Add two more inline discussions so we have 3 total unresolved discussions by John Roe
+    const commentTriggers = page.locator('.cr-file-card[data-file-path="src/Service/ReviewHandler.php"] .diff-line.diff-add .diff-comment-trigger');
+    await commentTriggers.nth(0).click();
+    await page.locator('.inline-composer textarea').fill('Modal action note alpha');
+    await page.locator('.inline-composer textarea').press('Control+Enter');
+    await expect(page.locator('.inline-note-body', { hasText: 'Modal action note alpha' })).toBeVisible();
+
+    await commentTriggers.nth(1).click();
+    await page.locator('.inline-composer textarea').fill('Modal action note beta');
+    await page.locator('.inline-composer textarea').press('Control+Enter');
+    await expect(page.locator('.inline-note-body', { hasText: 'Modal action note beta' })).toBeVisible();
+    await expect(page.locator('.inline-disc')).toHaveCount(3);
+
+    // Open Request changes modal -> shows all 3 discussions + Resolve all + Delete all
+    await page.locator('#btn-cr-request-changes').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    const myDisc = page.locator('#toggl-my-discussions');
+    await expect(myDisc.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (3)');
+    await expect(myDisc.locator('.review-my-disc-item')).toHaveCount(3);
+    await expect(myDisc.locator('#btn-review-resolve-all')).toBeVisible();
+    await expect(myDisc.locator('#btn-review-delete-all')).toBeVisible();
+
+    // 1. Per-item Resolve & Unresolve -> updates modal pill + button, auto-collapses on Resolve, expands on Unresolve, AND syncs underlying CR Viewer diff live!
+    const alphaRow = myDisc.locator('.review-my-disc-item', { hasText: 'Modal action note alpha' });
+    await expect(alphaRow.locator('.disc-status-pill')).toHaveText('Unresolved');
+    await alphaRow.locator('.review-disc-resolve-btn').click();
+    await expect(alphaRow.locator('.disc-status-pill')).toHaveText('Resolved');
+    await expect(alphaRow.locator('.review-disc-resolve-btn')).toHaveText('Unresolve');
+    await expect(alphaRow).toHaveClass(/is-collapsed/);
+    // Underlying CR Viewer thread synced to Resolved & collapsed live
+    await expect(page.locator('.inline-disc', { hasText: 'Modal action note alpha' }).locator('.disc-status-pill')).toHaveText('Resolved');
+    await expect(page.locator('.inline-disc', { hasText: 'Modal action note alpha' })).toHaveClass(/is-collapsed/);
+
+    // Unresolve it back -> returns to Unresolved & expanded in both modal and diff
+    await alphaRow.locator('.review-disc-resolve-btn').click();
+    await expect(alphaRow.locator('.disc-status-pill')).toHaveText('Unresolved');
+    await expect(alphaRow.locator('.review-disc-resolve-btn')).toHaveText('Resolve');
+    await expect(alphaRow).not.toHaveClass(/is-collapsed/);
+    await expect(page.locator('.inline-disc', { hasText: 'Modal action note alpha' }).locator('.disc-status-pill')).toHaveText('Unresolved');
+    await expect(page.locator('.inline-disc', { hasText: 'Modal action note alpha' })).not.toHaveClass(/is-collapsed/);
+
+    // 2. Resolve all -> resolves & collapses all 3 discussions, hides Resolve all button, and syncs underlying diff!
+    await myDisc.locator('#btn-review-resolve-all').click();
+    await expect(myDisc.locator('#btn-review-resolve-all')).toHaveCount(0);
+    await expect(myDisc.locator('.review-my-disc-item .disc-status-pill.is-resolved')).toHaveCount(3);
+    await expect(myDisc.locator('.review-my-disc-item.is-collapsed')).toHaveCount(3);
+    await expect(page.locator('.inline-disc .disc-status-pill.is-resolved')).toHaveCount(3);
+    await expect(page.locator('.inline-disc.is-collapsed')).toHaveCount(3);
+
+    // 3. Expand collapsed alphaRow to access per-note Delete -> Cancel keeps note intact; Confirm deletes from modal AND diff!
+    await alphaRow.locator('.review-my-disc-toggle').click();
+    await expect(alphaRow).not.toHaveClass(/is-collapsed/);
+    await alphaRow.locator('.review-disc-delete-btn').click();
+    await expect(alphaRow.locator('.review-disc-delete-confirm')).toBeVisible();
+    await alphaRow.locator('.review-disc-delete-cancel-btn').click();
+    await expect(alphaRow.locator('.review-disc-delete-confirm')).toHaveCount(0);
+    await expect(myDisc.locator('.review-my-disc-item')).toHaveCount(3);
+
+    await alphaRow.locator('.review-disc-delete-btn').click();
+    await alphaRow.locator('.review-disc-delete-confirm-btn').click();
+    await expect(myDisc.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (2)');
+    await expect(myDisc.locator('.review-my-disc-item')).toHaveCount(2);
+    await expect(page.locator('.inline-note-body', { hasText: 'Modal action note alpha' })).toHaveCount(0);
+    await expect(page.locator('.inline-disc')).toHaveCount(2);
+
+    // 4. Delete all with inline Cancel -> keeps remaining 2; Confirm -> deletes all remaining from modal & diff!
+    await myDisc.locator('#btn-review-delete-all').click();
+    await expect(myDisc.locator('.review-disc-delete-all-confirm')).toContainText('Delete all 2 notes?');
+    await myDisc.locator('#btn-review-delete-all-cancel').click();
+    await expect(myDisc.locator('.review-disc-delete-all-confirm')).toHaveCount(0);
+    await expect(myDisc.locator('.review-my-disc-item')).toHaveCount(2);
+
+    await myDisc.locator('#btn-review-delete-all').click();
+    await myDisc.locator('#btn-review-delete-all-confirm').click();
+    await expect(myDisc.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (0)');
+    await expect(myDisc.locator('.review-my-disc-item')).toHaveCount(0);
+    await expect(myDisc.locator('#btn-review-delete-all')).toHaveCount(0);
+    await expect(myDisc.locator('#btn-review-resolve-all')).toHaveCount(0);
+    await expect(myDisc).toContainText('You haven\'t left any discussions on this MR yet.');
+    await expect(page.locator('.inline-disc')).toHaveCount(0);
+
+    await page.locator('#btn-toggl-close').click();
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Returned MR displays thread replies everywhere and never drops outdated or general discussions (3-tier placement + modal replies)', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="207"]');
+
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // Open returned MR 207
+    await page.locator('.mr-row[data-mr-id="207"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Tier 1: Inline discussion with OLD head_sha renders on line 21 WITH both root note & author reply!
+    const inlineDisc = page.locator('.inline-disc[data-discussion-id="disc_207_1"]');
+    await expect(inlineDisc).toBeVisible();
+    await expect(inlineDisc).toContainText('Should max retries be configurable via RuntimeConfig');
+    await expect(inlineDisc).toContainText('Good catch — extracted to RuntimeConfig::maxRetries()');
+
+    // Tier 2: Outdated discussion on ReviewHandler.php line 999 renders in file-level fallback block WITH reply!
+    const fileOutdated = page.locator('.cr-file-outdated-discs');
+    await expect(fileOutdated).toBeVisible();
+    await expect(fileOutdated).toContainText('Old line 999 guard looked unreachable');
+    await expect(fileOutdated).toContainText('Removed that dead branch during the rework.');
+    await expect(fileOutdated.locator('.disc-outdated-pill')).toContainText('Outdated · line 999');
+
+    // Tier 3: General MR discussion & removed-file discussion render in MR Discussions panel WITH replies!
+    // Already-resolved removed-file thread starts collapsed by default and expands on click to reveal its reply!
+    const mrDiscPanel = page.locator('#cr-mr-discussions');
+    await expect(mrDiscPanel).toBeVisible();
+    await expect(mrDiscPanel).toContainText('MR Discussions (2)');
+    await expect(mrDiscPanel).toContainText('General MR question: did we verify migration rollback on staging?');
+    await expect(mrDiscPanel).toContainText('Yes, ran migrate down + up cleanly on staging.');
+    await expect(mrDiscPanel).toContainText('src/Service/DeletedAfterRework.php:14');
+    const resolvedRemovedThread = mrDiscPanel.locator('.inline-disc[data-discussion-id="disc_207_removed_file"]');
+    await expect(resolvedRemovedThread).toHaveClass(/is-resolved/);
+    await expect(resolvedRemovedThread).toHaveClass(/is-collapsed/);
+    await expect(resolvedRemovedThread.locator('.inline-disc-collapsed-preview')).toContainText('Please drop this temporary adapter file');
+    await expect(resolvedRemovedThread.locator('.inline-disc-notes')).toHaveCount(0);
+    await resolvedRemovedThread.locator('.inline-disc-head').click();
+    await expect(resolvedRemovedThread).not.toHaveClass(/is-collapsed/);
+    await expect(resolvedRemovedThread).toContainText('Confirmed deleted in the latest push!');
+
+    // Review modal shows all 4 threads involving John Roe WITH all chronological replies & Delete only on own notes!
+    await page.locator('#btn-cr-request-changes').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    const myDisc = page.locator('#toggl-my-discussions');
+    await expect(myDisc.locator('.review-my-disc-head')).toHaveText('Your discussions on this MR (4)');
+    await expect(myDisc).toContainText('Good catch — extracted to RuntimeConfig::maxRetries()');
+    await expect(myDisc).toContainText('Removed that dead branch during the rework.');
+    await expect(myDisc).toContainText('Yes, ran migrate down + up cleanly on staging.');
+    // Resolved thread starts collapsed in modal too; click to expand & reveal reply
+    const modalResolvedThread = myDisc.locator('.review-my-disc-item[data-discussion-id="disc_207_removed_file"]');
+    await expect(modalResolvedThread).toHaveClass(/is-collapsed/);
+    await modalResolvedThread.locator('.review-my-disc-toggle').click();
+    await expect(modalResolvedThread).not.toHaveClass(/is-collapsed/);
+    await expect(modalResolvedThread).toContainText('Confirmed deleted in the latest push!');
+
+    // Own note gets Delete button, author reply does NOT get Delete button
+    const thread1 = myDisc.locator('.review-my-disc-item[data-discussion-id="disc_207_1"]');
+    await expect(thread1.locator('.review-my-disc-note')).toHaveCount(2);
+    await expect(thread1.locator('.review-disc-delete-btn')).toHaveCount(1);
+
+    await page.locator('#btn-toggl-close').click();
+    await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Decluttered CR Viewer header removes mode/layout switches, places Settings cog on right, and applies viewer settings live', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Mode & Layout switches are removed from the CR Viewer header
+    await expect(page.locator('#cr-diff-mode-switch')).toHaveCount(0);
+    await expect(page.locator('#cr-diff-layout-switch')).toHaveCount(0);
+
+    // Settings cog sits on the far right of CR Viewer header
+    const settingsBtn = page.locator('#btn-cr-settings');
+    await expect(settingsBtn).toBeVisible();
+    const approveBox = await page.locator('#btn-cr-approve').boundingBox();
+    const settingsBox = await settingsBtn.boundingBox();
+    expect(settingsBox.x).toBeGreaterThan(approveBox.x);
+
+    // Clicking CR Viewer Settings cog opens the exact homepage Settings modal without closing CR Viewer
+    await settingsBtn.click();
+    await expect(page.locator('#settings-modal')).toBeVisible();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#settings-nav .settings-tab')).toHaveCount(7);
+
+    // Switch layout to Side-by-side and mode to Squashed live from Settings
+    await page.locator('#settings-nav [data-stab="viewer"]').click();
+    await page.locator('#set-diff-layout [data-dl="split"]').click();
+    await expect(page.locator('.diff-split-row').first()).toBeVisible();
+
+    await page.locator('#set-diff-mode [data-dm="squashed"]').click();
+    await expect(page.locator('.cr-commit-boundary.is-squashed')).toHaveCount(1);
+
+    // Restore Commit-by-commit + Unified live from Settings & close
+    await page.locator('#set-diff-mode [data-dm="commits"]').click();
+    await expect(page.locator('.cr-commit-boundary')).toHaveCount(2);
+    await page.locator('#set-diff-layout [data-dl="unified"]').click();
+    await expect(page.locator('.diff-line').first()).toBeVisible();
+    await page.locator('#btn-settings-done').click();
+
+    // Keyboard shortcuts 's' and 'c' continue working cleanly too
+    await page.keyboard.press('s');
+    await expect(page.locator('.diff-split-row').first()).toBeVisible();
+    await page.keyboard.press('s');
+    await expect(page.locator('.diff-line').first()).toBeVisible();
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Clicking outside on modal backdrop closes Settings, Approve/Request changes, Request a column, and Shortcuts overlays without closing on inside clicks or drag-out', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="201"]');
+
+    // 1. Settings modal: inside click & drag-from-inside-to-backdrop keep it open; direct backdrop click closes it
+    await page.locator('#btn-settings').click();
+    const settingsModal = page.locator('#settings-modal');
+    await expect(settingsModal).toBeVisible();
+    await page.locator('#settings-modal .modal-title').click();
+    await expect(settingsModal).toBeVisible();
+
+    // Simulate selecting text inside modal input and releasing outside on backdrop -> must NOT close!
+    const patInputBox = await page.locator('#set-personal-pat').boundingBox();
+    await page.mouse.move(patInputBox.x + 12, patInputBox.y + patInputBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(10, 10);
+    await page.mouse.up();
+    await expect(settingsModal).toBeVisible();
+
+    // Direct backdrop click closes Settings modal
+    await page.mouse.click(10, 10);
+    await expect(settingsModal).toBeHidden();
+
+    // 2. Request a column modal
+    await page.locator('#btn-columns-picker').click();
+    await page.locator('.col-request-trigger').click();
+    const colReqModal = page.locator('#col-request-modal');
+    await expect(colReqModal).toBeVisible();
+    await page.locator('#col-req-name').click();
+    await expect(colReqModal).toBeVisible();
+    await page.mouse.click(10, 10);
+    await expect(colReqModal).toBeHidden();
+
+    // 3. CR Viewer: Approve / Request changes modal & '?' Shortcuts help popover
+    await page.locator('.mr-row[data-mr-id="201"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    await page.locator('#btn-cr-approve').click();
+    const togglModal = page.locator('#toggl-modal');
+    await expect(togglModal).toBeVisible();
+    await page.locator('#toggl-desc-input').click();
+    await expect(togglModal).toBeVisible();
+    // Drag from description input to backdrop -> stays open
+    const descBox = await page.locator('#toggl-desc-input').boundingBox();
+    await page.mouse.move(descBox.x + 10, descBox.y + descBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(10, 10);
+    await page.mouse.up();
+    await expect(togglModal).toBeVisible();
+    // Direct backdrop click closes Toggl/Review modal
+    await page.mouse.click(10, 10);
+    await expect(togglModal).toBeHidden();
+
+    // '?' Shortcuts help popover: click inside keeps open; click outside closes
+    await page.keyboard.press('?');
+    const vimPop = page.locator('#vim-help-popover');
+    await expect(vimPop).toBeVisible();
+    await vimPop.locator('.vim-help-head strong').click();
+    await expect(vimPop).toBeVisible();
+    await page.mouse.click(40, 200);
+    await expect(vimPop).toBeHidden();
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('CR Viewer header checkpoint seen counter preserves exact X/N seen count after leaving halfway and returning (same session and after full page reload)', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9801,
+            iid: 981,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-981',
+            title: 'REC-981 - Checkpoint seen counter persistence MR',
+            description: 'Verifies checkpoint seen counter stays accurate on leave & return.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T15:00:00+00:00',
+            updated_at: '2026-11-24T15:10:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/981',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 168,
+            deletions: 48,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/checkpoint-seen-counter',
+            head_sha: 'c9801big200',
+            __largeFileCount: 12,
+        },
+    });
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9801"]');
+
+    // Configure personal PAT so server checkpoints are active
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // Open large virtualized multi-file MR 9801
+    await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Scroll halfway down step-by-step so multiple earlier files are hydrated & auto-marked Seen
+    const scroller = page.locator('#cr-diff-scroll');
+    for (let step = 1; step <= 6; step++) {
+        await scroller.evaluate((el, s) => {
+            el.scrollTop = s * 420;
+        }, step);
+        await page.waitForTimeout(140);
+    }
+    // Wait for debounced checkpoint save to finish
+    await page.waitForTimeout(450);
+
+    const cpTextBeforeLeave = await page.locator('#cr-cp-status').textContent();
+    const matchBefore = cpTextBeforeLeave && cpTextBeforeLeave.match(/(\d+)\/(\d+)\s+seen/);
+    expect(matchBefore).not.toBeNull();
+    const seenBefore = Number(matchBefore[1]);
+    const totalBefore = Number(matchBefore[2]);
+    expect(seenBefore).toBeGreaterThanOrEqual(3);
+    expect(totalBefore).toBeGreaterThan(seenBefore);
+
+    // 1. Same-session Leave -> Return immediately: header must show exact X/N seen (NEVER 0/N!)
+    await page.locator('#btn-cr-back').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
+
+    await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await expect(page.locator('#cr-cp-status')).toContainText(`${seenBefore}/${totalBefore} seen`);
+    const scrollAfterReturn = await scroller.evaluate((el) => el.scrollTop);
+    expect(scrollAfterReturn).toBeGreaterThan(600);
+
+    // Scrolling back to top verifies earlier virtualized files retained their Seen checkmark!
+    await scroller.evaluate((el) => { el.scrollTop = 0; });
+    await page.waitForTimeout(180);
+    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/);
+    await expect(page.locator('#cr-cp-status')).toContainText(`${seenBefore}/${totalBefore} seen`);
+
+    // Scroll back halfway before reload
+    await scroller.evaluate((el) => { el.scrollTop = 2400; });
+    await page.waitForTimeout(450);
+
+    // 2. Full page reload -> Reopen MR 9801: header still shows exact seen count (>= seenBefore, never 0!)
+    await page.reload();
+    await page.waitForSelector('.mr-row[data-mr-id="9801"]');
+    await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await expect(page.locator('#cr-cp-status')).toContainText(`${seenBefore}/${totalBefore} seen`);
+    const scrollAfterReload = await scroller.evaluate((el) => el.scrollTop);
+    expect(scrollAfterReload).toBeGreaterThan(600);
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Resolved discussion threads start collapsed, collapse automatically on Resolve, expand on Unresolve, and toggle cleanly on click', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="207"]');
+
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    await page.locator('.mr-row[data-mr-id="207"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // 1. Already-resolved thread starts collapsed with 1-line summary preview; clicking expands without changing resolved state
+    const resolvedThread = page.locator('.inline-disc[data-discussion-id="disc_207_removed_file"]');
+    await expect(resolvedThread).toHaveClass(/is-resolved/);
+    await expect(resolvedThread).toHaveClass(/is-collapsed/);
+    await expect(resolvedThread.locator('.inline-disc-collapsed-preview')).toBeVisible();
+    await expect(resolvedThread.locator('.inline-disc-notes')).toHaveCount(0);
+
+    await resolvedThread.locator('.inline-disc-head').click();
+    await expect(resolvedThread).not.toHaveClass(/is-collapsed/);
+    await expect(resolvedThread).toHaveClass(/is-resolved/);
+    await expect(resolvedThread.locator('.inline-disc-notes')).toBeVisible();
+    await expect(resolvedThread).toContainText('Confirmed deleted in the latest push!');
+
+    // 2. Open inline thread starts expanded -> clicking Resolve immediately collapses it -> clicking Unresolve expands it back!
+    const openThread = page.locator('.inline-disc[data-discussion-id="disc_207_1"]');
+    await expect(openThread).not.toHaveClass(/is-collapsed/);
+    await expect(openThread.locator('.inline-disc-notes')).toBeVisible();
+
+    await openThread.locator('.disc-resolve-btn').click();
+    await expect(openThread).toHaveClass(/is-resolved/);
+    await expect(openThread).toHaveClass(/is-collapsed/);
+    await expect(openThread.locator('.inline-disc-notes')).toHaveCount(0);
+    await expect(openThread.locator('.inline-disc-collapsed-preview')).toContainText('Should max retries be configurable');
+
+    await openThread.locator('.disc-resolve-btn').click();
+    await expect(openThread).not.toHaveClass(/is-resolved/);
+    await expect(openThread).not.toHaveClass(/is-collapsed/);
+    await expect(openThread.locator('.inline-disc-notes')).toBeVisible();
+
+    await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });

@@ -250,17 +250,56 @@ export class Phase2UiController {
             });
         }
 
+        const settingsModal = document.getElementById('settings-modal');
+        if (settingsModal) {
+            this.bindBackdropDismiss(settingsModal, () => {
+                if (!this.wizardMode) {
+                    this.closeSettingsModal();
+                }
+            });
+        }
+
+        const colRequestModal = document.getElementById('col-request-modal');
+        if (colRequestModal) {
+            this.bindBackdropDismiss(colRequestModal, () => {
+                this.closeColumnRequestModal();
+            });
+        }
+
+        const vpnModal = document.getElementById('vpn-modal');
+        if (vpnModal) {
+            this.bindBackdropDismiss(vpnModal, () => {
+                vpnModal.hidden = true;
+            });
+        }
+
         document.addEventListener('keydown', (e) => {
             if (this.recordingShortcutAction) return;
             if (e.key === 'Escape') {
-                const settingsModal = document.getElementById('settings-modal');
-                if (settingsModal && !settingsModal.hidden && !this.wizardMode) {
+                const settingsModalEl = document.getElementById('settings-modal');
+                if (settingsModalEl && !settingsModalEl.hidden && !this.wizardMode) {
                     this.closeSettingsModal();
                 }
                 const colModal = document.getElementById('col-request-modal');
                 if (colModal && !colModal.hidden) {
                     this.closeColumnRequestModal();
                 }
+            }
+        });
+    }
+
+    bindBackdropDismiss(backdropEl, onDismiss) {
+        let downOnBackdrop = false;
+        const onPointerDown = (e) => {
+            downOnBackdrop = e.target === backdropEl;
+        };
+        backdropEl.addEventListener('pointerdown', onPointerDown);
+        backdropEl.addEventListener('mousedown', onPointerDown);
+        backdropEl.addEventListener('click', (e) => {
+            const shouldClose = downOnBackdrop && e.target === backdropEl;
+            downOnBackdrop = false;
+            if (shouldClose) {
+                onDismiss();
             }
         });
     }
@@ -329,6 +368,8 @@ export class Phase2UiController {
     openSettingsModal(tab = 'gitlab', wizardMode = false) {
         this.settingsTab = tab;
         this.wizardMode = wizardMode;
+        this.viewerPrefs = loadViewerPrefs();
+        this.shortcuts = loadShortcuts();
         const modal = document.getElementById('settings-modal');
         const title = document.getElementById('settings-modal-title');
         const sub = document.getElementById('settings-modal-subtitle');
@@ -1084,7 +1125,7 @@ export class Phase2UiController {
         wrap.appendChild(el(
             'p',
             'muted-sm',
-            'Choose single-column unified diffs or aligned two-column side-by-side diffs. Saved in localStorage and also switchable directly in the CR Viewer toolbar.',
+            'Choose single-column unified diffs or aligned two-column side-by-side diffs. Saved in localStorage and also toggleable with the keyboard shortcut (default: s).',
         ));
         const dlSeg = el('div', 'seg-control');
         dlSeg.id = 'set-diff-layout';

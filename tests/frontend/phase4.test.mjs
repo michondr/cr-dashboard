@@ -57,6 +57,8 @@ import {
     buildFileDisplaySegments,
     isOwnDiscussionNote,
     collectMyDiscussions,
+    collectMyDiscussionThreads,
+    classifyDiscussionPlacements,
 } from '../../public/cr-viewer.js';
 import {
     CR_SHORTCUT_ACTIONS,
@@ -815,9 +817,11 @@ test('isOwnDiscussionNote and collectMyDiscussions filter reviewer notes by iden
     const mine = collectMyDiscussions(discussions, me, sessionIds, 'https://gitlab.example.test/g/a/-/merge_requests/10');
     assert.equal(mine.length, 2);
     assert.equal(mine[0].locationLabel, 'src/Foo.php:42');
+    assert.equal(mine[0].resolvable, true);
     assert.equal(mine[0].resolved, false);
     assert.equal(mine[0].webUrl, 'https://gitlab.example.test/g/a/-/merge_requests/10#note_101');
     assert.equal(mine[1].locationLabel, 'General comment');
+    assert.equal(mine[1].resolvable, true);
     assert.equal(mine[1].resolved, true);
     assert.equal(mine[1].webUrl, 'https://gitlab.example.test/g/a/-/merge_requests/10#note_999');
 });
@@ -1031,4 +1035,99 @@ test('formatBranchFlowMeta and collectAutoSeenItems handle branch flow and botto
     });
     assert.equal(shortMr.atBottom, false);
     assert.deepEqual(shortMr.toMark, []);
+});
+
+test('collectMyDiscussionThreads preserves full thread replies and classifyDiscussionPlacements never drops outdated or general discussions', () => {
+    const reviewer = { id: 2, username: 'jroe' };
+    const discussions = [
+        {
+            id: 'd-inline-old-sha',
+            file_path: 'src/App.php',
+            new_line: 20,
+            old_line: null,
+            head_sha: 'old_sha_111',
+            resolvable: true,
+            resolved: false,
+            notes: [
+                { id: '101', body: 'Reviewer root', author: { id: 2, username: 'jroe' }, created_at: '2026-11-24T10:00:00Z' },
+                { id: '102', body: 'Author reply', author: { id: 1, username: 'jdoe' }, created_at: '2026-11-24T11:00:00Z' },
+            ],
+        },
+        {
+            id: 'd-outdated-line',
+            file_path: 'src/App.php',
+            new_line: 999,
+            old_line: null,
+            head_sha: 'old_sha_111',
+            resolvable: true,
+            resolved: false,
+            notes: [
+                { id: '201', body: 'Outdated line comment', author: { id: 2, username: 'jroe' } },
+            ],
+        },
+        {
+            id: 'd-general',
+            file_path: null,
+            new_line: null,
+            old_line: null,
+            resolvable: true,
+            resolved: false,
+            notes: [
+                { id: '301', body: 'General MR note', author: { id: 1, username: 'jdoe' } },
+                { id: '302', body: 'Reviewer reply on general thread', author: { id: 2, username: 'jroe' } },
+            ],
+        },
+        {
+            id: 'd-removed-file',
+            file_path: 'src/Removed.php',
+            new_line: 12,
+            old_line: null,
+            resolvable: true,
+            resolved: true,
+            notes: [
+                { id: '401', body: 'Only authored by someone else', author: { id: 1, username: 'jdoe' } },
+            ],
+        },
+    ];
+
+    // collectMyDiscussionThreads includes any thread where reviewer authored root OR reply, preserving ALL notes
+    const myThreads = collectMyDiscussionThreads(discussions, reviewer, new Set(), 'https://gitlab.example.test/g/p/-/merge_requests/1');
+    assert.deepEqual(myThreads.map((t) => t.discussionId), ['d-inline-old-sha', 'd-outdated-line', 'd-general']);
+    assert.equal(myThreads[0].notes.length, 2);
+    assert.equal(myThreads[0].notes[0].isOwn, true);
+    assert.equal(myThreads[0].notes[1].isOwn, false);
+    assert.equal(myThreads[2].notes.length, 2);
+    assert.equal(myThreads[2].notes[0].isOwn, false);
+    assert.equal(myThreads[2].notes[1].isOwn, true);
+
+    // 3-tier placement: 0 discussions dropped!
+    const virtualItems = [
+        { key: 'c2::src/App.php', commitSha: 'c2', path: 'src/App.php', oldPath: 'src/App.php' },
+    ];
+    const fileDiffCache = new Map([
+        [
+            'c2::src/App.php',
+            {
+                path: 'src/App.php',
+                old_path: 'src/App.php',
+                hunks: [
+                    {
+                        lines: [
+                            { type: 'add', old_no: null, new_no: 20, text: 'return true;' },
+                        ],
+                    },
+                ],
+            },
+        ],
+    ]);
+    const placed = classifyDiscussionPlacements(discussions, virtualItems, fileDiffCache, 'c2');
+    assert.deepEqual((placed.inlineByFileKey.get('c2::src/App.php') || []).map((d) => d.id), ['d-inline-old-sha']);
+    assert.deepEqual((placed.outdatedByFileKey.get('c2::src/App.php') || []).map((d) => d.id), ['d-outdated-line']);
+    assert.deepEqual(placed.mrLevel.map((d) => d.id), ['d-general', 'd-removed-file']);
+    assert.equal(
+        (placed.inlineByFileKey.get('c2::src/App.php') || []).length
+            + (placed.outdatedByFileKey.get('c2::src/App.php') || []).length
+            + placed.mrLevel.length,
+        discussions.length,
+    );
 });
