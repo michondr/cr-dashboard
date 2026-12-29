@@ -3829,6 +3829,22 @@ function openTogglLogModal(mr, action) {
         };
     }
 
+    const dialogEl = modal.querySelector('.modal-dialog');
+    const isReviewModal = action === 'approve' || action === 'request_changes';
+    if (dialogEl) {
+        dialogEl.classList.toggle('is-review-modal', isReviewModal);
+    }
+
+    // Always start secondary options (Workspace, Load from Toggl, Tags) collapsed on open
+    const morePanel = document.getElementById('toggl-more-panel');
+    const moreToggle = document.getElementById('btn-toggl-more-toggle');
+    if (morePanel) morePanel.hidden = true;
+    if (moreToggle) {
+        moreToggle.setAttribute('aria-expanded', 'false');
+        moreToggle.title = 'Show workspace, sync & tags';
+        moreToggle.setAttribute('aria-label', 'Show workspace, sync & tags');
+    }
+
     minInput.value = String(roundedMin);
     applyTemplate();
     populateTogglModalSelectors(cfg, true);
@@ -3968,7 +3984,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const togglSkip = document.getElementById('btn-toggl-skip');
     const togglForm = document.getElementById('toggl-log-form');
     const togglRefreshMeta = document.getElementById('btn-toggl-refresh-meta');
+    const togglMoreToggle = document.getElementById('btn-toggl-more-toggle');
+    const togglMorePanel = document.getElementById('toggl-more-panel');
     if (togglClose) togglClose.addEventListener('click', closeTogglModal);
+    if (togglMoreToggle && togglMorePanel) {
+        togglMoreToggle.addEventListener('click', () => {
+            const willExpand = togglMorePanel.hidden;
+            togglMorePanel.hidden = !willExpand;
+            togglMoreToggle.setAttribute('aria-expanded', String(willExpand));
+            const label = willExpand ? 'Hide workspace, sync & tags' : 'Show workspace, sync & tags';
+            togglMoreToggle.title = label;
+            togglMoreToggle.setAttribute('aria-label', label);
+        });
+    }
     if (togglRefreshMeta) {
         togglRefreshMeta.addEventListener('click', async () => {
             const cfg = loadTogglConfig();
