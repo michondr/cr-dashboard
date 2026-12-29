@@ -430,6 +430,8 @@ function resetPhase4State() {
     coverageOverrides = new Map();
     loggedTogglEntries = [];
 
+    const johnAvatar = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" rx="12" fill="%233574f0"/><text x="12" y="16" text-anchor="middle" fill="%23fff" font-size="11" font-family="sans-serif">JR</text></svg>';
+
     // Pre-seed one realistic inline discussion on MR 201 and 204, plus a rich returned-MR discussion set on MR 207
     for (const mrId of [201, 204, 207]) {
         const mrObj = (fixture.mrs || []).find((m) => Number(m.id) === mrId);
@@ -455,7 +457,7 @@ function resetPhase4State() {
                             web_url: `${mrBase}#note_${noteId}`,
                             body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
                             created_at: '2026-11-24T13:10:00+00:00',
-                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                         },
                         {
                             id: String(noteId + 1),
@@ -484,7 +486,7 @@ function resetPhase4State() {
                             web_url: `${mrBase}#note_${noteId + 10}`,
                             body: 'Old line 999 guard looked unreachable before the rebase.',
                             created_at: '2026-11-24T13:15:00+00:00',
-                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                         },
                         {
                             id: String(noteId + 11),
@@ -513,7 +515,7 @@ function resetPhase4State() {
                             web_url: `${mrBase}#note_${noteId + 20}`,
                             body: 'General MR question: did we verify migration rollback on staging?',
                             created_at: '2026-11-24T13:20:00+00:00',
-                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                         },
                         {
                             id: String(noteId + 21),
@@ -549,7 +551,7 @@ function resetPhase4State() {
                             web_url: `${mrBase}#note_${noteId + 31}`,
                             body: 'Confirmed deleted in the latest push!',
                             created_at: '2026-11-24T14:18:00+00:00',
-                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                            author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                         },
                     ],
                 },
@@ -575,7 +577,7 @@ function resetPhase4State() {
                         web_url: `${mrBase}#note_${noteId}`,
                         body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
                         created_at: '2026-11-24T13:10:00+00:00',
-                        author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: null },
+                        author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                     },
                 ],
             },

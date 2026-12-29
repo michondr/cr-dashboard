@@ -220,8 +220,12 @@ export function collectMyDiscussionThreads(discussions, currentUser = null, sess
             return {
                 id: String(note?.id || ''),
                 body: String(note?.body || ''),
+                authorId: Number(author.id) || 0,
                 authorName: String(author.name || 'Reviewer'),
                 authorUsername: String(author.username || ''),
+                authorAvatarUrl: typeof author.avatar_url === 'string' && author.avatar_url.trim() !== ''
+                    ? author.avatar_url.trim()
+                    : null,
                 createdAt: String(note?.created_at || ''),
                 updatedAt: String(note?.updated_at || ''),
                 webUrl: resolveNoteWebUrl(note, mrWebUrl),
@@ -627,6 +631,81 @@ export function computeMinimapLayout(totalH, canvasH, commitSections = [], { min
         canvasYToDocY,
         hitTestCommit,
     };
+}
+
+/**
+ * Resolves a safe author avatar URL, preferring `author.avatar_url` and
+ * falling back to matching `id` or `username` in the dashboard's `allUsers` list.
+ */
+export function resolveNoteAuthorAvatarUrl(author, allUsers = null) {
+    const normalizeUrl = (val) => {
+        if (typeof val !== 'string') return null;
+        const trimmed = val.trim();
+        if (trimmed === '') return null;
+        if (
+            /^https?:\/\//i.test(trimmed)
+            || /^data:image\//i.test(trimmed)
+            || (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+        ) {
+            return trimmed;
+        }
+        return null;
+    };
+
+    const raw = author && typeof author === 'object' ? author : {};
+    const direct = normalizeUrl(raw.avatar_url ?? raw.authorAvatarUrl ?? null);
+    if (direct) return direct;
+
+    if (Array.isArray(allUsers) && allUsers.length > 0) {
+        const targetId = Number(raw.id ?? raw.authorId) || 0;
+        const targetUser = String(raw.username ?? raw.authorUsername ?? '').trim().toLowerCase();
+        for (const u of allUsers) {
+            if (!u || typeof u !== 'object') continue;
+            const idMatch = targetId > 0 && Number(u.id) === targetId;
+            const userMatch = targetUser !== '' && String(u.username || '').trim().toLowerCase() === targetUser;
+            if (idMatch || userMatch) {
+                const found = normalizeUrl(u.avatar_url);
+                if (found) return found;
+            }
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Builds a circular author avatar `<img>` element for discussion notes with
+ * automatic fallback to an initials `.avatar-mini` pill when missing or broken.
+ */
+export function buildNoteAvatarElement(author, allUsers = null, { xs = false } = {}) {
+    const raw = author && typeof author === 'object' ? author : {};
+    const authorName = String(raw.name ?? raw.authorName ?? 'Reviewer').trim() || 'Reviewer';
+    const initials = authorName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase() || '?';
+    const makeFallback = () => {
+        const pill = el('span', `avatar-mini${xs ? ' is-xs' : ''}`, initials);
+        pill.style.background = 'var(--accent)';
+        pill.title = authorName;
+        return pill;
+    };
+
+    const avatarUrl = resolveNoteAuthorAvatarUrl(raw, allUsers);
+    if (!avatarUrl) {
+        return makeFallback();
+    }
+
+    const img = document.createElement('img');
+    img.className = `cr-note-avatar${xs ? ' is-xs' : ''}`;
+    img.src = avatarUrl;
+    img.alt = authorName;
+    img.title = authorName;
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('error', () => {
+        if (img.parentNode) {
+            img.replaceWith(makeFallback());
+        }
+    }, { once: true });
+    return img;
 }
 
 /**
@@ -3705,6 +3784,7 @@ export class CrViewerController {
                 head.appendChild(el('span', 'disc-revision-pill mono-xs', 'From earlier revision'));
             }
         }
+        const allUsers = this.deps.getAllUsers ? this.deps.getAllUsers() : [];
         if (collapsed && notesArr.length > 0) {
             const rootNote = notesArr[0];
             const rootAuthor = (rootNote.author && rootNote.author.name) || 'Reviewer';
@@ -3712,6 +3792,7 @@ export class CrViewerController {
             const previewWrap = el('span', 'inline-disc-collapsed-preview');
             previewWrap.title = `${rootAuthor}: ${previewText}`;
             previewWrap.append(
+                buildNoteAvatarElement(rootNote.author, allUsers, { xs: true }),
                 el('strong', 'inline-disc-preview-author', rootAuthor),
                 el('span', 'inline-disc-preview-body', previewText),
             );
@@ -3726,7 +3807,6 @@ export class CrViewerController {
             const currentUser = this.getCurrentReviewerIdentity();
             for (const note of disc.notes || []) {
                 const authorName = (note.author && note.author.name) || 'Reviewer';
-                const initials = authorName.split(/\s+/).map((w) => w[0] || '').join('').slice(0, 2).toUpperCase() || '?';
                 const noteKey = `${disc.id}::${note.id}`;
                 const isOwn = isOwnDiscussionNote(note, currentUser, this.sessionNoteIds);
                 const canMutate = isOwn && note.id != null && /^\d+$/.test(String(note.id));
@@ -3736,8 +3816,7 @@ export class CrViewerController {
                 const item = el('div', `inline-note${isEditing ? ' is-editing' : ''}`);
                 item.dataset.noteId = String(note.id || '');
                 const meta = el('div', 'inline-note-meta');
-                const av = el('span', 'avatar-mini', initials);
-                av.style.background = 'var(--accent)';
+                const av = buildNoteAvatarElement(note.author, allUsers);
                 const ts = (note.created_at || '').slice(0, 16).replace('T', ' ');
                 meta.append(av, el('strong', '', authorName), el('span', 'muted-sm', ts));
                 if (note.updated_at && note.created_at && note.updated_at !== note.created_at) {

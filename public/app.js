@@ -37,7 +37,7 @@ import {
     renderTemplateDescription,
     TogglTimerManager,
 } from './toggl.js';
-import { CrViewerController, collectMyDiscussionThreads } from './cr-viewer.js';
+import { CrViewerController, collectMyDiscussionThreads, buildNoteAvatarElement } from './cr-viewer.js';
 import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
 import {
     loadHiddenUsers,
@@ -1597,10 +1597,13 @@ function setUrlUser(userId) {
     history.replaceState(null, '', url.toString());
 }
 
-function el(tag, className) {
+function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) {
         node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+        node.textContent = String(text);
     }
 
     return node;
@@ -3610,8 +3613,12 @@ function openTogglLogModal(mr, action) {
                             const rootNote = thread.notes[0];
                             const previewSpan = el('span', 'review-my-disc-collapsed-preview');
                             const previewText = String(rootNote.body || '').replace(/\s+/g, ' ').trim();
-                            previewSpan.textContent = `${rootNote.authorName}: ${previewText}`;
-                            previewSpan.title = previewSpan.textContent;
+                            previewSpan.title = `${rootNote.authorName}: ${previewText}`;
+                            previewSpan.append(
+                                buildNoteAvatarElement(rootNote, allUsers, { xs: true }),
+                                el('strong', 'review-my-disc-preview-author', rootNote.authorName),
+                                el('span', 'review-my-disc-preview-text', previewText),
+                            );
                             metaRow.appendChild(previewSpan);
                         }
 
@@ -3654,9 +3661,10 @@ function openTogglLogModal(mr, action) {
                                 noteEl.dataset.noteId = note.id;
 
                                 const noteHead = el('div', 'review-my-disc-note-head');
+                                const avatarEl = buildNoteAvatarElement(note, allUsers, { xs: true });
                                 const authorEl = el('strong', 'review-my-disc-note-author');
                                 authorEl.textContent = note.authorName;
-                                noteHead.appendChild(authorEl);
+                                noteHead.append(avatarEl, authorEl);
                                 if (note.createdAt) {
                                     const tsEl = el('span', 'muted-xs mono-xs');
                                     tsEl.textContent = note.createdAt.slice(0, 16).replace('T', ' ');
@@ -3907,6 +3915,7 @@ document.addEventListener('DOMContentLoaded', () => {
             getPersonalPat: () => loadPersonalPat().trim(),
             getVerifiedPatUser: () => loadVerifiedPatUser(),
             getActiveUser: () => (state.userId ? usersById.get(String(state.userId)) : null),
+            getAllUsers: () => allUsers,
             togglTimer,
             onClose: () => {
                 if (state.view === VIEW_KANBAN && chartData) {

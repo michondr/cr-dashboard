@@ -9,10 +9,12 @@ use App\Review\Infrastructure\GitLab\GitLabConnectivityClassifier;
 use App\Review\Infrastructure\GitLab\GitLabException;
 use App\Review\Infrastructure\GitLab\GitLabHealthService;
 use App\Review\Infrastructure\GitLab\GitLabReviewActionClientInterface;
+use Doctrine\DBAL\Connection;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
+use function array_key_exists;
 use function ctype_digit;
 use function is_array;
 use function is_bool;
@@ -20,8 +22,11 @@ use function is_int;
 use function is_numeric;
 use function is_string;
 use function json_decode;
+use function parse_url;
 use function rtrim;
 use function sprintf;
+use function str_starts_with;
+use function strtolower;
 use function time;
 use function trim;
 
@@ -36,10 +41,14 @@ use function trim;
  */
 final class DiscussionController
 {
+    /** @var array<string, null|string> */
+    private array $userAvatarCache = [];
+
     public function __construct(
         private readonly MergeRequestRepository $mergeRequests,
         private readonly GitLabReviewActionClientInterface $reviewClient,
         private readonly GitLabHealthService $healthService,
+        private readonly null|Connection $connection = null,
     ) {
     }
 
@@ -478,6 +487,15 @@ final class DiscussionController
             ? rtrim($mrWebUrl, '/') . '#note_' . $noteId
             : null;
 
+        $authorId = is_numeric($author['id'] ?? null) ? (int) $author['id'] : 0;
+        $authorUsername = is_string($author['username'] ?? null) ? trim($author['username']) : '';
+        $avatarUrl = $this->resolveAuthorAvatarUrl(
+            is_string($author['avatar_url'] ?? null) ? $author['avatar_url'] : null,
+            $authorId,
+            $authorUsername,
+            $mrWebUrl,
+        );
+
         return [
             'id' => $noteId,
             'web_url' => $webUrl,
@@ -487,12 +505,67 @@ final class DiscussionController
             'resolvable' => ($note['resolvable'] ?? false) === true,
             'resolved' => ($note['resolved'] ?? false) === true,
             'author' => [
-                'id' => is_numeric($author['id'] ?? null) ? (int) $author['id'] : 0,
+                'id' => $authorId,
                 'name' => is_string($author['name'] ?? null) ? $author['name'] : 'Reviewer',
-                'username' => is_string($author['username'] ?? null) ? $author['username'] : '',
-                'avatar_url' => is_string($author['avatar_url'] ?? null) ? $author['avatar_url'] : null,
+                'username' => $authorUsername,
+                'avatar_url' => $avatarUrl,
             ],
         ];
+    }
+
+    private function resolveAuthorAvatarUrl(
+        null|string $rawAvatarUrl,
+        int $authorId,
+        string $authorUsername,
+        string $mrWebUrl,
+    ): null|string {
+        $candidate = $rawAvatarUrl !== null ? trim($rawAvatarUrl) : '';
+
+        if ($candidate === '' && $this->connection !== null) {
+            $cacheKey = $authorId > 0
+                ? 'id:' . $authorId
+                : ($authorUsername !== '' ? 'u:' . strtolower($authorUsername) : '');
+            if ($cacheKey !== '') {
+                if (!array_key_exists($cacheKey, $this->userAvatarCache)) {
+                    $dbAvatar = null;
+                    if ($authorId > 0) {
+                        $val = $this->connection->fetchOne(
+                            'SELECT avatar_url FROM users WHERE id = ?',
+                            [$authorId],
+                        );
+                        if (is_string($val) && trim($val) !== '') {
+                            $dbAvatar = trim($val);
+                        }
+                    }
+                    if ($dbAvatar === null && $authorUsername !== '') {
+                        $val = $this->connection->fetchOne(
+                            'SELECT avatar_url FROM users WHERE LOWER(username) = ?',
+                            [strtolower($authorUsername)],
+                        );
+                        if (is_string($val) && trim($val) !== '') {
+                            $dbAvatar = trim($val);
+                        }
+                    }
+                    $this->userAvatarCache[$cacheKey] = $dbAvatar;
+                }
+                $candidate = $this->userAvatarCache[$cacheKey] ?? '';
+            }
+        }
+
+        if ($candidate === '') {
+            return null;
+        }
+
+        if (str_starts_with($candidate, '/') && !str_starts_with($candidate, '//') && $mrWebUrl !== '') {
+            $parts = parse_url($mrWebUrl);
+            if (is_array($parts) && is_string($parts['scheme'] ?? null) && is_string($parts['host'] ?? null)) {
+                $port = array_key_exists('port', $parts) ? ':' . (string) $parts['port'] : '';
+
+                return sprintf('%s://%s%s%s', $parts['scheme'], $parts['host'], $port, $candidate);
+            }
+        }
+
+        return $candidate;
     }
 
     /**

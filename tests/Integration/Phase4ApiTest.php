@@ -838,7 +838,12 @@ final class Phase4ApiTest extends TestCase
                             'base_sha' => 'sha_base',
                             'start_sha' => 'sha_base',
                         ],
-                        'author' => ['id' => 2, 'name' => 'Reviewer', 'username' => 'rev', 'avatar_url' => null],
+                        'author' => [
+                            'id' => 2,
+                            'name' => 'Reviewer',
+                            'username' => 'rev',
+                            'avatar_url' => '/uploads/-/system/user/avatar/2/avatar.png',
+                        ],
                     ],
                     [
                         'id' => 202,
@@ -967,10 +972,17 @@ final class Phase4ApiTest extends TestCase
             }
         };
 
+        $this->connection->executeStatement(
+            "INSERT INTO users (id, name, username, avatar_url)
+             VALUES (3, 'Author', 'auth', 'https://gitlab.example.test/uploads/user/3.png')
+             ON CONFLICT(id) DO UPDATE SET avatar_url = excluded.avatar_url",
+        );
+
         $controller = new DiscussionController(
             new DbalMergeRequestRepository($this->connection),
             $client,
             $this->createHealthService(),
+            $this->connection,
         );
         $resp = $controller->list(821, Request::create('/api/mrs/821/discussions', 'GET'));
         self::assertSame(200, $resp->getStatusCode());
@@ -991,6 +1003,15 @@ final class Phase4ApiTest extends TestCase
         $outdatedNotes = $discs[0]['notes'];
         self::assertCount(2, $outdatedNotes);
         self::assertSame('Done in latest commit.', $outdatedNotes[1]['body']);
+        /** @var array<string, mixed> $n0Author */
+        $n0Author = $outdatedNotes[0]['author'];
+        /** @var array<string, mixed> $n1Author */
+        $n1Author = $outdatedNotes[1]['author'];
+        self::assertSame(
+            'https://gitlab.example.test/uploads/-/system/user/avatar/2/avatar.png',
+            $n0Author['avatar_url'],
+        );
+        self::assertSame('https://gitlab.example.test/uploads/user/3.png', $n1Author['avatar_url']);
 
         self::assertSame('d-general', $discs[1]['id']);
         self::assertNull($discs[1]['file_path']);

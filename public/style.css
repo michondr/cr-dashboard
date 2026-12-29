@@ -3276,6 +3276,25 @@ a.ci-icon-link:focus-visible {
 
 .inline-disc-notes { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
 .inline-note-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 3px; font-size: 12px; }
+.cr-note-avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+    border: 1px solid var(--border-subtle);
+    background: var(--panel-2);
+    display: inline-block;
+}
+.cr-note-avatar.is-xs {
+    width: 16px;
+    height: 16px;
+}
+.avatar-mini.is-xs {
+    width: 16px;
+    height: 16px;
+    font-size: 9px;
+}
 .inline-note-actions {
     margin-left: auto;
     display: inline-flex;
@@ -4071,13 +4090,26 @@ kbd {
     flex-shrink: 0;
 }
 .review-my-disc-collapsed-preview {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     flex: 1 1 0;
     min-width: 0;
     font-size: 11.5px;
     color: var(--text-dim);
     overflow: hidden;
+    white-space: nowrap;
+}
+.review-my-disc-preview-author {
+    color: var(--text);
+    font-weight: 600;
+    flex-shrink: 0;
+}
+.review-my-disc-preview-text {
+    overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
 }
 .review-my-disc-loc {
     color: var(--text);

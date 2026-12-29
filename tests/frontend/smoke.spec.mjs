@@ -4058,11 +4058,14 @@ test('Returned MR displays thread replies everywhere and never drops outdated or
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
 
-    // Tier 1: Inline discussion with OLD head_sha renders on line 21 WITH both root note & author reply!
+    // Tier 1: Inline discussion with OLD head_sha renders on line 21 WITH both root note & author reply,
+    // real <img> avatar for John Roe, and .avatar-mini initials fallback for avatarless Jane Doe!
     const inlineDisc = page.locator('.inline-disc[data-discussion-id="disc_207_1"]');
     await expect(inlineDisc).toBeVisible();
     await expect(inlineDisc).toContainText('Should max retries be configurable via RuntimeConfig');
     await expect(inlineDisc).toContainText('Good catch — extracted to RuntimeConfig::maxRetries()');
+    await expect(inlineDisc.locator('.inline-note').nth(0).locator('img.cr-note-avatar')).toHaveCount(1);
+    await expect(inlineDisc.locator('.inline-note').nth(1).locator('.avatar-mini')).toHaveText('JD');
 
     // Tier 2: Outdated discussion on ReviewHandler.php line 999 renders in file-level fallback block WITH reply!
     const fileOutdated = page.locator('.cr-file-outdated-discs');
@@ -4103,9 +4106,11 @@ test('Returned MR displays thread replies everywhere and never drops outdated or
     await expect(modalResolvedThread).not.toHaveClass(/is-collapsed/);
     await expect(modalResolvedThread).toContainText('Confirmed deleted in the latest push!');
 
-    // Own note gets Delete button, author reply does NOT get Delete button
+    // Own note gets Delete button & real avatar img, author reply gets initials fallback & no Delete button
     const thread1 = myDisc.locator('.review-my-disc-item[data-discussion-id="disc_207_1"]');
     await expect(thread1.locator('.review-my-disc-note')).toHaveCount(2);
+    await expect(thread1.locator('.review-my-disc-note').nth(0).locator('img.cr-note-avatar')).toHaveCount(1);
+    await expect(thread1.locator('.review-my-disc-note').nth(1).locator('.avatar-mini')).toHaveText('JD');
     await expect(thread1.locator('.review-disc-delete-btn')).toHaveCount(1);
 
     await page.locator('#btn-toggl-close').click();
@@ -4395,6 +4400,7 @@ test('Resolved discussion threads start collapsed, collapse automatically on Res
     await expect(openThread).toHaveClass(/is-collapsed/);
     await expect(openThread.locator('.inline-disc-notes')).toHaveCount(0);
     await expect(openThread.locator('.inline-disc-collapsed-preview')).toContainText('Should max retries be configurable');
+    await expect(openThread.locator('.inline-disc-collapsed-preview img.cr-note-avatar')).toHaveCount(1);
 
     await openThread.locator('.disc-resolve-btn').click();
     await expect(openThread).not.toHaveClass(/is-resolved/);
