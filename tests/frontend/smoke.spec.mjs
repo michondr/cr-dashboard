@@ -3040,28 +3040,30 @@ test('CR Viewer lets reviewer edit and delete own discussion notes inline and li
     await composerArea.press('Control+Enter');
     await expect(page.locator('.inline-note-body', { hasText: 'Session note to delete later' })).toBeVisible();
 
-    // 4. Open Request changes modal -> enlarged wider & taller layout with spacious discussions on top,
-    //    only Template/Project/Description/Time visible by default, and Workspace/Load/Tags behind minimal icon toggle!
+    // 4. Open Request changes modal -> wide layout with natural content-driven height,
+    //    collapse icon directly to the LEFT of Entry template on the SAME single row,
+    //    only Template/Project/Description/Time visible by default, and Workspace/Load/Tags collapsed underneath!
     await page.locator('#btn-cr-request-changes').click();
     await expect(page.locator('#toggl-modal')).toBeVisible();
     const modalBox = await page.locator('#toggl-modal .modal-dialog').boundingBox();
     expect(modalBox.width).toBeGreaterThanOrEqual(1080);
-    expect(modalBox.height).toBeGreaterThanOrEqual(700);
     const myDiscBox = page.locator('#toggl-my-discussions');
     await expect(myDiscBox).toBeVisible();
     const discBox = await myDiscBox.boundingBox();
+    const toggleBox = await page.locator('#btn-toggl-more-toggle').boundingBox();
     const tplBox = await page.locator('#toggl-tpl-select').boundingBox();
     const descInputBox = await page.locator('#toggl-desc-input').boundingBox();
     const minutesInputBox = await page.locator('#toggl-minutes-input').boundingBox();
     expect(discBox.width).toBeGreaterThanOrEqual(modalBox.width - 64);
-    expect(discBox.height).toBeGreaterThanOrEqual(280);
+    expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(tplBox.x + 2);
+    expect(Math.abs((toggleBox.y + toggleBox.height / 2) - (tplBox.y + tplBox.height / 2))).toBeLessThanOrEqual(4);
     expect(Math.abs(tplBox.y - descInputBox.y)).toBeLessThanOrEqual(4);
     expect(Math.abs(descInputBox.y - minutesInputBox.y)).toBeLessThanOrEqual(4);
     await expect(page.locator('#btn-toggl-more-toggle')).toBeVisible();
     await expect(page.locator('#toggl-more-panel')).toBeHidden();
     await expect(page.locator('#toggl-tags-input')).toBeHidden();
     await expect(page.locator('#btn-toggl-refresh-meta')).toBeHidden();
-    // Clicking the minimal uncollapse button reveals Workspace, Load from Toggl & Tags; clicking again hides them
+    // Clicking the minimal uncollapse button reveals Workspace, Load from Toggl & Tags underneath; clicking again hides them
     await page.locator('#btn-toggl-more-toggle').click();
     await expect(page.locator('#toggl-more-panel')).toBeVisible();
     await expect(page.locator('#toggl-tags-input')).toBeVisible();
@@ -4093,6 +4095,9 @@ test('Approve / Request changes modal supports per-note Resolve/Unresolve, Resol
     await expect(myDisc.locator('#btn-review-resolve-all')).toHaveCount(0);
     await expect(myDisc).toContainText('You haven\'t left any discussions on this MR yet.');
     await expect(page.locator('.inline-disc')).toHaveCount(0);
+    // 0-discussion box stays compact instead of artificially tall!
+    const emptyDiscBox = await myDisc.boundingBox();
+    expect(emptyDiscBox.height).toBeLessThanOrEqual(120);
 
     await page.locator('#btn-toggl-close').click();
     await page.locator('#btn-cr-back').click();

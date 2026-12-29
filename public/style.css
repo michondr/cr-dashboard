@@ -4002,15 +4002,13 @@ kbd {
 #toggl-modal .modal-dialog {
     width: min(1180px, 95vw);
     max-width: 1180px;
+    height: auto;
     max-height: 92vh;
     display: flex;
     flex-direction: column;
 }
-#toggl-modal .modal-dialog.is-review-modal {
-    height: min(820px, 92vh);
-}
 #toggl-modal .modal-body {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-height: 0;
     overflow-y: auto;
     display: flex;
@@ -4026,8 +4024,8 @@ kbd {
     flex-direction: column;
     gap: 9px;
     width: 100%;
-    flex: 1 1 auto;
-    min-height: 280px;
+    flex: 0 1 auto;
+    min-height: 0;
     overflow: hidden;
 }
 .review-my-disc-header {
@@ -4066,7 +4064,7 @@ kbd {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-height: 0;
     overflow-y: auto;
     padding-right: 4px;
@@ -4277,16 +4275,9 @@ kbd {
 }
 .toggl-primary-grid {
     display: grid;
-    grid-template-columns: minmax(170px, 1.05fr) minmax(160px, 0.95fr) minmax(240px, 1.9fr) 118px;
-    gap: 12px;
-    align-items: start;
-    flex-shrink: 0;
-}
-.toggl-more-section {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
+    grid-template-columns: auto minmax(170px, 1.05fr) minmax(160px, 0.95fr) minmax(240px, 1.9fr) 118px;
+    gap: 10px 12px;
+    align-items: end;
     flex-shrink: 0;
 }
 .toggl-more-toggle {
@@ -4294,13 +4285,15 @@ kbd {
     align-items: center;
     justify-content: center;
     gap: 4px;
-    height: 26px;
-    padding: 0 8px;
+    height: 36px;
+    padding: 0 9px;
+    align-self: end;
     border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg);
+    color: var(--text-dim);
     cursor: pointer;
+    flex-shrink: 0;
     transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 .toggl-more-toggle:hover,
@@ -4308,7 +4301,7 @@ kbd {
 .toggl-more-toggle[aria-expanded="true"] {
     color: var(--text);
     background: var(--panel-2);
-    border-color: var(--border-subtle);
+    border-color: var(--accent);
     outline: none;
 }
 .toggl-more-chevron {
@@ -4323,7 +4316,7 @@ kbd {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     gap: 12px;
     align-items: start;
-    padding-top: 2px;
+    flex-shrink: 0;
 }
 .toggl-secondary-grid[hidden] {
     display: none;
@@ -4354,16 +4347,15 @@ kbd {
     flex-shrink: 0;
 }
 @media (max-width: 820px) {
-    #toggl-modal .modal-dialog.is-review-modal {
-        height: auto;
+    #toggl-modal .modal-dialog {
         max-height: 94vh;
-    }
-    .review-my-discussions {
-        min-height: 180px;
     }
     .toggl-primary-grid,
     .toggl-secondary-grid {
         grid-template-columns: 1fr;
+    }
+    .toggl-more-toggle {
+        justify-self: start;
     }
     .toggl-rounding-callout {
         flex-direction: column;

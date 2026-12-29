@@ -6,7 +6,7 @@
     <title>CR Dashboard</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="stylesheet" href="vendor/uplot.min.css">
-    <link rel="stylesheet" href="style.css?v=20261229f">
+    <link rel="stylesheet" href="style.css?v=20261229g">
 </head>
 <body>
     <!-- Top Application Bar -->
@@ -370,25 +370,6 @@
                 <div class="toggl-rounding-callout" id="toggl-rounding-callout"></div>
                 <div class="toggl-modal-error" id="toggl-modal-error" hidden></div>
                 <div class="toggl-primary-grid">
-                    <label class="field">
-                        <span>Entry template</span>
-                        <select id="toggl-tpl-select" class="text-input"></select>
-                    </label>
-                    <label class="field">
-                        <span>Toggl project</span>
-                        <select id="toggl-project-select" class="text-input" hidden></select>
-                        <input type="text" id="toggl-project-input" class="text-input" placeholder="Optional project name or ID">
-                    </label>
-                    <label class="field">
-                        <span>Description</span>
-                        <input type="text" id="toggl-desc-input" class="text-input" required>
-                    </label>
-                    <label class="field">
-                        <span>Duration (min)</span>
-                        <input type="number" id="toggl-minutes-input" class="text-input mono-sm" min="1" max="480" required>
-                    </label>
-                </div>
-                <div class="toggl-more-section" id="toggl-more-section">
                     <button
                         type="button"
                         class="toggl-more-toggle"
@@ -408,23 +389,40 @@
                             <path d="M4.5 6.25L8 9.75l3.5-3.5"/>
                         </svg>
                     </button>
-                    <div class="toggl-secondary-grid" id="toggl-more-panel" hidden>
-                        <div class="field">
-                            <span class="toggl-field-head">
-                                <span>Toggl workspace</span>
-                                <span class="muted-xs" id="toggl-meta-hint"></span>
-                            </span>
-                            <div class="toggl-ws-inline">
-                                <select id="toggl-ws-select" class="text-input" hidden></select>
-                                <input type="text" id="toggl-ws-manual" class="text-input mono-sm" placeholder="Numeric workspace ID">
-                                <button type="button" class="btn btn-secondary btn-sm" id="btn-toggl-refresh-meta" title="Load workspaces and projects from Toggl">Load from Toggl</button>
-                            </div>
+                    <label class="field">
+                        <span>Entry template</span>
+                        <select id="toggl-tpl-select" class="text-input"></select>
+                    </label>
+                    <label class="field">
+                        <span>Toggl project</span>
+                        <select id="toggl-project-select" class="text-input" hidden></select>
+                        <input type="text" id="toggl-project-input" class="text-input" placeholder="Optional project name or ID">
+                    </label>
+                    <label class="field">
+                        <span>Description</span>
+                        <input type="text" id="toggl-desc-input" class="text-input" required>
+                    </label>
+                    <label class="field">
+                        <span>Duration (min)</span>
+                        <input type="number" id="toggl-minutes-input" class="text-input mono-sm" min="1" max="480" required>
+                    </label>
+                </div>
+                <div class="toggl-secondary-grid" id="toggl-more-panel" hidden>
+                    <div class="field">
+                        <span class="toggl-field-head">
+                            <span>Toggl workspace</span>
+                            <span class="muted-xs" id="toggl-meta-hint"></span>
+                        </span>
+                        <div class="toggl-ws-inline">
+                            <select id="toggl-ws-select" class="text-input" hidden></select>
+                            <input type="text" id="toggl-ws-manual" class="text-input mono-sm" placeholder="Numeric workspace ID">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggl-refresh-meta" title="Load workspaces and projects from Toggl">Load from Toggl</button>
                         </div>
-                        <label class="field">
-                            <span>Tags (comma-separated)</span>
-                            <input type="text" id="toggl-tags-input" class="text-input">
-                        </label>
                     </div>
+                    <label class="field">
+                        <span>Tags (comma-separated)</span>
+                        <input type="text" id="toggl-tags-input" class="text-input">
+                    </label>
                 </div>
                 <div class="modal-footer-inline toggl-modal-footer">
                     <button type="button" class="btn btn-ghost" id="btn-toggl-skip">Skip logging</button>
@@ -441,26 +439,26 @@
     <script type="importmap">
     {
         "imports": {
-            "./activity.js": "./activity.js?v=20261229f",
-            "./ci-status.js": "./ci-status.js?v=20261229f",
-            "./cr-viewer.js": "./cr-viewer.js?v=20261229f",
-            "./cron.js": "./cron.js?v=20261229f",
-            "./diff-virtualizer.js": "./diff-virtualizer.js?v=20261229f",
-            "./hidden-users.js": "./hidden-users.js?v=20261229f",
-            "./kanban.js": "./kanban.js?v=20261229f",
-            "./markdown.js": "./markdown.js?v=20261229f",
-            "./settings-ui.js": "./settings-ui.js?v=20261229f",
-            "./shortcuts.js": "./shortcuts.js?v=20261229f",
-            "./sidebar.js": "./sidebar.js?v=20261229f",
-            "./stacked.js": "./stacked.js?v=20261229f",
-            "./syntax.js": "./syntax.js?v=20261229f",
-            "./theme.js": "./theme.js?v=20261229f",
-            "./toggle.js": "./toggle.js?v=20261229f",
-            "./toggl.js": "./toggl.js?v=20261229f",
-            "./viewer-prefs.js": "./viewer-prefs.js?v=20261229f"
+            "./activity.js": "./activity.js?v=20261229g",
+            "./ci-status.js": "./ci-status.js?v=20261229g",
+            "./cr-viewer.js": "./cr-viewer.js?v=20261229g",
+            "./cron.js": "./cron.js?v=20261229g",
+            "./diff-virtualizer.js": "./diff-virtualizer.js?v=20261229g",
+            "./hidden-users.js": "./hidden-users.js?v=20261229g",
+            "./kanban.js": "./kanban.js?v=20261229g",
+            "./markdown.js": "./markdown.js?v=20261229g",
+            "./settings-ui.js": "./settings-ui.js?v=20261229g",
+            "./shortcuts.js": "./shortcuts.js?v=20261229g",
+            "./sidebar.js": "./sidebar.js?v=20261229g",
+            "./stacked.js": "./stacked.js?v=20261229g",
+            "./syntax.js": "./syntax.js?v=20261229g",
+            "./theme.js": "./theme.js?v=20261229g",
+            "./toggle.js": "./toggle.js?v=20261229g",
+            "./toggl.js": "./toggl.js?v=20261229g",
+            "./viewer-prefs.js": "./viewer-prefs.js?v=20261229g"
         }
     }
     </script>
-    <script type="module" src="app.js?v=20261229f"></script>
+    <script type="module" src="app.js?v=20261229g"></script>
 </body>
 </html>
