@@ -250,6 +250,17 @@ final class Client implements
         return $this->probeWithCredentials($this->gitlabUrl(), $personalToken, 'user', [], 10);
     }
 
+    public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+    {
+        return $this->probeWithCredentials(
+            $this->gitlabUrl(),
+            $personalToken,
+            'projects/' . $projectId . '/merge_requests/' . $iid,
+            [],
+            10,
+        );
+    }
+
     /**
      * Approves a merge request using the caller's personal GitLab PAT.
      *

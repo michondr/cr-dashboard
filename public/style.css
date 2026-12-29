@@ -2243,6 +2243,34 @@ a.ci-icon-link:focus-visible {
     text-overflow: ellipsis;
 }
 .cr-iid { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
+.cr-mr-state-slot {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+}
+.cr-mr-state-slot[hidden] {
+    display: none;
+}
+.cr-state-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    padding: 3px 7px;
+    border-radius: 99px;
+    white-space: nowrap;
+}
+.cr-state-pill.is-merged {
+    color: #c59cff;
+    background: rgba(152, 118, 170, 0.22);
+    border: 1px solid rgba(152, 118, 170, 0.5);
+}
+.cr-state-pill.is-closed {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+}
 .cr-gitlab-link,
 .cr-jira-link {
     flex-shrink: 0;

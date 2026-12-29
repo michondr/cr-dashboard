@@ -160,9 +160,17 @@ final class Phase3ApiTest extends TestCase
             /** @var array{status: int, body: string, seconds: float} */
             public array $requestChangesResponse = ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
 
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $fetchMrResponse = ['status' => 200, 'body' => '{"state":"opened"}', 'seconds' => 0.01];
+
             public function verifyPersonalUser(string $personalToken): array
             {
                 return $this->verifyResponse;
+            }
+
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return $this->fetchMrResponse;
             }
 
             public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
@@ -614,6 +622,175 @@ final class Phase3ApiTest extends TestCase
         self::assertSame('https://gitlab.custom.test/fork/service/-/pipelines/9201', $kanbanById[801]['pipeline_url']);
         self::assertSame('https://gitlab.custom.test/team/service/-/pipelines/9202', $kanbanById[802]['pipeline_url']);
         self::assertNull($kanbanById[803]['pipeline_url']);
+    }
+
+    public function testApprove401DisambiguatesAlreadyMergedClosedSelfApprovalAndInvalidPat(): void
+    {
+        $now = time();
+        $this->seedBasicUsersAndMrs($now);
+
+        $actionClient = new class implements GitLabReviewActionClientInterface {
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $verifyResponse = [
+                'status' => 200,
+                'body' => '{"id":2,"name":"Bob","username":"bob","avatar_url":null}',
+                'seconds' => 0.01,
+            ];
+
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $approveResponse = [
+                'status' => 401,
+                'body' => '{"message":"401 Unauthorized"}',
+                'seconds' => 0.01,
+            ];
+
+            /** @var array{status: int, body: string, seconds: float} */
+            public array $fetchMrResponse = [
+                'status' => 200,
+                'body' => '{"id":601,"iid":61,"state":"merged","merged_at":"2026-12-29T17:48:52Z","author":{"id":1}}',
+                'seconds' => 0.01,
+            ];
+
+            public function verifyPersonalUser(string $personalToken): array
+            {
+                return $this->verifyResponse;
+            }
+
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return $this->fetchMrResponse;
+            }
+
+            public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return $this->approveResponse;
+            }
+
+            public function requestChangesMergeRequest(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                string $note = '',
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequestDiscussions(
+                int $projectId,
+                int $iid,
+                null|string $personalToken = null,
+            ): array {
+                return ['status' => 200, 'body' => '[]', 'seconds' => 0.01];
+            }
+
+            public function createInlineDiscussion(
+                int $projectId,
+                int $iid,
+                string $personalToken,
+                array $payload,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function replyToDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function resolveDiscussion(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $personalToken,
+                bool $resolved,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function updateDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+                string $body,
+            ): array {
+                return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function deleteDiscussionNote(
+                int $projectId,
+                int $iid,
+                string $discussionId,
+                string $noteId,
+                string $personalToken,
+            ): array {
+                return ['status' => 204, 'body' => '', 'seconds' => 0.01];
+            }
+        };
+
+        $controller = $this->createReviewActionController($actionClient);
+
+        // 1. GitLab 401 on /approve + live MR is merged -> HTTP 409, DB updated to merged, Mercure changed emitted!
+        $this->hub->published = [];
+        $mergedReq = Request::create('/api/mrs/601/approve', 'POST', [], [], [], ['HTTP_X_GITLAB_TOKEN' => 'glpat-ok']);
+        $mergedResp = $controller->approve(601, $mergedReq);
+        self::assertSame(409, $mergedResp->getStatusCode());
+        $mergedBody = $this->decodeResponse($mergedResp->getContent());
+        self::assertFalse($mergedBody['ok']);
+        self::assertFalse($mergedBody['auth_error']);
+        self::assertSame('mr_already_merged', $mergedBody['error_code']);
+        self::assertSame('merged', $mergedBody['mr_state']);
+        self::assertIsString($mergedBody['error']);
+        self::assertStringContainsString('already merged on GitLab', $mergedBody['error']);
+
+        $dbStateAfterMerge = $this->connection->fetchOne('SELECT state FROM merge_requests WHERE id = 601');
+        self::assertSame('merged', $dbStateAfterMerge);
+        self::assertNotEmpty($this->hub->published);
+
+        // 2. GitLab 401 on /approve + live MR is closed -> HTTP 409, DB updated to closed!
+        $actionClient->fetchMrResponse = [
+            'status' => 200,
+            'body' => '{"id":603,"iid":63,"state":"closed","closed_at":"2026-12-29T17:50:00Z","author":{"id":1}}',
+            'seconds' => 0.01,
+        ];
+        $closedReq = Request::create('/api/mrs/603/approve', 'POST', [], [], [], ['HTTP_X_GITLAB_TOKEN' => 'glpat-ok']);
+        $closedResp = $controller->approve(603, $closedReq);
+        self::assertSame(409, $closedResp->getStatusCode());
+        $closedBody = $this->decodeResponse($closedResp->getContent());
+        self::assertFalse($closedBody['auth_error']);
+        self::assertSame('mr_already_closed', $closedBody['error_code']);
+        self::assertSame('closed', $closedBody['mr_state']);
+        self::assertSame('closed', $this->connection->fetchOne('SELECT state FROM merge_requests WHERE id = 603'));
+
+        // 3. GitLab 401 on /approve + live MR is open & authored by PAT owner -> 409 self_approval_forbidden
+        $this->connection->executeStatement("UPDATE merge_requests SET state = 'opened' WHERE id = 603");
+        $actionClient->fetchMrResponse = [
+            'status' => 200,
+            'body' => '{"id":603,"iid":63,"state":"opened","author":{"id":2}}',
+            'seconds' => 0.01,
+        ];
+        $selfResp = $controller->approve(603, $closedReq);
+        self::assertSame(409, $selfResp->getStatusCode());
+        $selfBody = $this->decodeResponse($selfResp->getContent());
+        self::assertFalse($selfBody['auth_error']);
+        self::assertSame('self_approval_forbidden', $selfBody['error_code']);
+
+        // 4. Truly invalid PAT (GET /user returns 401) -> HTTP 401 with auth_error=true
+        $actionClient->verifyResponse = [
+            'status' => 401,
+            'body' => '{"message":"401 Unauthorized"}',
+            'seconds' => 0.01,
+        ];
+        $badPatResp = $controller->approve(603, $closedReq);
+        self::assertSame(401, $badPatResp->getStatusCode());
+        $badPatBody = $this->decodeResponse($badPatResp->getContent());
+        self::assertTrue($badPatBody['auth_error']);
     }
 
     protected function tearDown(): void

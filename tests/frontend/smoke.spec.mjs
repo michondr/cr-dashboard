@@ -5067,3 +5067,139 @@ test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with che
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('CR Viewer Request changes button shows live unresolved discussion count suffix across add, resolve, unresolve, and delete', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 840 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="205"]');
+
+    // Configure Personal GitLab PAT so we can add, resolve, unresolve, and delete discussions
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // Open MR 205 (starts with 0 discussions -> plain "Request changes")
+    await page.locator('.mr-row[data-mr-id="205"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    const reqBtn = page.locator('#btn-cr-request-changes');
+    await expect(reqBtn).toHaveText('Request changes');
+    await expect(reqBtn).toHaveAttribute('title', 'Request changes');
+
+    // 1. Post first inline discussion -> "Request changes (1)"
+    const firstFile = page.locator('.cr-file-card').first();
+    const commentTriggers = firstFile.locator('.diff-line.diff-add .diff-comment-trigger');
+    await commentTriggers.nth(0).click();
+    await page.locator('.inline-composer textarea').fill('First unresolved review comment');
+    await page.locator('.inline-composer textarea').press('Control+Enter');
+    await expect(reqBtn).toHaveText('Request changes (1)');
+    await expect(reqBtn).toHaveAttribute('title', 'Request changes · 1 unresolved discussion');
+
+    // 2. Post second inline discussion -> "Request changes (2)"
+    await commentTriggers.nth(1).click();
+    await page.locator('.inline-composer textarea').fill('Second unresolved review comment');
+    await page.locator('.inline-composer textarea').press('Control+Enter');
+    await expect(reqBtn).toHaveText('Request changes (2)');
+    await expect(reqBtn).toHaveAttribute('title', 'Request changes · 2 unresolved discussions');
+
+    // 3. Resolve first thread inline -> "Request changes (1)"; unresolve -> "Request changes (2)"
+    const firstThread = firstFile.locator('.inline-disc').first();
+    await firstThread.locator('.disc-resolve-btn').click();
+    await expect(reqBtn).toHaveText('Request changes (1)');
+
+    await firstThread.locator('.disc-resolve-btn').click();
+    await expect(reqBtn).toHaveText('Request changes (2)');
+
+    // 4. Open Request changes modal -> Resolve all -> button updates live to "Request changes"
+    await reqBtn.click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await page.locator('#btn-review-resolve-all').click();
+    await expect(reqBtn).toHaveText('Request changes');
+
+    // 5. Unresolve 1 thread inside modal -> "Request changes (1)", then delete it -> "Request changes"
+    const firstModalThread = page.locator('#toggl-my-discussions .review-my-disc-item').first();
+    await firstModalThread.locator('.review-disc-resolve-btn').click();
+    await expect(reqBtn).toHaveText('Request changes (1)');
+
+    await firstModalThread.locator('.review-disc-delete-btn').click();
+    await firstModalThread.locator('.review-disc-delete-confirm-btn').click();
+    await expect(reqBtn).toHaveText('Request changes');
+
+    await page.locator('#btn-toggl-close').click();
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Already-merged MR shows Merged badge with disabled Approve/Request changes while keeping Finish & log available, and 409 already-merged response recovers cleanly without blaming PAT', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('Failed to load resource: the server responded with a status of')) {
+            errors.push(m.text());
+        }
+    });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 840 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="207"]');
+
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-write-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#btn-settings-done').click();
+
+    // 1. Open already-merged MR 213 from Kanban Approved column -> Merged badge shown, Approve & Request changes disabled, Finish & log enabled!
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    const mergedCard = page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="213"] .k-card-title-link');
+    await expect(mergedCard).toBeVisible();
+    await mergedCard.click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-mr-state-pill')).toHaveText('Merged');
+    await expect(page.locator('#btn-cr-approve')).toBeDisabled();
+    await expect(page.locator('#btn-cr-request-changes')).toBeDisabled();
+    await expect(page.locator('#cr-viewer-overlay').getByRole('button', { name: 'Finish & log' })).toBeEnabled();
+    await page.locator('#btn-cr-back').click();
+
+    // 2. Open MR 207 which gets merged server-side just before Approve -> 409 mr_already_merged reopens CR Viewer with Merged badge + disabled buttons + clear error + Log to Toggl available!
+    await request.post('/__test/state', {
+        data: {
+            reviewActionBehavior: {
+                delayMs: 150,
+                status: 409,
+                auth_error: false,
+                error_code: 'mr_already_merged',
+                mr_state: 'merged',
+                error: 'This MR (!207) is already merged on GitLab and cannot be approved.',
+            },
+        },
+    });
+    await page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"] .k-card-title-link').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+    await page.locator('#btn-toggl-submit').click();
+
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#cr-mr-state-pill')).toHaveText('Merged', { timeout: 5000 });
+    await expect(page.locator('#btn-cr-approve')).toBeDisabled();
+    await expect(page.locator('#btn-cr-request-changes')).toBeDisabled();
+    await expect(page.locator('#toggl-modal')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#toggl-modal-error')).toContainText('already merged on GitLab');
+    await expect(page.locator('#btn-toggl-submit')).toHaveText('Log to Toggl');
+
+    await page.locator('#btn-toggl-close').click();
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});

@@ -35,6 +35,7 @@ use function json_decode;
 use function json_encode;
 use function sprintf;
 use function strtolower;
+use function strtotime;
 use function time;
 use function trim;
 
@@ -175,6 +176,23 @@ final class ReviewActionController
             ? $this->reviewClient->approveMergeRequest($projectId, $iid, $pat)
             : $this->reviewClient->requestChangesMergeRequest($projectId, $iid, $pat, $note);
 
+        if ($actionProbe['status'] === 401 || $actionProbe['status'] === 403) {
+            $disambiguated = $this->disambiguateReviewActionAuthError(
+                $id,
+                $projectId,
+                $iid,
+                $userId,
+                $mr,
+                $action,
+                $pat,
+                $actionProbe,
+                $now,
+            );
+            if ($disambiguated !== null) {
+                return $disambiguated;
+            }
+        }
+
         $actionError = $this->errorResponseForGitLabProbe(
             $actionProbe,
             $now,
@@ -217,6 +235,146 @@ final class ReviewActionController
             'user_id' => $userId,
             'kanban' => $this->apiBuilder->buildKanban($userId, $now),
         ]);
+    }
+
+    /**
+     * GitLab's `/approve` (and `/unapprove`) API famously returns HTTP 401
+     * Unauthorized for non-auth business rules: already-merged or closed MRs,
+     * self-approval when disabled, or already-approved MRs. Because
+     * `verifyPersonalUser` already succeeded, probe the live MR with the same
+     * PAT so we never falsely tell the reviewer their valid PAT was rejected.
+     *
+     * @param array<string, int|float|string|null> $mr
+     * @param array{status: int, body: string, seconds: float} $actionProbe
+     */
+    private function disambiguateReviewActionAuthError(
+        int $mrId,
+        int $projectId,
+        int $iid,
+        int $userId,
+        array $mr,
+        string $action,
+        string $pat,
+        array $actionProbe,
+        int $now,
+    ): null|JsonResponse {
+        $classified = GitLabConnectivityClassifier::classifyResponse(
+            $actionProbe['status'],
+            $actionProbe['body'],
+            $pat,
+        );
+        if ($classified['error_code'] === 'insufficient_scope') {
+            return null;
+        }
+
+        $mrProbe = $this->reviewClient->fetchMergeRequest($projectId, $iid, $pat);
+        if ($mrProbe['status'] === 401) {
+            return null;
+        }
+        if ($mrProbe['status'] < 200 || $mrProbe['status'] >= 300) {
+            return null;
+        }
+
+        $liveMr = json_decode($mrProbe['body'], true);
+        if (!is_array($liveMr)) {
+            return null;
+        }
+
+        $liveState = is_string($liveMr['state'] ?? null) ? strtolower(trim($liveMr['state'])) : '';
+        $verbPassive = $action === 'approve' ? 'approved' : 'marked for changes';
+
+        if ($liveState === 'merged') {
+            $mergedAtRaw = is_string($liveMr['merged_at'] ?? null) ? strtotime($liveMr['merged_at']) : false;
+            $mergedTs = $mergedAtRaw !== false ? $mergedAtRaw : $now;
+            $this->connection->executeStatement(
+                'UPDATE merge_requests
+                 SET state = ?, merged_at = COALESCE(merged_at, ?), updated_at = ?
+                 WHERE id = ?',
+                [
+                    'merged',
+                    PortableTimestamp::toStorage($mergedTs),
+                    PortableTimestamp::toStorage($now),
+                    $mrId,
+                ],
+            );
+            $this->publishMrChanged($mrId);
+
+            return new JsonResponse([
+                'ok' => false,
+                'vpn_down' => false,
+                'auth_error' => false,
+                'status_code' => 409,
+                'error_code' => 'mr_already_merged',
+                'mr_state' => 'merged',
+                'error' => sprintf('This MR (!%d) is already merged on GitLab and cannot be %s.', $iid, $verbPassive),
+            ], 409);
+        }
+
+        if ($liveState === 'closed') {
+            $closedAtRaw = is_string($liveMr['closed_at'] ?? null) ? strtotime($liveMr['closed_at']) : false;
+            $closedTs = $closedAtRaw !== false ? $closedAtRaw : $now;
+            $this->connection->executeStatement(
+                'UPDATE merge_requests
+                 SET state = ?, closed_at = COALESCE(closed_at, ?), updated_at = ?
+                 WHERE id = ?',
+                [
+                    'closed',
+                    PortableTimestamp::toStorage($closedTs),
+                    PortableTimestamp::toStorage($now),
+                    $mrId,
+                ],
+            );
+            $this->publishMrChanged($mrId);
+
+            return new JsonResponse([
+                'ok' => false,
+                'vpn_down' => false,
+                'auth_error' => false,
+                'status_code' => 409,
+                'error_code' => 'mr_already_closed',
+                'mr_state' => 'closed',
+                'error' => sprintf('This MR (!%d) is already closed on GitLab and cannot be %s.', $iid, $verbPassive),
+            ], 409);
+        }
+
+        $liveAuthor = is_array($liveMr['author'] ?? null) ? $liveMr['author'] : [];
+        $authorId = is_int($liveAuthor['id'] ?? null)
+            ? $liveAuthor['id']
+            : (int) ($mr['author_id'] ?? 0);
+
+        if ($action === 'approve' && $authorId > 0 && $authorId === $userId) {
+            return new JsonResponse([
+                'ok' => false,
+                'vpn_down' => false,
+                'auth_error' => false,
+                'status_code' => 409,
+                'error_code' => 'self_approval_forbidden',
+                'mr_state' => $liveState !== '' ? $liveState : 'opened',
+                'error' => sprintf(
+                    'GitLab rejected approval (HTTP %d) — your PAT is valid, '
+                    . 'but self-approval is not allowed for your own MR (!%d).',
+                    $actionProbe['status'],
+                    $iid,
+                ),
+            ], 409);
+        }
+
+        return new JsonResponse([
+            'ok' => false,
+            'vpn_down' => false,
+            'auth_error' => false,
+            'status_code' => 409,
+            'error_code' => 'gitlab_action_rejected',
+            'mr_state' => $liveState !== '' ? $liveState : 'opened',
+            'error' => sprintf(
+                'GitLab rejected %s (HTTP %d) — your PAT is valid, but GitLab does not allow %s !%d '
+                . '(e.g. already approved, self-approval disabled, or insufficient project permissions).',
+                $action === 'approve' ? 'approval' : 'requesting changes',
+                $actionProbe['status'],
+                $action === 'approve' ? 'approving' : 'modifying',
+                $iid,
+            ),
+        ], 409);
     }
 
     /**

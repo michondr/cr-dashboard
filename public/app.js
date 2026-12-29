@@ -1264,13 +1264,28 @@ async function submitReviewAction(mr, action, { silent = false, openSettingsOnAu
 
         if (!response.ok || !body.ok) {
             const errMsg = body.error || `Action failed (HTTP ${response.status})`;
+            const mrState = typeof body.mr_state === 'string' ? body.mr_state : null;
+            if (mrState === 'merged' || mrState === 'closed') {
+                mr.state = mrState;
+                if (crViewer && crViewer.isOpen() && Number(crViewer.mr?.id) === Number(mr.id)) {
+                    crViewer.syncOpenMrMetadata(mr);
+                }
+                lastRenderedFingerprint = null;
+                void loadData(state.bucket);
+            }
             if (!silent) {
                 showToast(errMsg, 'fail');
             }
             if (body.auth_error && openSettingsOnAuthError && phase2Ui) {
                 phase2Ui.openSettingsModal('gitlab', false);
             }
-            return { ok: false, authError: Boolean(body.auth_error), error: errMsg };
+            return {
+                ok: false,
+                authError: Boolean(body.auth_error),
+                errorCode: body.error_code || null,
+                mrState,
+                error: errMsg,
+            };
         }
 
         if (chartData && body.kanban) {
@@ -4063,8 +4078,11 @@ function snapshotReviewModalForm(pending, logToToggl) {
     };
 }
 
-function recoverFailedReviewSubmission(snapshot, { gitlabDone, errorMessage }) {
+function recoverFailedReviewSubmission(snapshot, { gitlabDone, errorMessage, mrState = null }) {
     const mr = snapshot.mr;
+    if (mrState === 'merged' || mrState === 'closed') {
+        mr.state = mrState;
+    }
     if (togglTimer && snapshot.timerSnapshot) {
         togglTimer.restoreSession(mr.id, snapshot.timerSnapshot);
     }
@@ -4076,9 +4094,11 @@ function recoverFailedReviewSubmission(snapshot, { gitlabDone, errorMessage }) {
     const fullError = `${failPrefix}${errorMessage}`;
     showToast(fullError, 'fail');
 
+    const isFinalizedState = mrState === 'merged' || mrState === 'closed';
+    const reopenAction = isFinalizedState ? 'log_only' : snapshot.action;
     const reopenModal = () => {
-        openTogglLogModal(mr, snapshot.action, {
-            gitlabDone,
+        openTogglLogModal(mr, reopenAction, {
+            gitlabDone: isFinalizedState ? false : gitlabDone,
             restoreFormState: snapshot.formState,
             elapsedSecOverride: snapshot.elapsedSeconds,
             errorMessage: fullError,
@@ -4089,6 +4109,8 @@ function recoverFailedReviewSubmission(snapshot, { gitlabDone, errorMessage }) {
         const alreadyOnSameMr = crViewer.isOpen() && Number(crViewer.mr?.id) === Number(mr.id);
         if (!alreadyOnSameMr) {
             void openMrInCrViewer(mr, { historyMode: 'replace' });
+        } else if (isFinalizedState) {
+            crViewer.syncOpenMrMetadata(mr);
         }
     }
     reopenModal();
@@ -4128,6 +4150,7 @@ async function executeOptimisticReviewSubmission(snapshot) {
         if (!glResult.ok) {
             recoverFailedReviewSubmission(snapshot, {
                 gitlabDone: false,
+                mrState: glResult.mrState || null,
                 errorMessage: glResult.error || 'GitLab review action failed.',
             });
             return;

@@ -902,6 +902,11 @@ final class Phase4ApiTest extends TestCase
                 ];
             }
 
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{"state":"opened"}', 'seconds' => 0.01];
+            }
+
             public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
             {
                 return ['status' => 201, 'body' => '{}', 'seconds' => 0.01];
@@ -1040,6 +1045,11 @@ final class Phase4ApiTest extends TestCase
             public function verifyPersonalUser(string $personalToken): array
             {
                 return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{"state":"opened"}', 'seconds' => 0.01];
             }
 
             public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
@@ -1270,6 +1280,11 @@ final class Phase4ApiTest extends TestCase
             public function verifyPersonalUser(string $personalToken): array
             {
                 return ['status' => 200, 'body' => '{}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{"state":"opened"}', 'seconds' => 0.01];
             }
 
             public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array
@@ -2055,6 +2070,11 @@ final class Phase4ApiTest extends TestCase
             public function verifyPersonalUser(string $personalToken): array
             {
                 return ['status' => 200, 'body' => '{"id":2,"name":"Bob","username":"bob"}', 'seconds' => 0.01];
+            }
+
+            public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array
+            {
+                return ['status' => 200, 'body' => '{"state":"opened"}', 'seconds' => 0.01];
             }
 
             public function approveMergeRequest(int $projectId, int $iid, string $personalToken): array

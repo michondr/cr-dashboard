@@ -20,6 +20,15 @@ interface GitLabReviewActionClientInterface
     public function verifyPersonalUser(string $personalToken): array;
 
     /**
+     * Fetches live merge request metadata via `GET /api/v4/projects/{projectId}/merge_requests/{iid}`
+     * using the caller's personal PAT (used to disambiguate GitLab HTTP 401/403
+     * rejections on already-merged, closed, or self-authored MRs).
+     *
+     * @return array{status: int, body: string, seconds: float}
+     */
+    public function fetchMergeRequest(int $projectId, int $iid, string $personalToken): array;
+
+    /**
      * Approves a merge request on behalf of the personal PAT owner.
      *
      * @return array{status: int, body: string, seconds: float}

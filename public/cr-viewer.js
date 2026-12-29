@@ -142,6 +142,40 @@ const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="no
 const COMMIT_CHEVRON_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.8 6 4.2 9.5"/></svg>';
 
 /**
+ * Counts unresolved resolvable discussion threads on the active MR.
+ */
+export function countUnresolvedDiscussions(discussions) {
+    if (!Array.isArray(discussions) || discussions.length === 0) return 0;
+    let count = 0;
+    for (const disc of discussions) {
+        if (!disc || typeof disc !== 'object') continue;
+        if (disc.resolvable === false) continue;
+        if (disc.resolved === true) continue;
+        if (Array.isArray(disc.notes) && disc.notes.length === 0) continue;
+        count++;
+    }
+    return count;
+}
+
+/**
+ * Formats the CR Viewer "Request changes" button label and tooltip using
+ * the current unresolved discussion count.
+ */
+export function formatRequestChangesButton(unresolvedCount) {
+    const n = Number.isFinite(Number(unresolvedCount)) ? Math.max(0, Math.floor(Number(unresolvedCount))) : 0;
+    if (n <= 0) {
+        return {
+            label: 'Request changes',
+            title: 'Request changes',
+        };
+    }
+    return {
+        label: `Request changes (${n})`,
+        title: `Request changes · ${n} unresolved discussion${n === 1 ? '' : 's'}`,
+    };
+}
+
+/**
  * Determines whether a discussion note was authored by the current reviewer
  * (matching session-created note IDs, verified PAT / active username, or numeric user ID).
  */
@@ -817,6 +851,7 @@ export class CrViewerController {
 
         this.coverage = null;
         this.discussions = [];
+        this.discussionsLoaded = false;
         this.checkpoint = null;
         this.checkpointFallback = false;
         this.checkpointFallbackReason = '';
@@ -1209,6 +1244,7 @@ export class CrViewerController {
 
         this.coverage = null;
         this.discussions = [];
+        this.discussionsLoaded = false;
         this.checkpoint = this.getLocalCheckpoint(mr.id);
         this.checkpointFallback = false;
         this.checkpointFallbackReason = '';
@@ -1919,6 +1955,7 @@ export class CrViewerController {
             this.renderHeaderCiPill();
         }
         this.renderHeaderJiraLink();
+        this.updateRequestChangesButton();
         this.syncPipelinePolling();
 
         if (
@@ -1942,6 +1979,7 @@ export class CrViewerController {
             if (token !== this.openToken) return;
             if (resp.ok && body && Array.isArray(body.discussions)) {
                 this.discussions = body.discussions;
+                this.discussionsLoaded = true;
                 this.recomputeDiscussionPlacements();
                 this.renderMrDiscussionsSection();
                 this.refreshItemHeaderBadges();
@@ -2484,6 +2522,10 @@ export class CrViewerController {
         }
         topLine.appendChild(el('h2', 'cr-title', cleanTitle));
         topLine.appendChild(el('span', 'cr-iid', `!${mr.iid}`));
+        const stateSlot = el('span', 'cr-mr-state-slot');
+        stateSlot.id = 'cr-mr-state-slot';
+        stateSlot.hidden = true;
+        topLine.appendChild(stateSlot);
         if (mr.web_url) {
             const ext = el('a', 'btn btn-ghost btn-xs cr-gitlab-link', 'GitLab ↗');
             ext.href = mr.web_url;
@@ -2730,7 +2772,56 @@ export class CrViewerController {
         this.renderHeaderCiPill();
         this.renderHeaderJiraLink();
         this.renderTargetBranchPill();
+        this.updateRequestChangesButton();
         this.updateTimerDisplay();
+    }
+
+    updateRequestChangesButton() {
+        const reqBtn = this.root.querySelector('#btn-cr-request-changes');
+        const approveBtn = this.root.querySelector('#btn-cr-approve');
+        const stateSlot = this.root.querySelector('#cr-mr-state-slot');
+        const mrState = typeof this.mr?.state === 'string' ? this.mr.state.toLowerCase().trim() : 'opened';
+        const isMerged = mrState === 'merged';
+        const isClosed = mrState === 'closed';
+        const isFinalized = isMerged || isClosed;
+
+        if (stateSlot) {
+            stateSlot.textContent = '';
+            if (isFinalized) {
+                stateSlot.hidden = false;
+                const pill = el('span', `cr-state-pill ${isMerged ? 'is-merged' : 'is-closed'}`, isMerged ? 'Merged' : 'Closed');
+                pill.id = 'cr-mr-state-pill';
+                pill.title = isMerged
+                    ? 'This MR is already merged on GitLab.'
+                    : 'This MR is already closed on GitLab.';
+                stateSlot.appendChild(pill);
+            } else {
+                stateSlot.hidden = true;
+            }
+        }
+
+        const count = this.discussionsLoaded
+            ? countUnresolvedDiscussions(this.discussions)
+            : Math.max(0, Number(this.mr?.unresolved_discussions) || 0);
+        const formatted = formatRequestChangesButton(count);
+
+        if (reqBtn) {
+            reqBtn.textContent = formatted.label;
+            reqBtn.disabled = isFinalized;
+            reqBtn.title = isMerged
+                ? 'This MR is already merged on GitLab and cannot be marked for changes.'
+                : isClosed
+                    ? 'This MR is already closed on GitLab and cannot be marked for changes.'
+                    : formatted.title;
+        }
+        if (approveBtn) {
+            approveBtn.disabled = isFinalized;
+            approveBtn.title = isMerged
+                ? 'This MR is already merged on GitLab and cannot be approved.'
+                : isClosed
+                    ? 'This MR is already closed on GitLab and cannot be approved.'
+                    : 'Approve merge request';
+        }
     }
 
     renderBannersOnly() {
@@ -2782,6 +2873,7 @@ export class CrViewerController {
             this.fileDiffCache,
             this.diffState?.head_sha || this.mr?.head_sha || '',
         );
+        this.updateRequestChangesButton();
         return this.discussionPlacements;
     }
 

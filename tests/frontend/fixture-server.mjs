@@ -1139,11 +1139,16 @@ const server = http.createServer((req, res) => {
             const delayMs = behavior && Number(behavior.delayMs) > 0 ? Number(behavior.delayMs) : 0;
             const respond = () => {
                 if (behavior && Number(behavior.status) >= 400) {
+                    if (behavior.mr_state === 'merged' || behavior.mr_state === 'closed') {
+                        mr.state = behavior.mr_state;
+                    }
                     res.writeHead(Number(behavior.status), { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({
                         ok: false,
                         auth_error: Boolean(behavior.auth_error),
                         vpn_down: Boolean(behavior.vpn_down),
+                        error_code: behavior.error_code || null,
+                        mr_state: behavior.mr_state || null,
                         error: behavior.error || `GitLab returned HTTP ${behavior.status}`,
                     }));
                     return;

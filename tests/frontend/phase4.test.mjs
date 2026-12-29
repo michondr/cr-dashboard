@@ -61,6 +61,8 @@ import {
     collectMyDiscussions,
     collectMyDiscussionThreads,
     classifyDiscussionPlacements,
+    countUnresolvedDiscussions,
+    formatRequestChangesButton,
 } from '../../public/cr-viewer.js';
 import {
     CR_SHORTCUT_ACTIONS,
@@ -1200,4 +1202,29 @@ test('normalizeJiraBrowseBaseUrl and buildJiraIssueUrl normalize /browse/<KEY> a
     assert.equal(buildJiraIssueUrl('https://example.atlassian.net', ''), null);
     assert.equal(buildJiraIssueUrl('', 'PROJ-123'), null);
     assert.equal(buildJiraIssueUrl('javascript:alert(1)', 'PROJ-123'), null);
+});
+
+test('countUnresolvedDiscussions and formatRequestChangesButton count resolvable open threads and format suffix cleanly', () => {
+    assert.equal(countUnresolvedDiscussions([]), 0);
+    assert.equal(countUnresolvedDiscussions(null), 0);
+    assert.equal(countUnresolvedDiscussions([
+        { id: 'd1', resolvable: true, resolved: false, notes: [{ id: '1' }] },
+        { id: 'd2', resolvable: true, resolved: true, notes: [{ id: '2' }] },
+        { id: 'd3', resolvable: false, resolved: false, notes: [{ id: '3' }] },
+        { id: 'd4', resolvable: true, resolved: false, notes: [] },
+        { id: 'd5', resolved: false, notes: [{ id: '5' }] },
+    ]), 2);
+
+    assert.deepEqual(formatRequestChangesButton(0), {
+        label: 'Request changes',
+        title: 'Request changes',
+    });
+    assert.deepEqual(formatRequestChangesButton(1), {
+        label: 'Request changes (1)',
+        title: 'Request changes · 1 unresolved discussion',
+    });
+    assert.deepEqual(formatRequestChangesButton(3), {
+        label: 'Request changes (3)',
+        title: 'Request changes · 3 unresolved discussions',
+    });
 });
