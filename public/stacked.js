@@ -29,6 +29,38 @@ export function isNonDefaultTargetMr(mr) {
 }
 
 /**
+ * Extracts normalized branch-flow metadata (`source_branch -> target_branch`)
+ * for always-visible CR diff header display, including default-branch MRs.
+ */
+export function formatBranchFlowMeta(mr) {
+    if (!mr || typeof mr !== 'object') {
+        return {
+            sourceBranch: '',
+            targetBranch: 'master',
+            isNonDefaultTarget: false,
+            targetMr: null,
+        };
+    }
+    const sourceBranch = typeof mr.source_branch === 'string' ? mr.source_branch.trim() : '';
+    const defaultBranch = mr.project && typeof mr.project.default_branch === 'string' && mr.project.default_branch.trim()
+        ? mr.project.default_branch.trim()
+        : 'master';
+    const rawTarget = typeof mr.target_branch === 'string' ? mr.target_branch.trim() : '';
+    const targetBranch = rawTarget || defaultBranch;
+    const isNonDefaultTarget = isNonDefaultTargetMr(mr);
+    const targetMr = isNonDefaultTarget && mr.target_mr && typeof mr.target_mr === 'object' && mr.target_mr.id != null
+        ? mr.target_mr
+        : null;
+
+    return {
+        sourceBranch,
+        targetBranch,
+        isNonDefaultTarget,
+        targetMr,
+    };
+}
+
+/**
  * Computes the display label, tooltip, and click metadata for a stacked MR's
  * target badge. Returns `null` for MRs targeting the default branch.
  */

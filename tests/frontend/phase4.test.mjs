@@ -40,6 +40,7 @@ import {
     estimateFileBodyHeight,
     computeVirtualWindow,
     pickNextFetchBatch,
+    collectAutoSeenItems,
 } from '../../public/diff-virtualizer.js';
 import {
     detectLanguage,
@@ -73,6 +74,7 @@ import {
 import {
     isNonDefaultTargetMr,
     formatTargetBadgeInfo,
+    formatBranchFlowMeta,
 } from '../../public/stacked.js';
 import {
     formatReturnedPill,
@@ -718,11 +720,28 @@ test('buildFileDisplaySegments produces top/between/bottom expand actions, align
 });
 
 test('shortcuts module normalizes, persists, matches, detects conflicts, and computes smooth rAF scroll steps', () => {
-    assert.equal(CR_SHORTCUT_ACTIONS.length, 14);
+    assert.equal(CR_SHORTCUT_ACTIONS.length, 15);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.nextCommit, [']']);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.prevCommit, ['[']);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.jumpToCheckpoint, ["'"]);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.copyBranchName, ['b']);
+    assert.deepEqual(DEFAULT_CR_SHORTCUTS.backToBoard, ['Escape']);
     assert.deepEqual(DEFAULT_CR_SHORTCUTS.scrollDown, ['j', 'ArrowDown']);
+
+    // Verify zero conflicts across ALL default shortcuts
+    for (const action of CR_SHORTCUT_ACTIONS) {
+        for (const combo of action.defaults) {
+            assert.deepEqual(findShortcutConflicts(DEFAULT_CR_SHORTCUTS, action.id, combo), []);
+        }
+    }
+
+    // Legacy localStorage migration: old saved `backToBoard: ['Escape', 'b']` without `copyBranchName`
+    // strips `b` from `backToBoard` cleanly so `copyBranchName` gets conflict-free `b`
+    const legacyStore = memoryStorage();
+    legacyStore.setItem('cr-dashboard-shortcuts-v1', JSON.stringify({ backToBoard: ['Escape', 'b'] }));
+    const migrated = loadShortcuts(legacyStore);
+    assert.deepEqual(migrated.copyBranchName, ['b']);
+    assert.deepEqual(migrated.backToBoard, ['Escape']);
 
     assert.equal(normalizeKeyCombo('ctrl+D'), 'Ctrl+d');
     assert.equal(normalizeKeyCombo('shift+N'), 'Shift+n');
@@ -921,4 +940,95 @@ test('formatReturnedPill, scroll anchor compensation, and keyed Kanban reconcili
     assert.equal(parent.children[0], cardA);
     assert.equal(parent.children[1], cardBUpdated);
     assert.equal(cardBUpdated.style.getPropertyValue('--refresh-progress'), '0.75');
+});
+
+test('formatBranchFlowMeta and collectAutoSeenItems handle branch flow and bottom-of-diff trailing auto-seen', () => {
+    const defMeta = formatBranchFlowMeta({
+        source_branch: 'feat/login',
+        target_branch: 'master',
+        is_non_default_target: false,
+    });
+    assert.deepEqual(defMeta, {
+        sourceBranch: 'feat/login',
+        targetBranch: 'master',
+        isNonDefaultTarget: false,
+        targetMr: null,
+    });
+
+    const stackedMeta = formatBranchFlowMeta({
+        source_branch: 'feat/child',
+        target_branch: 'feat/parent',
+        is_non_default_target: true,
+        target_mr: { id: 10, iid: 100, title: 'Parent' },
+    });
+    assert.equal(stackedMeta.sourceBranch, 'feat/child');
+    assert.equal(stackedMeta.targetBranch, 'feat/parent');
+    assert.equal(stackedMeta.isNonDefaultTarget, true);
+    assert.equal(stackedMeta.targetMr.iid, 100);
+
+    // Multi-file scrollable diff: reaching bottom marks trailing hydrated visible files,
+    // skips manually unchecked files, and waits if any trailing file is unhydrated!
+    const items = [
+        { key: 'c1::a.php', path: 'a.php', blobSha: 'b1', top: 0, height: 400, stickyOffset: 50, isHydrated: true },
+        { key: 'c1::b.php', path: 'b.php', blobSha: 'b2', top: 420, height: 400, stickyOffset: 50, isHydrated: true },
+        { key: 'c1::c.php', path: 'c.php', blobSha: 'b3', top: 840, height: 300, stickyOffset: 50, isHydrated: true },
+        { key: 'c1::d.php', path: 'd.php', blobSha: 'b4', top: 1160, height: 240, stickyOffset: 50, isHydrated: true },
+    ];
+    const allCached = new Set(items.map((it) => it.key));
+
+    // Not at bottom yet -> only a.php (bottom=400 <= 500+58) marked
+    const mid = collectAutoSeenItems({
+        items,
+        scrollTop: 500,
+        prevScrollTop: 350,
+        clientHeight: 600,
+        scrollHeight: 1520,
+        seenFiles: {},
+        manuallyUnchecked: new Set(),
+        cachedKeys: allCached,
+    });
+    assert.equal(mid.atBottom, false);
+    assert.deepEqual(mid.toMark.map((m) => m.path), ['a.php']);
+
+    // Scroll to bottom -> c.php & d.php visible at bottom are marked; manually unchecked d.php skipped!
+    const bottom = collectAutoSeenItems({
+        items,
+        scrollTop: 910,
+        prevScrollTop: 800,
+        clientHeight: 600,
+        scrollHeight: 1520,
+        seenFiles: { 'a.php': 'b1', 'b.php': 'b2' },
+        manuallyUnchecked: new Set(['d.php']),
+        cachedKeys: allCached,
+    });
+    assert.equal(bottom.atBottom, true);
+    assert.deepEqual(bottom.toMark.map((m) => m.path), ['c.php']);
+
+    // Unhydrated trailing skeleton -> does NOT prematurely mark trailing files
+    const unhydratedBottom = collectAutoSeenItems({
+        items: items.map((it) => (it.path === 'd.php' ? { ...it, isHydrated: false } : it)),
+        scrollTop: 910,
+        prevScrollTop: 800,
+        clientHeight: 600,
+        scrollHeight: 1520,
+        seenFiles: { 'a.php': 'b1', 'b.php': 'b2' },
+        manuallyUnchecked: new Set(),
+        cachedKeys: allCached,
+    });
+    assert.equal(unhydratedBottom.atBottom, true);
+    assert.deepEqual(unhydratedBottom.toMark, []);
+
+    // Non-scrollable 1-file MR -> never auto-marks on 0px scroll
+    const shortMr = collectAutoSeenItems({
+        items: [items[0]],
+        scrollTop: 0,
+        prevScrollTop: 0,
+        clientHeight: 600,
+        scrollHeight: 500,
+        seenFiles: {},
+        manuallyUnchecked: new Set(),
+        cachedKeys: allCached,
+    });
+    assert.equal(shortMr.atBottom, false);
+    assert.deepEqual(shortMr.toMark, []);
 });

@@ -16,7 +16,8 @@ export const CR_SHORTCUT_ACTIONS = [
     { id: 'toggleDiffLayout', label: 'Toggle Unified / Side-by-side', defaults: ['s'] },
     { id: 'toggleDiffMode', label: 'Toggle Commit-by-commit / Squashed', defaults: ['c'] },
     { id: 'toggleSeenCurrent', label: 'Toggle Seen on current file', defaults: ['v'] },
-    { id: 'backToBoard', label: 'Back to board / close help', defaults: ['Escape', 'b'] },
+    { id: 'copyBranchName', label: 'Copy source branch name', defaults: ['b'] },
+    { id: 'backToBoard', label: 'Back to board / close help', defaults: ['Escape'] },
     { id: 'showHelp', label: 'Toggle shortcuts help', defaults: ['?'] },
 ];
 
@@ -116,10 +117,22 @@ export function loadShortcuts(storage = getLocalStorage()) {
         if (!raw) return base;
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object') return base;
+        const hadSavedCopyBranch = Array.isArray(parsed.copyBranchName);
         for (const action of CR_SHORTCUT_ACTIONS) {
             if (Array.isArray(parsed[action.id])) {
                 base[action.id] = [...new Set(parsed[action.id].map(normalizeKeyCombo).filter(Boolean))];
             }
+        }
+        // Seamless migration for users who saved shortcuts before `copyBranchName`
+        // claimed default `b`: strip legacy `b` from untouched `backToBoard` default.
+        if (
+            !hadSavedCopyBranch
+            && Array.isArray(base.backToBoard)
+            && base.backToBoard.length === 2
+            && base.backToBoard.includes('Escape')
+            && base.backToBoard.includes('b')
+        ) {
+            base.backToBoard = ['Escape'];
         }
     } catch {
         // Ignore storage errors

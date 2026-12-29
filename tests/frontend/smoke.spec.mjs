@@ -2935,7 +2935,7 @@ test('CR Viewer supports Prev/Next commit jump controls & shortcuts, customizabl
     await page.locator('#btn-cr-back').click();
     await page.locator('#btn-settings').click();
     await page.locator('#settings-nav [data-stab="shortcuts"]').click();
-    await expect(page.locator('#settings-shortcut-list .shortcut-row')).toHaveCount(14);
+    await expect(page.locator('#settings-shortcut-list .shortcut-row')).toHaveCount(15);
 
     await page.locator('[data-record-action="nextCommit"]').click();
     await expect(page.locator('.shortcut-row[data-shortcut-action="nextCommit"] .shortcut-recording-pill')).toBeVisible();
@@ -3717,6 +3717,207 @@ test('Live SSE sync card refreshes preserve scroll position in Kanban columns, T
 
     const afterTableScroll = await page.evaluate(() => document.getElementById('table-scroll-wrap').scrollTop);
     expect(Math.abs(afterTableScroll - initialTableScroll)).toBeLessThanOrEqual(25);
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('CR Diff View shows source -> target branch for default and stacked MRs, copies branch on click & customizable shortcut (b), and auto-marks trailing files Seen at bottom', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+
+    // Seed a default-target multi-file MR (9970) and a stacked-target MR (9971 targeting 9970)
+    await request.post('/__test/mr', {
+        data: {
+            id: 9970,
+            iid: 970,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-970',
+            title: 'REC-970 - Branch display and end-of-diff auto-seen verification',
+            description: 'Verifies source -> target branch chip, copy shortcut, and trailing auto-seen.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T12:00:00+00:00',
+            updated_at: '2026-11-24T12:05:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/970',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 120,
+            deletions: 30,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feature/rec-970-copy-branch',
+            head_sha: 'c9970head001',
+            __largeFileCount: 6,
+        },
+    });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9971,
+            iid: 971,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-971',
+            title: 'REC-971 - Stacked child showing source -> feature target + clickable target MR',
+            description: 'Stacked child MR',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T12:10:00+00:00',
+            updated_at: '2026-11-24T12:15:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/971',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 1,
+            commit_diff_urls: [],
+            additions: 15,
+            deletions: 3,
+            commits_behind_target: 0,
+            target_branch: 'feature/rec-970-copy-branch',
+            source_branch: 'feature/rec-971-stacked-child',
+            head_sha: 'c9971head002',
+        },
+    });
+
+    await page.addInitScript(() => {
+        window.__copiedTexts = [];
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: async (text) => {
+                    window.__copiedTexts.push(text);
+                },
+            },
+        });
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/');
+    await page.waitForSelector('.mr-row[data-mr-id="9970"]');
+
+    // 1. Open default-target MR 9970 -> ALWAYS shows `feature/rec-970-copy-branch → master`!
+    await page.locator('.mr-row[data-mr-id="9970"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    const copyBtn = page.locator('#btn-cr-copy-branch');
+    await expect(copyBtn).toBeVisible();
+    await expect(copyBtn.locator('.cr-branch-name')).toHaveText('feature/rec-970-copy-branch');
+    await expect(copyBtn).toHaveAttribute('title', /Shortcut: b/);
+    await expect(page.locator('#cr-target-branch-name')).toHaveText('master');
+    await expect(page.locator('#cr-target-branch-slot')).toBeHidden();
+
+    // Click branch chip -> copies source_branch & flashes `✓ Copied`
+    await copyBtn.click();
+    await expect(copyBtn).toHaveClass(/is-copied/);
+    await expect(copyBtn.locator('.cr-branch-name')).toHaveText('✓ Copied');
+    expect(await page.evaluate(() => window.__copiedTexts.at(-1))).toBe('feature/rec-970-copy-branch');
+
+    // Wait for flash reset or press `b` shortcut -> copies source_branch without closing CR Viewer!
+    await page.evaluate(() => { window.__copiedTexts = []; });
+    await page.keyboard.press('b');
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    expect(await page.evaluate(() => window.__copiedTexts)).toEqual(['feature/rec-970-copy-branch']);
+
+    // Verify `?` help overlay lists `Copy source branch name` with `b`
+    await page.keyboard.press('?');
+    await expect(page.locator('#vim-help-popover')).toBeVisible();
+    await expect(page.locator('#vim-help-popover')).toContainText('Copy source branch name');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#vim-help-popover')).toBeHidden();
+
+    // 2. End-of-diff footer exists & scrolling smoothly to the very bottom auto-marks the trailing files as Seen!
+    await expect(page.locator('#cr-diff-end-footer')).toContainText('End of diff');
+    const lastCard = page.locator('.cr-file-card').last();
+    await expect(lastCard).not.toHaveClass(/is-seen/);
+
+    // Scroll down in steps to the very bottom so all trailing files hydrate and auto-mark Seen
+    await page.evaluate(async () => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const step = Math.max(250, Math.round(scroller.clientHeight * 0.6));
+        while (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4) {
+            scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + step);
+            await new Promise((r) => setTimeout(r, 90));
+        }
+        // Final nudge right to the absolute bottom
+        scroller.scrollTop = scroller.scrollHeight;
+        await new Promise((r) => setTimeout(r, 150));
+    });
+
+    await expect(lastCard).toHaveClass(/is-seen/, { timeout: 5000 });
+    const lastPath = await lastCard.getAttribute('data-file-path');
+    expect(lastPath).toBeTruthy();
+
+    // Wait for checkpoint persistence, reload page, reopen MR 9970 -> last file STILL Seen!
+    await page.waitForTimeout(350);
+    await page.reload();
+    await page.waitForSelector('.mr-row[data-mr-id="9970"]');
+    await page.locator('.mr-row[data-mr-id="9970"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator(`.cr-file-card[data-file-path="${lastPath}"]`)).toHaveClass(/is-seen/, { timeout: 5000 });
+
+    // Manually uncheck the last file -> stays unchecked even when nudging scroll at bottom!
+    const lastCardReloaded = page.locator(`.cr-file-card[data-file-path="${lastPath}"]`);
+    await lastCardReloaded.scrollIntoViewIfNeeded();
+    await lastCardReloaded.locator('.seen-checkbox-input').click();
+    await expect(lastCardReloaded).not.toHaveClass(/is-seen/);
+    await page.evaluate(async () => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 40);
+        await new Promise((r) => setTimeout(r, 60));
+        scroller.scrollTop = scroller.scrollHeight;
+        await new Promise((r) => setTimeout(r, 120));
+    });
+    await expect(lastCardReloaded).not.toHaveClass(/is-seen/);
+
+    await page.locator('#btn-cr-back').click();
+
+    // 3. Rebind `copyBranchName` in Settings -> Keyboard Shortcuts to `y`, persist across reload, and verify `y` works!
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="shortcuts"]').click();
+    const copyRow = page.locator('.shortcut-row[data-shortcut-action="copyBranchName"]');
+    await expect(copyRow).toBeVisible();
+    await page.locator('[data-record-action="copyBranchName"]').click();
+    await page.keyboard.press('y');
+    await expect(copyRow.locator('kbd')).toHaveText('y');
+    await page.locator('#btn-settings-done').click();
+
+    await page.reload();
+    await page.waitForSelector('.mr-row[data-mr-id="9971"]');
+
+    // 4. Open stacked child MR 9971 -> shows `feature/rec-971-stacked-child → feature/rec-970-copy-branch` + clickable `↳ Targets !970` + rebound `y` shortcut!
+    await page.locator('.mr-row[data-mr-id="9971"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#btn-cr-copy-branch .cr-branch-name')).toHaveText('feature/rec-971-stacked-child');
+    await expect(page.locator('#btn-cr-copy-branch')).toHaveAttribute('title', /Shortcut: y/);
+    await expect(page.locator('#cr-target-branch-name')).toHaveText('feature/rec-970-copy-branch');
+    await expect(page.locator('#cr-target-branch-slot button.target-mr-pill')).toContainText('↳ Targets !970');
+
+    await page.evaluate(() => { window.__copiedTexts = []; });
+    await page.keyboard.press('b'); // old binding no longer copies
+    expect(await page.evaluate(() => window.__copiedTexts)).toEqual([]);
+    await page.keyboard.press('y'); // new rebound binding copies!
+    expect(await page.evaluate(() => window.__copiedTexts)).toEqual(['feature/rec-971-stacked-child']);
+
+    await page.locator('#btn-cr-back').click();
+
+    // Reset shortcuts back to defaults cleanly
+    await page.locator('#btn-settings').click();
+    await page.locator('#settings-nav [data-stab="shortcuts"]').click();
+    await page.locator('#btn-shortcuts-reset').click();
+    await expect(page.locator('.shortcut-row[data-shortcut-action="copyBranchName"] kbd')).toHaveText('b');
+    await page.locator('#btn-settings-done').click();
 
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);

@@ -13,7 +13,7 @@
 
 import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
-import { createTargetMrPill } from './stacked.js';
+import { createTargetMrPill, formatBranchFlowMeta } from './stacked.js';
 import { highlightHunkLines } from './syntax.js';
 import { renderMarkdown } from './markdown.js';
 import {
@@ -29,6 +29,7 @@ import {
     estimateFileBodyHeight,
     computeVirtualWindow,
     pickNextFetchBatch,
+    collectAutoSeenItems,
 } from './diff-virtualizer.js';
 import {
     CR_SHORTCUT_ACTIONS,
@@ -562,6 +563,7 @@ export class CrViewerController {
         this.priorityKeys = new Set();
         this.inFlightKeys = new Set();
         this.fetchLoopRunning = false;
+        this.userScrolledToBottom = false;
         this.virtualRaf = null;
         this.minimapRaf = null;
         this.commitHeaderObserver = null;
@@ -580,6 +582,9 @@ export class CrViewerController {
         this.localCheckpoints = loadLocalCheckpoints();
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
+        this.userScrolledToBottom = false;
+        clearTimeout(this.branchCopyTimer);
+        this.branchCopyTimer = null;
         this.isRestoringScroll = false;
         this.checkpointRestored = false;
         this.checkpointLoaded = false;
@@ -660,8 +665,11 @@ export class CrViewerController {
     refreshShortcuts() {
         this.shortcuts = loadShortcuts();
         this.stopKeyScrollLoop();
-        if (this.mr && this.showVimHelp) {
-            this.renderVimHelpOverlay();
+        if (this.mr) {
+            this.renderBranchFlow();
+            if (this.showVimHelp) {
+                this.renderVimHelpOverlay();
+            }
         }
     }
 
@@ -690,6 +698,9 @@ export class CrViewerController {
         this.localCheckpoints = loadLocalCheckpoints();
         this.manuallyUnchecked = new Set();
         this.lastScrollTop = 0;
+        this.userScrolledToBottom = false;
+        clearTimeout(this.branchCopyTimer);
+        this.branchCopyTimer = null;
         this.checkpointRestored = false;
         this.checkpointLoaded = false;
         this.initialLoadsSettled = false;
@@ -758,6 +769,7 @@ export class CrViewerController {
         this.priorityKeys = new Set();
         this.inFlightKeys = new Set();
         this.fetchLoopRunning = false;
+        this.userScrolledToBottom = false;
         this.diffState = {
             head_sha: mr?.head_sha || '',
             base_sha: null,
@@ -775,6 +787,9 @@ export class CrViewerController {
         this.stopKeyScrollLoop();
         clearTimeout(this.scrollSaveTimer);
         clearTimeout(this.restoreScrollUnlockTimer);
+        clearTimeout(this.branchCopyTimer);
+        this.branchCopyTimer = null;
+        this.userScrolledToBottom = false;
         this.pendingRestoreAnchor = null;
         this.savedCheckpointTarget = null;
         this.preserveCheckpointOnJump = false;
@@ -981,30 +996,118 @@ export class CrViewerController {
         if (manifest.target_mr !== undefined) {
             this.mr = { ...this.mr, target_mr: manifest.target_mr };
         }
+        this.renderBranchFlow();
+    }
+
+    renderBranchFlow() {
         this.renderTargetBranchPill();
     }
 
-    renderTargetBranchPill() {
-        const slot = this.root.querySelector('#cr-target-branch-slot');
-        if (!slot || !this.mr) return;
-        slot.textContent = '';
-        const pill = createTargetMrPill(this.mr, {
-            compact: false,
-            enableHoverHighlight: false,
-            onOpenTargetMr: (targetMr) => {
-                if (this.deps.onOpenTargetMr) {
-                    this.deps.onOpenTargetMr(targetMr);
-                } else if (targetMr.web_url) {
-                    window.open(targetMr.web_url, '_blank', 'noopener,noreferrer');
-                }
-            },
-        });
-        if (pill) {
-            slot.hidden = false;
-            slot.append(el('span', 'sep-dot', '·'), pill);
-        } else {
-            slot.hidden = true;
+    formatShortcutLabelForAction(actionId) {
+        const list = this.shortcuts && Array.isArray(this.shortcuts[actionId]) ? this.shortcuts[actionId] : [];
+        return list.map(formatKeyCombo).filter(Boolean).join(' / ');
+    }
+
+    async copySourceBranchName() {
+        const branch = String(this.mr?.source_branch || this.manifest?.source_branch || '').trim();
+        if (!branch) {
+            this.deps.onToast?.('Source branch name is not available yet.', 'info');
+            return false;
         }
+        const ok = await copyTextToClipboard(branch);
+        if (!ok) {
+            this.deps.onToast?.('Could not copy branch name to clipboard.', 'warn');
+            return false;
+        }
+        const btn = this.root.querySelector('#btn-cr-copy-branch');
+        if (btn) {
+            clearTimeout(this.branchCopyTimer);
+            const nameEl = btn.querySelector('.cr-branch-name');
+            btn.classList.add('is-copied');
+            if (nameEl) {
+                nameEl.textContent = '✓ Copied';
+            }
+            this.branchCopyTimer = setTimeout(() => {
+                btn.classList.remove('is-copied');
+                const currentBranch = String(this.mr?.source_branch || this.manifest?.source_branch || '').trim();
+                if (nameEl && currentBranch) {
+                    nameEl.textContent = currentBranch;
+                }
+            }, 1500);
+        }
+        this.deps.onToast?.(`Copied branch: ${branch}`, 'ok');
+        return true;
+    }
+
+    renderTargetBranchPill() {
+        const flowSlot = this.root.querySelector('#cr-branch-flow');
+        const slot = this.root.querySelector('#cr-target-branch-slot');
+        if (!this.mr) return;
+
+        const info = formatBranchFlowMeta(this.mr);
+
+        if (flowSlot) {
+            flowSlot.textContent = '';
+            const hasBranches = Boolean(info.sourceBranch || info.targetBranch);
+            flowSlot.hidden = !hasBranches;
+            if (hasBranches) {
+                flowSlot.appendChild(el('span', 'sep-dot', '·'));
+                if (info.sourceBranch) {
+                    const shortcutHint = this.formatShortcutLabelForAction('copyBranchName');
+                    const copyBtn = el('button', 'cr-branch-copy-btn');
+                    copyBtn.type = 'button';
+                    copyBtn.id = 'btn-cr-copy-branch';
+                    copyBtn.dataset.sourceBranch = info.sourceBranch;
+                    copyBtn.title = shortcutHint
+                        ? `Click to copy branch name (${info.sourceBranch}) · Shortcut: ${shortcutHint}`
+                        : `Click to copy branch name (${info.sourceBranch})`;
+                    copyBtn.setAttribute('aria-label', `Copy source branch ${info.sourceBranch}`);
+                    copyBtn.innerHTML = `<svg class="cr-branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.8"/><circle cx="11.5" cy="5.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M4.5 5.3v5.4M11.5 7.3c0 2.6-2 3.4-7 3.4"/></svg>`;
+                    const nameSpan = el('span', 'cr-branch-name', info.sourceBranch);
+                    copyBtn.appendChild(nameSpan);
+                    copyBtn.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        this.copySourceBranchName();
+                    });
+                    flowSlot.appendChild(copyBtn);
+                    flowSlot.appendChild(el('span', 'cr-branch-arrow', '→'));
+                }
+                const targetChip = el(
+                    'span',
+                    `cr-target-branch-chip${info.isNonDefaultTarget ? ' is-non-default' : ''}`,
+                    info.targetBranch,
+                );
+                targetChip.id = 'cr-target-branch-name';
+                targetChip.dataset.targetBranch = info.targetBranch;
+                targetChip.title = info.isNonDefaultTarget
+                    ? `Target branch (non-default): ${info.targetBranch}`
+                    : `Target branch: ${info.targetBranch}`;
+                flowSlot.appendChild(targetChip);
+            }
+        }
+
+        if (!slot) return;
+        slot.textContent = '';
+        if (info.isNonDefaultTarget && info.targetMr) {
+            const pill = createTargetMrPill(this.mr, {
+                compact: false,
+                enableHoverHighlight: false,
+                onOpenTargetMr: (targetMr) => {
+                    if (this.deps.onOpenTargetMr) {
+                        this.deps.onOpenTargetMr(targetMr);
+                    } else if (targetMr.web_url) {
+                        window.open(targetMr.web_url, '_blank', 'noopener,noreferrer');
+                    }
+                },
+            });
+            if (pill) {
+                slot.hidden = false;
+                slot.append(el('span', 'sep-dot', '·'), pill);
+                return;
+            }
+        }
+        slot.hidden = true;
     }
 
     async pumpFetchQueue(token) {
@@ -1402,6 +1505,7 @@ export class CrViewerController {
         this.isRestoringScroll = true;
         clearTimeout(this.scrollSaveTimer);
         clearTimeout(this.restoreScrollUnlockTimer);
+        this.userScrolledToBottom = false;
         scroller.scrollTop = Math.max(0, Math.round(targetScroll));
         this.lastScrollTop = scroller.scrollTop;
         this.updateActiveFileFromScroll();
@@ -1731,10 +1835,13 @@ export class CrViewerController {
         if (headerCiPill) {
             subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
         }
+        const branchFlow = el('span', 'cr-branch-flow');
+        branchFlow.id = 'cr-branch-flow';
+        branchFlow.hidden = true;
         const targetSlot = el('span', 'cr-target-branch-slot');
         targetSlot.id = 'cr-target-branch-slot';
         targetSlot.hidden = true;
-        subLine.append(targetSlot);
+        subLine.append(branchFlow, targetSlot);
         subLine.append(el('span', 'sep-dot', '·'), cpPill);
         meta.append(topLine, subLine);
         left.append(backBtn, meta);
@@ -2215,7 +2322,18 @@ export class CrViewerController {
         if (this.diffMode === 'commits') {
             const commits = this.manifest.commits || [];
             if (commits.length === 0) {
-                scroller.appendChild(frag);
+                if (this.virtualItems.length > 0) {
+            const endFooter = el('div', 'cr-diff-end-footer');
+            endFooter.id = 'cr-diff-end-footer';
+            endFooter.append(
+                el('span', 'cr-diff-end-line'),
+                el('span', 'cr-diff-end-label', 'End of diff'),
+                el('span', 'cr-diff-end-line'),
+            );
+            frag.appendChild(endFooter);
+        }
+
+        scroller.appendChild(frag);
                 scroller.appendChild(el('div', 'cr-empty-state', 'No commit diffs found for this merge request.'));
                 return;
             }
@@ -2393,6 +2511,17 @@ export class CrViewerController {
                 section.appendChild(this.createVirtualFileShell('squashed', fileMeta, ordered.secondIsTest));
             }
             frag.appendChild(section);
+        }
+
+        if (this.virtualItems.length > 0) {
+            const endFooter = el('div', 'cr-diff-end-footer');
+            endFooter.id = 'cr-diff-end-footer';
+            endFooter.append(
+                el('span', 'cr-diff-end-line'),
+                el('span', 'cr-diff-end-label', 'End of diff'),
+                el('span', 'cr-diff-end-line'),
+            );
+            frag.appendChild(endFooter);
         }
 
         scroller.appendChild(frag);
@@ -2580,6 +2709,7 @@ export class CrViewerController {
 
         // 2. Hydrate files entering the active window (or enqueue priority fetch if unloaded)
         let addedPriority = false;
+        let mountedAny = false;
         for (const item of this.virtualItems) {
             if (!activeSet.has(item.key)) continue;
             if (item.collapsed) {
@@ -2594,6 +2724,7 @@ export class CrViewerController {
             if (this.fileDiffCache.has(item.key)) {
                 if (!item.mounted) {
                     this.mountFileBody(item, scroller);
+                    mountedAny = true;
                 }
             } else {
                 this.priorityKeys.add(item.key);
@@ -2606,6 +2737,9 @@ export class CrViewerController {
 
         if (addedPriority && this.diffState && !this.diffState.complete) {
             this.pumpFetchQueue(this.diffToken);
+        }
+        if (mountedAny && this.userScrolledToBottom) {
+            this.checkAutoSeenOnScroll(scroller, { includeBottomTrailing: true });
         }
         this.syncMinimapViewport();
     }
@@ -3537,7 +3671,7 @@ export class CrViewerController {
 
     // --- Auto-Saving "Seen" Flags & Scroll-Through Auto-Mark ---
 
-    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = false, blobSha = '' } = {}) {
+    toggleFileSeen(filePath, checked, { manual = true, collapseOnSeen = false, blobSha = '', deferPersist = false } = {}) {
         if (!this.mr || !this.checkpoint) return;
         if (manual) {
             if (checked) this.manuallyUnchecked.delete(filePath);
@@ -3579,35 +3713,61 @@ export class CrViewerController {
         if (collapseOnSeen || !checked) {
             this.updateVirtualWindow();
         }
-        this.scheduleMinimapDraw();
-        this.persistCheckpointImmediate({ flashSaved: true });
+        if (!deferPersist) {
+            this.scheduleMinimapDraw();
+            this.persistCheckpointImmediate({ flashSaved: true });
+        }
     }
 
-    checkAutoSeenOnScroll(scroller) {
-        if (!this.mr || !this.checkpoint || this.isRestoringScroll) return;
+    checkAutoSeenOnScroll(scroller, { includeBottomTrailing = false } = {}) {
+        if (!this.mr || !this.checkpoint || !this.manifest || this.isRestoringScroll) return;
         const prevTop = this.lastScrollTop;
         const curTop = scroller.scrollTop;
         const delta = curTop - prevTop;
-        this.lastScrollTop = curTop;
-        const viewH = Math.max(300, scroller.clientHeight || 800);
-        // Ignore upward scroll and large teleport jumps (e.g., minimap/scrollbar jumps)
-        if (delta <= 0 || delta > viewH * 2.5) return;
-
-        const seenFiles = this.checkpoint.seen_files || {};
-        for (const item of this.virtualItems) {
-            if (seenFiles[item.path] || this.manuallyUnchecked.has(item.path)) continue;
-            if (!this.fileDiffCache.has(item.key)) continue;
-            const bottom = item.cardEl.offsetTop + item.cardEl.offsetHeight;
-            const stickyOffset = this.getStickyOffsetForCard(item.cardEl);
-            const seenThreshold = Math.max(48, stickyOffset + 8);
-            if (item.cardEl.offsetHeight > 20 && bottom <= curTop + seenThreshold) {
-                this.toggleFileSeen(item.path, true, {
-                    manual: false,
-                    collapseOnSeen: false,
-                    blobSha: item.blobSha,
-                });
-            }
+        if (!includeBottomTrailing) {
+            this.lastScrollTop = curTop;
         }
+
+        const items = this.virtualItems.map((item) => ({
+            key: item.key,
+            path: item.path,
+            blobSha: item.blobSha,
+            top: item.cardEl.offsetTop,
+            height: item.cardEl.offsetHeight,
+            stickyOffset: this.getStickyOffsetForCard(item.cardEl),
+            isHydrated: !item.loadingSkeleton && (item.mounted || item.measuredHeight !== null),
+        }));
+
+        const { toMark, atBottom } = collectAutoSeenItems({
+            items,
+            scrollTop: curTop,
+            prevScrollTop: includeBottomTrailing ? curTop : prevTop,
+            clientHeight: scroller.clientHeight || 800,
+            scrollHeight: scroller.scrollHeight || 0,
+            seenFiles: this.checkpoint.seen_files || {},
+            manuallyUnchecked: this.manuallyUnchecked,
+            cachedKeys: this.fileDiffCache,
+            bottomThresholdPx: 32,
+            includeBottomTrailing,
+        });
+
+        if (atBottom && delta > 0) {
+            this.userScrolledToBottom = true;
+        } else if (!atBottom) {
+            this.userScrolledToBottom = false;
+        }
+
+        if (toMark.length === 0) return;
+        for (const entry of toMark) {
+            this.toggleFileSeen(entry.path, true, {
+                manual: false,
+                collapseOnSeen: false,
+                blobSha: entry.blobSha,
+                deferPersist: true,
+            });
+        }
+        this.scheduleMinimapDraw();
+        this.persistCheckpointImmediate({ flashSaved: true });
     }
 
     // --- Manifest-Driven Sublime Minimap (Zero Layout Thrash) ---
@@ -4203,6 +4363,11 @@ export class CrViewerController {
             e.preventDefault();
             const nextMode = this.diffMode === 'commits' ? 'squashed' : 'commits';
             this.root.querySelector(`#cr-diff-mode-switch [data-mode="${nextMode}"]`)?.click();
+            return;
+        }
+        if (action === 'copyBranchName') {
+            e.preventDefault();
+            this.copySourceBranchName();
             return;
         }
         if (action === 'toggleSeenCurrent') {
