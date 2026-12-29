@@ -162,3 +162,43 @@ test('supports multi-backtick inline code spans and optional Darcula syntax high
     assert.equal(preview, 'Remove .post from route docs return $a;');
     assert.ok(!preview.includes('`'));
 });
+
+test('renders safe <details>/<summary> blocks, rewrites /uploads/ images & links via authenticated proxy, and blocks XSS', () => {
+    const md = [
+        'Intro text before screenshots.',
+        '<details><summary>Screenshots</summary>',
+        '',
+        '![Cards closed](/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/cards-closed-1440.jpg)',
+        '<img src="/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/modal.png" alt="Modal" width="420" onerror="alert(1)">',
+        'Download [attachment](/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/report.txt)',
+        '</details>',
+        '',
+        '<details open>',
+        '<summary>Open **notes**</summary>',
+        '- item 1',
+        '</details>',
+        '',
+        '<details onclick="alert(1)"><summary>Bad</summary>xss</details>',
+        '<img src="javascript:alert(1)" alt="bad">',
+        '<img src=x onerror=alert(1)>',
+    ].join('\n');
+
+    const html = renderMarkdown(md, { externalLinks: true, renderImages: true, projectId: 42 });
+
+    // Valid <details>/<summary> rendered with nested Markdown & images
+    assert.ok(html.includes('<details class="cr-md-details"><summary class="cr-md-summary">Screenshots</summary>'));
+    assert.ok(html.includes('src="/api/projects/42/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/cards-closed-1440.jpg"'));
+    assert.ok(html.includes('alt="Cards closed"'));
+    assert.ok(html.includes('src="/api/projects/42/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/modal.png"'));
+    assert.ok(html.includes('width="420"'));
+    assert.ok(html.includes('href="/api/projects/42/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/report.txt" target="_blank" rel="noopener noreferrer">attachment</a>'));
+    assert.ok(html.includes('<details class="cr-md-details" open><summary class="cr-md-summary">Open <strong>notes</strong></summary>'));
+    assert.ok(html.includes('<ul><li>item 1</li></ul>'));
+
+    // XSS attempts strictly escaped / stripped (never live HTML attributes or javascript: URLs)
+    assert.ok(!/<[^>]*\son(?:click|error|load)=/i.test(html));
+    assert.ok(!/<[^>]*\b(?:href|src)="javascript:/i.test(html));
+    assert.ok(html.includes('&lt;details onclick=&quot;alert(1)&quot;&gt;'));
+    assert.ok(html.includes('&lt;img src=&quot;javascript:alert(1)&quot; alt=&quot;bad&quot;&gt;'));
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+});

@@ -30,8 +30,28 @@ function unescapeHtml(text) {
 
 // Only http(s), mailto, and relative/fragment URLs may become anchors; anything
 // else (javascript:, data:, ...) is left as literal text.
-function safeHref(url) {
-    const decoded = unescapeHtml(url.trim());
+// Rewrites GitLab project upload paths (`/uploads/<secret>/<filename>`,
+// `uploads/<secret>/<filename>`, `/<group>/<proj>/-/uploads/<secret>/<filename>`)
+// to our authenticated same-origin proxy when `opts.projectId` is provided.
+function resolveMarkdownUrl(url, opts = {}) {
+    const decoded = unescapeHtml(String(url || '').trim());
+    if (!decoded) return null;
+
+    const projectId = Number(opts && opts.projectId) > 0 ? Number(opts.projectId) : 0;
+    const uploadMatch = /^(?:\/(?:[^/?#]+\/)*(?:-\/)?)?uploads\/([a-fA-F0-9]{16,64})\/([^/?#]+)$/.exec(decoded);
+    if (uploadMatch && projectId > 0) {
+        let file = uploadMatch[2];
+        try {
+            file = decodeURIComponent(file);
+        } catch {
+            // Keep raw segment if percent-encoding is malformed
+        }
+        if (file && !file.includes('..') && !/[\x00-\x1F\x7F/\\]/.test(file)) {
+            return `/api/projects/${projectId}/uploads/${uploadMatch[1]}/${encodeURIComponent(file)}`;
+        }
+        return null;
+    }
+
     if (/^(https?:|mailto:)/i.test(decoded) || decoded.startsWith('/') || decoded.startsWith('#')) {
         return decoded;
     }
@@ -39,13 +59,57 @@ function safeHref(url) {
     return null;
 }
 
+function safeHref(url, opts = {}) {
+    return resolveMarkdownUrl(url, opts);
+}
+
+// Images only allow http(s):// or authenticated same-origin `/api/projects/.../uploads/...`
+// URLs (rewritten from `/uploads/...` when projectId is set). Bare relative names like `x`
+// or dangerous schemes (`javascript:`, `data:`) are strictly rejected.
+function safeImageUrl(url, opts = {}) {
+    const resolved = resolveMarkdownUrl(url, opts);
+    if (!resolved) return null;
+    if (/^https?:\/\//i.test(resolved) || /^\/api\/projects\/\d+\/uploads\/[a-fA-F0-9]{16,64}\/[^/?#]+$/.test(resolved)) {
+        return resolved;
+    }
+    return null;
+}
+
 function anchorAttrs(href, externalLinks) {
     const escaped = escapeHtml(href);
-    if (externalLinks && /^https?:/i.test(href)) {
+    if (externalLinks && (/^https?:/i.test(href) || href.startsWith('/api/projects/'))) {
         return `href="${escaped}" target="_blank" rel="noopener noreferrer"`;
     }
 
     return `href="${escaped}"`;
+}
+
+function buildRenderedImageHtml(imgSrc, altText, { title = '', width = '', height = '', linkHref = '' } = {}) {
+    const escSrc = escapeHtml(imgSrc);
+    const escAlt = escapeHtml(altText || '');
+    const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+    const widthAttr = /^\d{1,4}$/.test(width) ? ` width="${width}"` : '';
+    const heightAttr = /^\d{1,4}$/.test(height) ? ` height="${height}"` : '';
+    const targetHref = escapeHtml(linkHref || imgSrc);
+
+    return `<a class="cr-md-img-link" href="${targetHref}" target="_blank" rel="noopener noreferrer">`
+        + `<img class="cr-md-img" src="${escSrc}" alt="${escAlt}"${titleAttr}${widthAttr}${heightAttr} loading="lazy">`
+        + `</a>`;
+}
+
+function parseSafeImgTagAttrs(escapedAttrStr) {
+    const decoded = unescapeHtml(escapedAttrStr || '');
+    const attrs = {};
+    const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let m;
+    while ((m = attrRe.exec(decoded)) !== null) {
+        const name = m[1].toLowerCase();
+        const val = m[2] ?? m[3] ?? m[4] ?? '';
+        if (name === 'src' || name === 'alt' || name === 'title' || name === 'width' || name === 'height') {
+            attrs[name] = val;
+        }
+    }
+    return attrs;
 }
 
 function resolveFenceLanguage(infoString) {
@@ -178,8 +242,9 @@ function replaceInlineCodeSpans(escaped, protect) {
 }
 
 // Inline transforms over a single (raw, unescaped) line. Order matters: code
-// spans and links are protected first so emphasis never touches them.
-function inline(raw, { externalLinks = false } = {}) {
+// spans and links/images are protected first so emphasis never touches them.
+function inline(raw, opts = {}) {
+    const { externalLinks = false, renderImages = false } = opts;
     let out = escapeHtml(raw);
     const protectedTokens = [];
     const protect = (markup) => {
@@ -190,20 +255,62 @@ function inline(raw, { externalLinks = false } = {}) {
     // Inline code first (single & multi-backtick); content is already escaped and never re-parsed.
     out = replaceInlineCodeSpans(out, protect);
 
-    // Images become links (tooltips/panels must not embed remote images), links
-    // are validated so only safe schemes survive.
-    out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-        const href = safeHref(url);
-        if (!href) {
-            return `![${alt}](${url})`;
-        }
+    if (renderImages) {
+        // Clickable linked Markdown image: [![alt](imgUrl)](linkUrl)
+        out = out.replace(/\[!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)\]\(([^)\s]+)\)/g, (full, alt, imgUrl, imgTitle, linkUrl) => {
+            const imgSrc = safeImageUrl(imgUrl, opts);
+            const linkHref = safeHref(linkUrl, opts);
+            if (!imgSrc || !linkHref) {
+                return full;
+            }
+            return protect(buildRenderedImageHtml(imgSrc, unescapeHtml(alt), {
+                title: imgTitle ? unescapeHtml(imgTitle) : '',
+                linkHref,
+            }));
+        });
 
-        return protect(`<a ${anchorAttrs(href, externalLinks)}>${escapeHtml(alt) || escapeHtml(href)}</a>`);
-    });
-    out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-        const href = safeHref(url);
+        // Standalone Markdown image: ![alt](url) or ![alt](url "title")
+        out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g, (full, alt, url, title) => {
+            const imgSrc = safeImageUrl(url, opts);
+            if (!imgSrc) {
+                const href = safeHref(url, opts);
+                if (!href) return full;
+                return protect(`<a ${anchorAttrs(href, externalLinks)}>${alt || escapeHtml(href)}</a>`);
+            }
+            return protect(buildRenderedImageHtml(imgSrc, unescapeHtml(alt), {
+                title: title ? unescapeHtml(title) : '',
+            }));
+        });
+
+        // Safe HTML <img ...> tags (whitelisted attrs only; strips event handlers & unsafe URLs)
+        out = out.replace(/&lt;img\s+((?:[^&]|&quot;|&#39;|&amp;)*?)\/?&gt;/gi, (full, attrPart) => {
+            const attrs = parseSafeImgTagAttrs(attrPart);
+            const imgSrc = safeImageUrl(attrs.src || '', opts);
+            if (!imgSrc) {
+                return full;
+            }
+            return protect(buildRenderedImageHtml(imgSrc, attrs.alt || '', {
+                title: attrs.title || '',
+                width: attrs.width || '',
+                height: attrs.height || '',
+            }));
+        });
+    } else {
+        // Compact tooltip mode: images become links (tooltips must not embed remote images).
+        out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (full, alt, url) => {
+            const href = safeHref(url, opts);
+            if (!href) {
+                return full;
+            }
+
+            return protect(`<a ${anchorAttrs(href, externalLinks)}>${alt || escapeHtml(href)}</a>`);
+        });
+    }
+
+    out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, url) => {
+        const href = safeHref(url, opts);
         if (!href) {
-            return `[${label}](${url})`;
+            return full;
         }
 
         return protect(`<a ${anchorAttrs(href, externalLinks)}>${label}</a>`);
@@ -218,7 +325,7 @@ function inline(raw, { externalLinks = false } = {}) {
                 trailing = trimmed.slice(-1) + trailing;
                 trimmed = trimmed.slice(0, -1);
             }
-            const href = safeHref(trimmed);
+            const href = safeHref(trimmed, opts);
             if (!href) {
                 return `${lead}${rawUrl}`;
             }
@@ -328,9 +435,13 @@ function parseTableHeader(headerLine, delimiterLine) {
     return { headerCells, aligns };
 }
 
+const SAFE_DETAILS_OPEN_RE = /^\s*<details(?:\s+(open)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?)?\s*>(.*)$/i;
+const SAFE_DETAILS_CLOSE_RE = /^\s*<\/details>\s*$/i;
+
 function isNonParagraphBlockStart(lines, idx) {
     const line = lines[idx];
     if (/^\s*(`{3,}|~{3,})/.test(line)) return true;
+    if (SAFE_DETAILS_OPEN_RE.test(line)) return true;
     if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) return true;
     if (/^(#{1,6})\s+/.test(line)) return true;
     if (/^>\s?/.test(line)) return true;
@@ -390,6 +501,110 @@ function renderBlocks(lines, opts) {
             } else {
                 html.push(`<pre><code>${escapeHtml(buffer.join('\n'))}</code></pre>`);
             }
+            continue;
+        }
+
+        // Safe collapsible <details> / <summary> block (strictly whitelisted: only optional `open` attr).
+        const detailsOpen = SAFE_DETAILS_OPEN_RE.exec(line);
+        if (detailsOpen) {
+            const isOpen = Boolean(detailsOpen[1]);
+            const restOfOpenLine = detailsOpen[2] || '';
+            const innerLines = [];
+
+            // Handle single-line `<details><summary>Title</summary> body </details>`
+            const sameLineCloseIdx = restOfOpenLine.search(/<\/details>\s*$/i);
+            if (sameLineCloseIdx !== -1) {
+                const inside = restOfOpenLine.slice(0, sameLineCloseIdx).trim();
+                if (inside) innerLines.push(inside);
+                i++;
+            } else {
+                if (restOfOpenLine.trim() !== '') {
+                    innerLines.push(restOfOpenLine);
+                }
+                i++;
+                let depth = 1;
+                while (i < lines.length && depth > 0) {
+                    const cur = lines[i];
+                    if (SAFE_DETAILS_OPEN_RE.test(cur) && !/<\/details>\s*$/i.test(cur)) {
+                        depth++;
+                        innerLines.push(cur);
+                        i++;
+                        continue;
+                    }
+                    if (SAFE_DETAILS_CLOSE_RE.test(cur)) {
+                        depth--;
+                        if (depth > 0) {
+                            innerLines.push(cur);
+                        }
+                        i++;
+                        continue;
+                    }
+                    // Handle inline trailing `</details>` on a content line
+                    if (depth === 1 && /<\/details>\s*$/i.test(cur)) {
+                        const beforeClose = cur.replace(/<\/details>\s*$/i, '');
+                        if (beforeClose.trim() !== '') {
+                            innerLines.push(beforeClose);
+                        }
+                        depth = 0;
+                        i++;
+                        continue;
+                    }
+                    innerLines.push(cur);
+                    i++;
+                }
+            }
+
+            // Extract optional leading `<summary>...</summary>` (single-line or multi-line)
+            let summaryText = 'Details';
+            let bodyLines = innerLines;
+            let firstNonEmpty = 0;
+            while (firstNonEmpty < innerLines.length && innerLines[firstNonEmpty].trim() === '') {
+                firstNonEmpty++;
+            }
+            if (firstNonEmpty < innerLines.length) {
+                const firstLine = innerLines[firstNonEmpty];
+                const singleSummary = /^\s*<summary>\s*([\s\S]*?)\s*<\/summary>(.*)$/i.exec(firstLine);
+                if (singleSummary) {
+                    summaryText = singleSummary[1].trim() || 'Details';
+                    const trailingAfterSummary = (singleSummary[2] || '').trim();
+                    bodyLines = [
+                        ...(trailingAfterSummary ? [trailingAfterSummary] : []),
+                        ...innerLines.slice(firstNonEmpty + 1),
+                    ];
+                } else if (/^\s*<summary>(.*)$/i.test(firstLine)) {
+                    const sumParts = [firstLine.replace(/^\s*<summary>/i, '')];
+                    let sIdx = firstNonEmpty + 1;
+                    let foundClose = false;
+                    while (sIdx < innerLines.length) {
+                        if (/<\/summary>/i.test(innerLines[sIdx])) {
+                            const split = innerLines[sIdx].split(/<\/summary>/i);
+                            sumParts.push(split[0]);
+                            const after = split.slice(1).join('</summary>').trim();
+                            summaryText = sumParts.join(' ').trim() || 'Details';
+                            bodyLines = [
+                                ...(after ? [after] : []),
+                                ...innerLines.slice(sIdx + 1),
+                            ];
+                            foundClose = true;
+                            break;
+                        }
+                        sumParts.push(innerLines[sIdx]);
+                        sIdx++;
+                    }
+                    if (!foundClose) {
+                        bodyLines = innerLines.slice(firstNonEmpty);
+                    }
+                }
+            }
+
+            const summaryHtml = inline(summaryText, { ...opts, renderImages: false });
+            const bodyHtml = renderBlocks(bodyLines, opts);
+            html.push(
+                `<details class="cr-md-details"${isOpen ? ' open' : ''}>`
+                + `<summary class="cr-md-summary">${summaryHtml}</summary>`
+                + `<div class="cr-md-details-body">${bodyHtml}</div>`
+                + `</details>`,
+            );
             continue;
         }
 

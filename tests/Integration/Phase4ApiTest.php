@@ -13,6 +13,7 @@ use App\Controller\CoverageController;
 use App\Controller\DiffController;
 use App\Controller\DiscussionController;
 use App\Controller\PipelineStatusController;
+use App\Controller\ProjectUploadController;
 use App\Controller\TogglController;
 use App\Metrics\JiraTicket;
 use App\Metrics\LeaderboardCalculator;
@@ -2011,6 +2012,131 @@ final class Phase4ApiTest extends TestCase
         /** @var array{jira_url: string} $meta */
         $meta = $data['meta'];
         self::assertSame('https://example.atlassian.net/browse/', $meta['jira_url']);
+    }
+
+    public function testProjectUploadControllerProxiesRasterImagesSandboxesSvgAndValidatesInputs(): void
+    {
+        $this->seedMr(885, 10, 885, 'sha885');
+
+        $validPng = "\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR";
+        $validJpg = "\xFF\xD8\xFF\xE0\x00\x10JFIF";
+        $svgPayload = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+
+        $client = new class ($validPng, $validJpg, $svgPayload) implements GitLabClientInterface {
+            public string $lastPath = '';
+            public int $nextStatus = 200;
+            public string $nextBody = '';
+
+            public function __construct(
+                public readonly string $png,
+                public readonly string $jpg,
+                public readonly string $svg,
+            ) {
+                $this->nextBody = $png;
+            }
+
+            public function groupProjects(string $groupPath): array
+            {
+                return [];
+            }
+
+            public function groupMergeRequests(string $groupPath, array $query): array
+            {
+                return [];
+            }
+
+            public function mergeRequest(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function approvals(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function discussions(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function pipelines(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function jobs(int $projectId, int $pipelineId): array
+            {
+                return [];
+            }
+
+            public function commits(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function commitStats(int $projectId, string $sha): array
+            {
+                return [];
+            }
+
+            public function authorMergeRequestCount(int $authorId): int
+            {
+                return 0;
+            }
+
+            public function rawGet(string $path, array $query = []): array
+            {
+                $this->lastPath = $path;
+
+                return ['status' => $this->nextStatus, 'body' => $this->nextBody, 'seconds' => 0.01];
+            }
+        };
+
+        $controller = new ProjectUploadController(
+            new DbalDatasetRepository($this->connection),
+            $client,
+            $this->createHealthService(),
+        );
+        $secret = '882ca8f19fd7b9d5a396cdfe8c188db7';
+
+        // 1. Valid PNG image served inline with image/png + nosniff
+        $pngResp = $controller->download(10, $secret, 'screen-1440.png');
+        self::assertSame(200, $pngResp->getStatusCode());
+        self::assertSame('image/png', $pngResp->headers->get('Content-Type'));
+        self::assertSame('nosniff', $pngResp->headers->get('X-Content-Type-Options'));
+        self::assertSame('inline', $pngResp->headers->get('Content-Disposition'));
+        self::assertSame($validPng, $pngResp->getContent());
+        self::assertSame('projects/10/uploads/' . $secret . '/screen-1440.png', $client->lastPath);
+
+        // 2. Valid JPEG served inline with image/jpeg
+        $client->nextBody = $validJpg;
+        $jpgResp = $controller->download(10, $secret, 'cards.jpg');
+        self::assertSame(200, $jpgResp->getStatusCode());
+        self::assertSame('image/jpeg', $jpgResp->headers->get('Content-Type'));
+
+        // 3. SVG or spoofing SVG bytes with .png extension -> forced into sandboxed attachment download!
+        $client->nextBody = $svgPayload;
+        $svgResp = $controller->download(10, $secret, 'diagram.svg');
+        self::assertSame(200, $svgResp->getStatusCode());
+        self::assertSame('application/octet-stream', $svgResp->headers->get('Content-Type'));
+        self::assertSame('sandbox', $svgResp->headers->get('Content-Security-Policy'));
+        self::assertStringStartsWith('attachment;', (string) $svgResp->headers->get('Content-Disposition'));
+
+        $spoofResp = $controller->download(10, $secret, 'fake.png');
+        self::assertSame(200, $spoofResp->getStatusCode());
+        self::assertSame('application/octet-stream', $spoofResp->headers->get('Content-Type'));
+        self::assertSame('sandbox', $spoofResp->headers->get('Content-Security-Policy'));
+
+        // 4. Invalid secret, path traversal, unknown project, and GitLab 404
+        self::assertSame(400, $controller->download(10, 'not-hex!', 'a.png')->getStatusCode());
+        self::assertSame(400, $controller->download(10, $secret, '../secret.png')->getStatusCode());
+        self::assertSame(400, $controller->download(10, $secret, 'sub/a.png')->getStatusCode());
+        self::assertSame(404, $controller->download(99999, $secret, 'a.png')->getStatusCode());
+
+        $client->nextStatus = 404;
+        $client->nextBody = '{"message":"404 Not found"}';
+        self::assertSame(404, $controller->download(10, $secret, 'missing.png')->getStatusCode());
     }
 
     protected function tearDown(): void

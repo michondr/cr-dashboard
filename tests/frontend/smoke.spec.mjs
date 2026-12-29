@@ -5203,3 +5203,42 @@ test('Already-merged MR shows Merged badge with disabled Approve/Request changes
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('MR description renders collapsible <details>/<summary> blocks and loads authenticated /uploads/ screenshot images visibly', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 840 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="211"]');
+
+    await page.locator('.mr-row[data-mr-id="211"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-mr-desc')).toBeVisible();
+
+    const details = page.locator('#cr-mr-desc-body details.cr-md-details');
+    await expect(details).toHaveCount(1);
+    await expect(details.locator('summary')).toHaveText('Screenshots');
+    await expect(details).not.toHaveAttribute('open', '');
+
+    // Toggle <details> open -> proxied /uploads/ image loads visibly with naturalWidth > 0!
+    await details.locator('summary').click();
+    await expect(details).toHaveAttribute('open', '');
+
+    const img = details.locator('img.cr-md-img');
+    await expect(img).toBeVisible();
+    await expect(img).toHaveAttribute(
+        'src',
+        '/api/projects/1/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/preview-1440.png',
+    );
+    await expect.poll(async () => img.evaluate((el) => el.complete && el.naturalWidth > 0), { timeout: 5000 }).toBe(true);
+
+    // Clicking summary again collapses it cleanly
+    await details.locator('summary').click();
+    await expect(details).not.toHaveAttribute('open', '');
+
+    await page.locator('#btn-cr-back').click();
+    expect(errors).toEqual([]);
+});

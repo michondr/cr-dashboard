@@ -3061,7 +3061,17 @@ export class CrViewerController {
         const body = el('div', 'cr-mr-desc-body');
         body.id = 'cr-mr-desc-body';
         body.hidden = this.descriptionCollapsed;
-        body.innerHTML = renderMarkdown(raw, { externalLinks: true, highlightCode: true });
+        const projectId = Number(this.mr?.project?.id || this.mr?.project_id || 0) || null;
+        body.innerHTML = renderMarkdown(raw, {
+            externalLinks: true,
+            highlightCode: true,
+            renderImages: true,
+            projectId,
+        });
+        body.addEventListener('toggle', () => {
+            this.scheduleVirtualUpdate();
+            this.scheduleMinimapDraw();
+        }, true);
 
         toggle.addEventListener('click', () => {
             this.descriptionCollapsed = !this.descriptionCollapsed;
@@ -4305,7 +4315,13 @@ export class CrViewerController {
                     });
                 } else {
                     const body = el('div', 'inline-note-body cr-md-content');
-                    body.innerHTML = renderMarkdown(note.body || '', { externalLinks: true, highlightCode: true });
+                    const projectId = Number(this.mr?.project?.id || this.mr?.project_id || 0) || null;
+                    body.innerHTML = renderMarkdown(note.body || '', {
+                        externalLinks: true,
+                        highlightCode: true,
+                        renderImages: true,
+                        projectId,
+                    });
                     item.appendChild(body);
                 }
 

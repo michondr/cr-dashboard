@@ -41,6 +41,12 @@ const PHASE3_EXTRA_MRS = [
             '```php',
             'hash_equals($expected, $provided);',
             '```',
+            '',
+            '<details><summary>Screenshots</summary>',
+            '',
+            '![Dashboard preview](/uploads/882ca8f19fd7b9d5a396cdfe8c188db7/preview-1440.png)',
+            '',
+            '</details>',
         ].join('\n'),
         author: { id: 3, name: 'Ann Lee', username: 'alee', avatar_url: null },
         state: 'opened',
@@ -1822,6 +1828,22 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/__test/toggl' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ entries: loggedTogglEntries, reviewActionCalls }));
+        return;
+    }
+
+    const uploadMatch = url.pathname.match(/^\/api\/projects\/(\d+)\/uploads\/([a-fA-F0-9]{16,64})\/([^/]+)$/);
+    if (uploadMatch && req.method === 'GET') {
+        // Valid 1x1 PNG binary so Playwright verifies naturalWidth > 0
+        const pngBytes = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+            'base64',
+        );
+        res.writeHead(200, {
+            'Content-Type': 'image/png',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=3600',
+        });
+        res.end(pngBytes);
         return;
     }
 

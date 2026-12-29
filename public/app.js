@@ -3848,7 +3848,13 @@ function openTogglLogModal(mr, action, options = {}) {
                                 noteHead.appendChild(noteActions);
 
                                 const bodyPreview = el('div', 'review-my-disc-body cr-md-content');
-                                bodyPreview.innerHTML = renderMarkdown(note.body || '', { externalLinks: true, highlightCode: true });
+                                const projectId = Number(mr?.project?.id || mr?.project_id || 0) || null;
+                                bodyPreview.innerHTML = renderMarkdown(note.body || '', {
+                                    externalLinks: true,
+                                    highlightCode: true,
+                                    renderImages: true,
+                                    projectId,
+                                });
                                 noteEl.append(noteHead, bodyPreview);
 
                                 if (isConfirmingDel && crViewer) {
