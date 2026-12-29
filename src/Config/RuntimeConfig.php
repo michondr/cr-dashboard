@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Config;
 
+use App\Metrics\JiraTicket;
+
 use function array_filter;
 use function array_key_exists;
 use function array_map;
@@ -114,7 +116,7 @@ final class RuntimeConfig
     {
         $raw = $this->store->get(self::KEY_JIRA_URL);
 
-        return $raw !== null ? trim($raw) : trim($this->envConfig->jiraUrl);
+        return JiraTicket::normalizeBrowseBaseUrl($raw !== null ? $raw : $this->envConfig->jiraUrl);
     }
 
     public function slackToken(): string
@@ -245,7 +247,7 @@ final class RuntimeConfig
             $updates[self::KEY_REQUIRED_APPROVALS] = (string) $req;
         }
         if ($this->hasKey($input, 'jira_url')) {
-            $updates[self::KEY_JIRA_URL] = trim($this->toString($input['jira_url']));
+            $updates[self::KEY_JIRA_URL] = JiraTicket::normalizeBrowseBaseUrl($this->toString($input['jira_url']));
         }
         if ($this->hasKey($input, 'app_url')) {
             $updates[self::KEY_APP_URL] = trim($this->toString($input['app_url']));

@@ -213,6 +213,31 @@ export function stripJiraPrefix(title, ticket) {
     return rest || raw;
 }
 
+/**
+ * Normalizes any Jira base URL (`https://example.atlassian.net`,
+ * `https://example.atlassian.net/browse`, `https://example.atlassian.net/browse/`)
+ * into a canonical `.../browse/` prefix, or returns `''` if empty/unsafe.
+ */
+export function normalizeJiraBrowseBaseUrl(baseUrl) {
+    const raw = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    if (!raw) return '';
+    const trimmed = raw.replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    const withBrowse = /\/browse$/i.test(trimmed) ? trimmed : `${trimmed}/browse`;
+    return `${withBrowse}/`;
+}
+
+/**
+ * Builds a full clickable Jira issue URL (`https://host/browse/KEY-123`)
+ * regardless of whether the configured Jira base URL includes `/browse`.
+ */
+export function buildJiraIssueUrl(baseUrl, issueKey) {
+    const base = normalizeJiraBrowseBaseUrl(baseUrl);
+    const key = typeof issueKey === 'string' ? issueKey.trim() : '';
+    if (!base || !key) return null;
+    return `${base}${encodeURIComponent(key)}`;
+}
+
 export function renderTemplateDescription(pattern, mr, extra = '') {
     const projectName = (mr && mr.project && (mr.project.name || mr.project.path_with_namespace)) || '';
     const cleanTitle = stripJiraPrefix(mr && mr.title, mr && mr.jira_ticket);

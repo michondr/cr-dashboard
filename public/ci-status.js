@@ -4,6 +4,15 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /**
+ * Returns true when a pipeline is currently in progress (`running`, `pending`,
+ * `created`, `preparing`, `waiting_for_resource`, `scheduled`, or spinner).
+ */
+export function isPipelineInProgress(pipeline) {
+    const info = normalizeCiState(pipeline);
+    return Boolean(info && (info.state === 'running' || info.state === 'pending'));
+}
+
+/**
  * Resolves a safe HTTP(S) GitLab pipeline URL from a pipeline object or fallback string.
  * Supports `{ url }`, `{ pipeline_url }`, or an explicit MR-level `fallbackUrl`.
  */

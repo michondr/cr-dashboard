@@ -12,7 +12,9 @@ use App\Controller\CheckpointController;
 use App\Controller\CoverageController;
 use App\Controller\DiffController;
 use App\Controller\DiscussionController;
+use App\Controller\PipelineStatusController;
 use App\Controller\TogglController;
+use App\Metrics\JiraTicket;
 use App\Metrics\LeaderboardCalculator;
 use App\Metrics\MetricCalculator;
 use App\ReadModel\ApiBuilder;
@@ -26,6 +28,7 @@ use App\Review\Infrastructure\Coverage\CoverageService;
 use App\Review\Infrastructure\Git\GitMirrorService;
 use App\Review\Infrastructure\Git\ProcessGitCommandRunner;
 use App\Review\Infrastructure\GitLab\GitLabClientInterface;
+use App\Review\Infrastructure\GitLab\GitLabException;
 use App\Review\Infrastructure\GitLab\GitLabHealthService;
 use App\Review\Infrastructure\GitLab\GitLabReviewActionClientInterface;
 use App\Review\Infrastructure\Mercure\ApiCallActivityPublisher;
@@ -1652,6 +1655,347 @@ final class Phase4ApiTest extends TestCase
         self::assertNotNull($parentApi);
         self::assertFalse($parentApi['is_non_default_target']);
         self::assertNull($parentApi['target_mr']);
+    }
+
+    public function testPipelineStatusControllerRefreshesDbBroadcastsMercureAndClassifiesVpnDown(): void
+    {
+        $this->seedMr(881, 10, 881, 'sha881');
+
+        $pipelinesRepo = new DbalPipelineRepository($this->connection);
+        $pipelinesRepo->upsertPipeline([
+            'id' => 6001,
+            'merge_request_id' => 881,
+            'status' => 'running',
+            'created_at' => time() - 120,
+            'updated_at' => time() - 30,
+            'web_url' => 'https://gitlab.example.test/group/app/-/pipelines/6001',
+        ]);
+
+        $client = new class implements GitLabClientInterface {
+            /** @var list<array<string, mixed>> */
+            public array $pipelines = [];
+
+            /** @var list<array<string, mixed>> */
+            public array $jobs = [];
+
+            public bool $failNetwork = false;
+
+            public function groupProjects(string $groupPath): array
+            {
+                return [];
+            }
+
+            public function groupMergeRequests(string $groupPath, array $query): array
+            {
+                return [];
+            }
+
+            public function mergeRequest(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function approvals(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function discussions(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function pipelines(int $projectId, int $iid): array
+            {
+                if ($this->failNetwork) {
+                    throw new GitLabException('Could not resolve host gitlab.example.test', 0);
+                }
+
+                return $this->pipelines;
+            }
+
+            public function jobs(int $projectId, int $pipelineId): array
+            {
+                return $this->jobs;
+            }
+
+            public function commits(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function commitStats(int $projectId, string $sha): array
+            {
+                return [];
+            }
+
+            public function authorMergeRequestCount(int $authorId): int
+            {
+                return 0;
+            }
+
+            public function rawGet(string $path, array $query = []): array
+            {
+                return ['status' => 404, 'body' => '', 'seconds' => 0.01];
+            }
+        };
+
+        $settingsStore = new SettingsStore($this->connection);
+        $healthService = new GitLabHealthService(
+            $client,
+            new RuntimeConfig(
+                $this->config,
+                $settingsStore,
+                new SecretCipher('test-secret-key'),
+            ),
+            $settingsStore,
+            $this->hub,
+        );
+
+        $controller = new PipelineStatusController(
+            new DbalMergeRequestRepository($this->connection),
+            $pipelinesRepo,
+            new DbalDatasetRepository($this->connection),
+            $client,
+            $healthService,
+            $this->hub,
+        );
+
+        // 1. Transition from running -> success updates DB and publishes Mercure `changed` event
+        $client->pipelines = [[
+            'id' => 6001,
+            'status' => 'success',
+            'created_at' => '2026-12-29T10:00:00Z',
+            'updated_at' => '2026-12-29T10:05:00Z',
+            'web_url' => 'https://gitlab.example.test/group/app/-/pipelines/6001',
+        ]];
+        $client->jobs = [
+            ['id' => 7001, 'status' => 'success', 'allow_failure' => false],
+        ];
+
+        $this->hub->published = [];
+        $resp = $controller->status(881);
+        self::assertSame(200, $resp->getStatusCode());
+        $body = $this->decodeJson($resp->getContent());
+        self::assertTrue($body['ok']);
+        self::assertTrue($body['changed']);
+        self::assertSame(6001, $body['pipeline_id']);
+        self::assertIsArray($body['pipeline']);
+        self::assertSame('success', $body['pipeline']['status']);
+        self::assertSame('check', $body['pipeline']['indicator']);
+        self::assertSame('https://gitlab.example.test/group/app/-/pipelines/6001', $body['pipeline_url']);
+
+        $publishedChangeEvents = 0;
+        foreach ($this->hub->published as $update) {
+            $payload = $update['data'];
+            if (($payload['type'] ?? null) === 'changed' && ($payload['mr_id'] ?? null) === 881) {
+                $publishedChangeEvents++;
+            }
+        }
+        self::assertSame(1, $publishedChangeEvents);
+
+        // 2. Second poll with unchanged status returns changed=false and emits no duplicate Mercure `changed`
+        $this->hub->published = [];
+        $second = $this->decodeJson($controller->status(881)->getContent());
+        self::assertTrue($second['ok']);
+        self::assertFalse($second['changed']);
+        foreach ($this->hub->published as $update) {
+            self::assertNotSame('changed', $update['data']['type'] ?? null);
+        }
+
+        // 3. Network/VPN error returns 503 with vpn_down=true
+        $client->failNetwork = true;
+        $vpnResp = $controller->status(881);
+        self::assertSame(503, $vpnResp->getStatusCode());
+        $vpnBody = $this->decodeJson($vpnResp->getContent());
+        self::assertFalse($vpnBody['ok']);
+        self::assertTrue($vpnBody['vpn_down']);
+    }
+
+    public function testCoverageServiceAutoResolvesEarlyJobAndBypassesNegativeCacheOnFinishAndRefresh(): void
+    {
+        $this->seedMr(882, 10, 882, 'sha882');
+
+        $coberturaXml = '<coverage><packages><package><classes><class filename="src/AutoResolve.php">'
+            . '<lines><line number="5" hits="2"/><line number="6" hits="0"/></lines>'
+            . '</class></classes></package></packages></coverage>';
+
+        $client = new class ($coberturaXml) implements GitLabClientInterface {
+            /** @var list<array<string, mixed>> */
+            public array $pipelines = [];
+
+            /** @var list<array<string, mixed>> */
+            public array $jobs = [];
+
+            public int $rawGetCalls = 0;
+
+            public function __construct(private readonly string $xml)
+            {
+            }
+
+            public function groupProjects(string $groupPath): array
+            {
+                return [];
+            }
+
+            public function groupMergeRequests(string $groupPath, array $query): array
+            {
+                return [];
+            }
+
+            public function mergeRequest(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function approvals(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function discussions(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function pipelines(int $projectId, int $iid): array
+            {
+                return $this->pipelines;
+            }
+
+            public function jobs(int $projectId, int $pipelineId): array
+            {
+                return $this->jobs;
+            }
+
+            public function commits(int $projectId, int $iid): array
+            {
+                return [];
+            }
+
+            public function commitStats(int $projectId, string $sha): array
+            {
+                return [];
+            }
+
+            public function authorMergeRequestCount(int $authorId): int
+            {
+                return 0;
+            }
+
+            public function rawGet(string $path, array $query = []): array
+            {
+                $this->rawGetCalls++;
+
+                return ['status' => 200, 'body' => $this->xml, 'seconds' => 0.01];
+            }
+        };
+
+        $cache = new CoverageCacheStore($this->connection);
+        $service = new CoverageService($client, $cache);
+        $controller = new CoverageController(
+            new DbalMergeRequestRepository($this->connection),
+            new DbalDatasetRepository($this->connection),
+            $service,
+        );
+
+        // 1. No pipelines yet -> unavailable and NOT permanently cached
+        $client->pipelines = [];
+        $emptyResp = $this->decodeJson(
+            $controller->coverage(882, Request::create('/api/mrs/882/coverage'))->getContent(),
+        );
+        self::assertFalse($emptyResp['available']);
+        self::assertNull($cache->find(10, 'sha882'));
+
+        // 2. Running pipeline with no Cobertura job yet -> unavailable and NOT cached
+        $client->pipelines = [['id' => 6101, 'sha' => 'sha882', 'status' => 'running']];
+        $client->jobs = [['id' => 8101, 'status' => 'running', 'artifacts' => []]];
+        $runningResp = $this->decodeJson(
+            $controller->coverage(882, Request::create('/api/mrs/882/coverage'))->getContent(),
+        );
+        self::assertFalse($runningResp['available']);
+        self::assertNull($cache->find(10, 'sha882'));
+
+        // 3. While pipeline is STILL running, Cobertura test job finishes early -> immediately available!
+        $client->jobs = [[
+            'id' => 8102,
+            'status' => 'success',
+            'artifacts' => [['file_type' => 'cobertura', 'filename' => 'coverage/cobertura.xml']],
+        ]];
+        $earlyResp = $this->decodeJson(
+            $controller->coverage(882, Request::create('/api/mrs/882/coverage'))->getContent(),
+        );
+        self::assertTrue($earlyResp['available']);
+        self::assertSame(1, $client->rawGetCalls);
+
+        // 4. Separate SHA: finished pipeline with missing artifact caches negative result,
+        //    but ?refresh=1 bypasses that negative cache and picks up newly uploaded artifact.
+        $this->seedMr(883, 10, 883, 'sha883');
+        $client->pipelines = [['id' => 6102, 'sha' => 'sha883', 'status' => 'failed']];
+        $client->jobs = [['id' => 8103, 'status' => 'failed', 'artifacts' => []]];
+        $negResp = $this->decodeJson(
+            $controller->coverage(883, Request::create('/api/mrs/883/coverage'))->getContent(),
+        );
+        self::assertFalse($negResp['available']);
+        self::assertNotNull($cache->find(10, 'sha883'));
+
+        // Now artifact appears on that pipeline (or retried job) and ?refresh=1 bypasses negative cache!
+        $client->jobs = [[
+            'id' => 8104,
+            'status' => 'success',
+            'artifacts' => [['file_type' => 'cobertura', 'filename' => 'coverage/cobertura.xml']],
+        ]];
+        $refreshedResp = $this->decodeJson(
+            $controller->coverage(883, Request::create('/api/mrs/883/coverage?refresh=1'))->getContent(),
+        );
+        self::assertTrue($refreshedResp['available']);
+        self::assertSame(2, $client->rawGetCalls);
+    }
+
+    public function testJiraBrowseUrlNormalizationAcrossRuntimeConfigAndApiBuilder(): void
+    {
+        self::assertSame(
+            'https://example.atlassian.net/browse/',
+            JiraTicket::normalizeBrowseBaseUrl('https://example.atlassian.net'),
+        );
+        self::assertSame(
+            'https://example.atlassian.net/browse/',
+            JiraTicket::normalizeBrowseBaseUrl('https://example.atlassian.net/browse'),
+        );
+        self::assertSame(
+            'https://example.atlassian.net/browse/',
+            JiraTicket::normalizeBrowseBaseUrl('https://example.atlassian.net/browse/'),
+        );
+        self::assertSame(
+            'https://example.atlassian.net/browse/PROJ-123',
+            JiraTicket::buildIssueUrl('https://example.atlassian.net', 'PROJ-123'),
+        );
+        self::assertSame(
+            'https://example.atlassian.net/browse/PROJ-123',
+            JiraTicket::buildIssueUrl('https://example.atlassian.net/browse', 'PROJ-123'),
+        );
+        self::assertSame(
+            'https://example.atlassian.net/browse/PROJ-123',
+            JiraTicket::buildIssueUrl('https://example.atlassian.net/browse/', 'PROJ-123'),
+        );
+        self::assertSame('', JiraTicket::normalizeBrowseBaseUrl('javascript:alert(1)'));
+
+        $store = new SettingsStore($this->connection);
+        $runtime = new RuntimeConfig($this->config, $store, new SecretCipher('test-secret'));
+        $runtime->saveFromInput(['jira_url' => 'https://example.atlassian.net']);
+        self::assertSame('https://example.atlassian.net/browse/', $runtime->jiraUrl());
+
+        $builder = new ApiBuilder(
+            new DbalDatasetRepository($this->connection),
+            new MetricCalculator(),
+            $this->config,
+            new SyncStateStore($this->connection),
+            $runtime,
+        );
+        $data = $builder->build('day', time());
+        /** @var array{jira_url: string} $meta */
+        $meta = $data['meta'];
+        self::assertSame('https://example.atlassian.net/browse/', $meta['jira_url']);
     }
 
     protected function tearDown(): void

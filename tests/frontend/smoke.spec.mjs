@@ -4494,3 +4494,302 @@ test('Resolved discussion threads start collapsed, collapse automatically on Res
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });
+
+test('Open CR Viewer updates CI pill live via Mercure SSE and active-pipeline polling, auto-clears coverage warning, and paints Cobertura bars without resetting scroll or Toggl timer', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+
+    // Seed MR 9980 (Mercure SSE live update path) and MR 9981 (active-pipeline polling path)
+    await request.post('/__test/mr', {
+        data: {
+            id: 9980,
+            iid: 980,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-980',
+            title: 'REC-980 - Live CI pill & coverage auto-resolve via SSE',
+            description: 'Verifies live CI pill updates and Cobertura coverage resolution when pipeline finishes.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-28T10:00:00+00:00',
+            updated_at: '2026-12-29T10:00:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/980',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'running', indicator: 'running', tint: null, url: 'https://gitlab.example.test/group/app/-/pipelines/99801' },
+            pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99801',
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 24,
+            deletions: 4,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/live-ci-sse',
+            head_sha: 'c9980a001',
+        },
+    });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9981,
+            iid: 981,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-981',
+            title: 'REC-981 - Live CI pill & coverage auto-resolve via active polling',
+            description: 'Verifies active pipeline polling resolves CI status and Cobertura coverage.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-28T11:00:00+00:00',
+            updated_at: '2026-12-29T11:00:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/981',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'running', indicator: 'running', tint: null, url: 'https://gitlab.example.test/group/app/-/pipelines/99811' },
+            pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99811',
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 18,
+            deletions: 3,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/live-ci-poll',
+            head_sha: 'c9981a001',
+        },
+    });
+
+    await request.post('/__test/state', {
+        data: {
+            coverageOverride: {
+                mrId: 9980,
+                payload: {
+                    available: false,
+                    commit_sha: 'c9980a001',
+                    pipeline_id: 99801,
+                    pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99801',
+                    reason: 'Latest pipeline (#99801) is still running — coverage will be available once it finishes.',
+                    files: {},
+                    cached: false,
+                    vpn_down: false,
+                },
+            },
+        },
+    });
+    await request.post('/__test/state', {
+        data: {
+            coverageOverride: {
+                mrId: 9981,
+                payload: {
+                    available: false,
+                    commit_sha: 'c9981a001',
+                    pipeline_id: 99811,
+                    pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99811',
+                    reason: 'Latest pipeline (#99811) is still running — coverage will be available once it finishes.',
+                    files: {},
+                    cached: false,
+                    vpn_down: false,
+                },
+            },
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 760 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9980"]');
+    await page.waitForTimeout(250); // let EventSource connect
+
+    // --- Part A: Mercure SSE live CI transition + coverage auto-resolve ---
+    await page.locator('.mr-row[data-mr-id="9980"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+
+    // Initial state: CI running pill + coverage unavailable banner + zero coverage gutters
+    const ciLink = page.locator('#cr-ci-slot a.pill-ci-link');
+    await expect(ciLink).toContainText('CI: running');
+    await expect(ciLink).toHaveAttribute('href', 'https://gitlab.example.test/group/app/-/pipelines/99801');
+    await expect(page.locator('#cr-coverage-warning')).toBeVisible();
+    await expect(page.locator('.cov-covered, .cov-uncovered')).toHaveCount(0);
+
+    // Scroll partway down & let Toggl timer tick so we verify neither resets on live CI/coverage update
+    const scroller = page.locator('#cr-diff-scroll');
+    const savedScroll = await scroller.evaluate((el) => {
+        el.scrollTop = 180;
+        return el.scrollTop;
+    });
+    expect(savedScroll).toBeGreaterThanOrEqual(120);
+    await page.waitForTimeout(1200);
+    const timerBefore = await page.locator('#cr-toggl-clock').textContent();
+
+    // Flip MR 9980 pipeline to success + Cobertura coverage available, then send Mercure `changed` event
+    await request.post('/__test/state', {
+        data: {
+            mrPipelinePatch: {
+                mrId: 9980,
+                pipeline: {
+                    status: 'success',
+                    indicator: 'check',
+                    tint: null,
+                    url: 'https://gitlab.example.test/group/app/-/pipelines/99802',
+                },
+                pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99802',
+            },
+            coverageOverride: {
+                mrId: 9980,
+                payload: {
+                    available: true,
+                    commit_sha: 'c9980a001',
+                    pipeline_id: 99802,
+                    pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99802',
+                    reason: null,
+                    files: {
+                        'src/Service/ReviewHandler.php': {
+                            lines: { 20: 4, 21: 4, 22: 0, 24: 4 },
+                            covered: 3,
+                            uncovered: 1,
+                        },
+                        'src/Service/TimeoutGuard.php': {
+                            lines: { 3: 6 },
+                            covered: 1,
+                            uncovered: 0,
+                        },
+                    },
+                    cached: false,
+                    vpn_down: false,
+                },
+            },
+        },
+    });
+    await request.post('/__test/sse', { data: { type: 'changed', mr_id: 9980 } });
+
+    // Header CI pill updates in-place, warning banner disappears, Cobertura bars appear live!
+    await expect(page.locator('#cr-ci-slot a.pill-ci-link')).toContainText('CI: pass', { timeout: 5000 });
+    await expect(page.locator('#cr-ci-slot a.pill-ci-link')).toHaveAttribute(
+        'href',
+        'https://gitlab.example.test/group/app/-/pipelines/99802',
+    );
+    await expect(page.locator('#cr-coverage-warning')).toHaveCount(0, { timeout: 5000 });
+    await expect(page.locator('.cov-covered').first()).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cov-uncovered').first()).toBeVisible({ timeout: 5000 });
+
+    const scrollAfter = await scroller.evaluate((el) => el.scrollTop);
+    expect(Math.abs(scrollAfter - savedScroll)).toBeLessThanOrEqual(15);
+    const timerAfter = await page.locator('#cr-toggl-clock').textContent();
+    expect(timerAfter >= timerBefore).toBe(true);
+
+    await page.locator('#btn-cr-back').click();
+
+    // --- Part B: Active-pipeline polling path (NO SSE event needed!) ---
+    await page.evaluate(() => { window.__crPipelinePollMs = 180; });
+    await page.locator('.mr-row[data-mr-id="9981"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-ci-slot a.pill-ci-link')).toContainText('CI: running');
+    await expect(page.locator('#cr-coverage-warning')).toBeVisible();
+
+    // Update backend pipeline-status & coverage WITHOUT firing any Mercure SSE event
+    await request.post('/__test/state', {
+        data: {
+            pipelineStatusOverride: {
+                mrId: 9981,
+                payload: {
+                    pipeline_id: 99812,
+                    pipeline: {
+                        status: 'warning',
+                        indicator: 'warn',
+                        tint: null,
+                        url: 'https://gitlab.example.test/group/app/-/pipelines/99812',
+                    },
+                    pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99812',
+                },
+            },
+            coverageOverride: {
+                mrId: 9981,
+                payload: {
+                    available: true,
+                    commit_sha: 'c9981a001',
+                    pipeline_id: 99812,
+                    pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/99812',
+                    reason: null,
+                    files: {
+                        'src/Service/ReviewHandler.php': {
+                            lines: { 20: 5, 21: 5, 22: 0 },
+                            covered: 2,
+                            uncovered: 1,
+                        },
+                    },
+                    cached: false,
+                    vpn_down: false,
+                },
+            },
+        },
+    });
+
+    await expect(page.locator('#cr-ci-slot a.pill-ci-link')).toContainText('CI: warn', { timeout: 5000 });
+    await expect(page.locator('#cr-ci-slot a.pill-ci-link')).toHaveAttribute(
+        'href',
+        'https://gitlab.example.test/group/app/-/pipelines/99812',
+    );
+    await expect(page.locator('#cr-coverage-warning')).toHaveCount(0, { timeout: 5000 });
+    await expect(page.locator('.cov-covered').first()).toBeVisible({ timeout: 5000 });
+
+    await page.evaluate(() => { delete window.__crPipelinePollMs; });
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Jira links normalize to /browse/<KEY> across Table, Kanban, and CR Viewer header next to GitLab link', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', {
+        data: {
+            resetPhase3: true,
+            resetPhase4: true,
+            settings: { jira_url: 'https://example.atlassian.net' },
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="211"]');
+
+    // 1. Table Jira column link points to /browse/REC-311 (even though jira_url omitted /browse)
+    const tableJiraLink = page.locator('.mr-row[data-mr-id="211"] .col-jira a');
+    await expect(tableJiraLink).toHaveText('REC-311');
+    await expect(tableJiraLink).toHaveAttribute('href', 'https://example.atlassian.net/browse/REC-311');
+    await expect(tableJiraLink).toHaveAttribute('target', '_blank');
+
+    // 2. Kanban card Jira link points to /browse/REC-311
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    const kanbanJiraLink = page.locator('.k-card[data-mr-id="211"] .k-jira-link');
+    await expect(kanbanJiraLink).toHaveText('REC-311');
+    await expect(kanbanJiraLink).toHaveAttribute('href', 'https://example.atlassian.net/browse/REC-311');
+
+    // 3. CR Viewer header renders Jira link right next to GitLab link with /browse/REC-311
+    await page.locator('.k-card[data-mr-id="211"] .k-card-title-link').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    const crGitlabLink = page.locator('.cr-title-line .cr-gitlab-link');
+    const crJiraLink = page.locator('#btn-cr-jira-link');
+    await expect(crGitlabLink).toBeVisible();
+    await expect(crJiraLink).toBeVisible();
+    await expect(crJiraLink).toHaveText('Jira ↗');
+    await expect(crJiraLink).toHaveAttribute('href', 'https://example.atlassian.net/browse/REC-311');
+    await expect(crJiraLink).toHaveAttribute('target', '_blank');
+
+    const [glBox, jiraBox] = await Promise.all([crGitlabLink.boundingBox(), crJiraLink.boundingBox()]);
+    expect(glBox).not.toBeNull();
+    expect(jiraBox).not.toBeNull();
+    expect(jiraBox.x).toBeGreaterThanOrEqual(glBox.x + glBox.width - 1);
+    expect(Math.abs(jiraBox.y - glBox.y)).toBeLessThanOrEqual(6);
+
+    await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});

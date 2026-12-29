@@ -14,6 +14,8 @@ import {
     projectsForWorkspace,
     stepTogglTemplateOrder,
     moveTogglTemplateOrder,
+    normalizeJiraBrowseBaseUrl,
+    buildJiraIssueUrl,
     TogglTimerManager,
 } from '../../public/toggl.js';
 import {
@@ -1158,4 +1160,31 @@ test('collectMyDiscussionThreads preserves full thread replies and classifyDiscu
             + placed.mrLevel.length,
         discussions.length,
     );
+});
+
+test('normalizeJiraBrowseBaseUrl and buildJiraIssueUrl normalize /browse/<KEY> across all config variants', () => {
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net'), 'https://example.atlassian.net/browse/');
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net/'), 'https://example.atlassian.net/browse/');
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net/browse'), 'https://example.atlassian.net/browse/');
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net/browse/'), 'https://example.atlassian.net/browse/');
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net/BROWSE///'), 'https://example.atlassian.net/BROWSE/');
+    assert.equal(normalizeJiraBrowseBaseUrl('https://example.atlassian.net/jira'), 'https://example.atlassian.net/jira/browse/');
+    assert.equal(normalizeJiraBrowseBaseUrl('javascript:alert(1)'), '');
+    assert.equal(normalizeJiraBrowseBaseUrl(''), '');
+
+    assert.equal(
+        buildJiraIssueUrl('https://example.atlassian.net', 'PROJ-123'),
+        'https://example.atlassian.net/browse/PROJ-123',
+    );
+    assert.equal(
+        buildJiraIssueUrl('https://example.atlassian.net/browse', 'PROJ-123'),
+        'https://example.atlassian.net/browse/PROJ-123',
+    );
+    assert.equal(
+        buildJiraIssueUrl('https://example.atlassian.net/browse/', 'PROJ-123'),
+        'https://example.atlassian.net/browse/PROJ-123',
+    );
+    assert.equal(buildJiraIssueUrl('https://example.atlassian.net', ''), null);
+    assert.equal(buildJiraIssueUrl('', 'PROJ-123'), null);
+    assert.equal(buildJiraIssueUrl('javascript:alert(1)', 'PROJ-123'), null);
 });

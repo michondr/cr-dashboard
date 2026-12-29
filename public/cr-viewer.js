@@ -11,8 +11,8 @@
 //   coverage warning, inline GitLab discussions, continuous checkpoints,
 //   Sublime-style minimap, Vim shortcuts, and Toggl live timer.
 
-import { formatTimerClock, stripJiraPrefix } from './toggl.js';
-import { renderCiPill } from './ci-status.js';
+import { formatTimerClock, stripJiraPrefix, buildJiraIssueUrl } from './toggl.js';
+import { renderCiPill, isPipelineInProgress, normalizeCiState } from './ci-status.js';
 import { formatBranchFlowMeta } from './stacked.js';
 import { highlightHunkLines } from './syntax.js';
 import { renderMarkdown, stripMarkdownToPlainPreview } from './markdown.js';
@@ -859,10 +859,24 @@ export class CrViewerController {
         this.heldScrollKeys = new Map();
         this.keyScrollRaf = null;
         this.keyScrollLastTs = 0;
+        this.pipelinePollTimer = null;
+        this.pipelinePollInFlight = false;
+        this.pipelinePollCount = 0;
+        this.pipelinePollMs = Number(deps.pipelinePollMs) > 0 ? Number(deps.pipelinePollMs) : 25_000;
+        this.coverageRefreshInFlight = false;
 
         this.boundKeydown = (e) => this.handleKeydown(e);
         this.boundKeyup = (e) => this.handleKeyup(e);
         this.boundStopKeyScroll = () => this.stopKeyScrollLoop();
+        this.boundVisibilityChange = () => {
+            this.stopKeyScrollLoop();
+            if (!this.mr) return;
+            if (document.hidden) {
+                this.stopPipelinePolling();
+            } else {
+                this.syncPipelinePolling();
+            }
+        };
         this.vimHelpDownOutside = false;
         this.boundVimHelpPointerDown = (e) => {
             if (!this.mr || !this.showVimHelp) {
@@ -901,7 +915,7 @@ export class CrViewerController {
         window.addEventListener('keydown', this.boundKeydown);
         window.addEventListener('keyup', this.boundKeyup);
         window.addEventListener('blur', this.boundStopKeyScroll);
-        document.addEventListener('visibilitychange', this.boundStopKeyScroll);
+        document.addEventListener('visibilitychange', this.boundVisibilityChange);
         document.addEventListener('pointerdown', this.boundVimHelpPointerDown);
         document.addEventListener('mousedown', this.boundVimHelpPointerDown);
         document.addEventListener('click', this.boundVimHelpClick);
@@ -1150,6 +1164,9 @@ export class CrViewerController {
         this.prefs = loadViewerPrefs();
         this.shortcuts = loadShortcuts();
         this.stopKeyScrollLoop();
+        this.stopPipelinePolling();
+        this.pipelinePollCount = 0;
+        this.coverageRefreshInFlight = false;
         this.diffMode = this.prefs.defaultDiffMode || 'commits';
         this.diffLayout = this.prefs.diffLayout || 'unified';
         this.activeCommitIndex = 0;
@@ -1204,6 +1221,7 @@ export class CrViewerController {
         this.root.hidden = false;
         document.body.classList.add('cr-open');
         this.render();
+        this.syncPipelinePolling();
 
         await Promise.all([
             this.loadCheckpointFromServer(mr, token),
@@ -1249,6 +1267,8 @@ export class CrViewerController {
     async close() {
         if (!this.mr) return;
         this.stopKeyScrollLoop();
+        this.stopPipelinePolling();
+        this.coverageRefreshInFlight = false;
         clearTimeout(this.scrollSaveTimer);
         clearTimeout(this.restoreScrollUnlockTimer);
         clearTimeout(this.branchCopyTimer);
@@ -1685,20 +1705,27 @@ export class CrViewerController {
         }
     }
 
-    async loadCoverage(mr, token) {
+    async loadCoverage(mr, token, { refresh = false } = {}) {
         try {
             triggerApiShot('gitlab');
-            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/coverage`);
+            const qs = refresh ? '?refresh=1' : '';
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/coverage${qs}`);
             const body = await resp.json().catch(() => null);
             if (token !== this.openToken) return;
 
             if (!resp.ok || !body) {
+                if (refresh && this.coverage && this.coverage.available) {
+                    return;
+                }
                 this.coverage = {
                     available: false,
                     reason: `Coverage endpoint returned HTTP ${resp.status}.`,
                     files: {},
                 };
             } else {
+                if (refresh && !body.available && this.coverage && this.coverage.available) {
+                    return;
+                }
                 this.coverage = {
                     available: Boolean(body.available),
                     reason: body.reason || null,
@@ -1711,16 +1738,187 @@ export class CrViewerController {
             }
         } catch (err) {
             if (token !== this.openToken) return;
+            if (refresh && this.coverage && this.coverage.available) {
+                return;
+            }
             this.coverage = {
                 available: false,
                 reason: `Failed to fetch line coverage: ${err.message}`,
                 files: {},
             };
         }
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        const prevScroll = scroller ? scroller.scrollTop : null;
         this.renderBannersOnly();
         this.refreshItemHeaderBadges();
         this.rehydrateMountedItems();
-        this.reapplyPendingRestoreAnchor();
+        if (this.pendingRestoreAnchor) {
+            this.reapplyPendingRestoreAnchor();
+        } else if (scroller && prevScroll !== null && Math.abs(scroller.scrollTop - prevScroll) > 1) {
+            scroller.scrollTop = prevScroll;
+        }
+    }
+
+    async refreshCoverageInPlace() {
+        if (!this.mr || this.coverageRefreshInFlight) return;
+        const mr = this.mr;
+        const token = this.openToken;
+        this.coverageRefreshInFlight = true;
+        try {
+            await this.loadCoverage(mr, token, { refresh: true });
+        } finally {
+            this.coverageRefreshInFlight = false;
+        }
+    }
+
+    getPipelinePollIntervalMs() {
+        if (typeof window !== 'undefined' && Number(window.__crPipelinePollMs) > 0) {
+            return Number(window.__crPipelinePollMs);
+        }
+        return this.pipelinePollMs;
+    }
+
+    stopPipelinePolling() {
+        if (this.pipelinePollTimer !== null) {
+            clearInterval(this.pipelinePollTimer);
+            this.pipelinePollTimer = null;
+        }
+        this.pipelinePollInFlight = false;
+    }
+
+    syncPipelinePolling() {
+        if (!this.mr || (typeof document !== 'undefined' && document.hidden) || !isPipelineInProgress(this.mr.pipeline)) {
+            this.stopPipelinePolling();
+            return;
+        }
+        if (this.pipelinePollTimer !== null) {
+            return;
+        }
+        this.pipelinePollTimer = setInterval(() => {
+            void this.pollPipelineStatusOnce();
+        }, this.getPipelinePollIntervalMs());
+    }
+
+    async pollPipelineStatusOnce() {
+        if (!this.mr || this.pipelinePollInFlight) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (!isPipelineInProgress(this.mr.pipeline)) {
+            this.stopPipelinePolling();
+            return;
+        }
+
+        const mr = this.mr;
+        const token = this.openToken;
+        this.pipelinePollInFlight = true;
+        try {
+            triggerApiShot('gitlab');
+            const resp = await fetch(`/api/mrs/${encodeURIComponent(String(mr.id))}/pipeline-status`);
+            const body = await resp.json().catch(() => null);
+            if (token !== this.openToken || !this.mr || Number(this.mr.id) !== Number(mr.id)) {
+                return;
+            }
+            if (body && body.vpn_down && this.deps.onVpnDown) {
+                this.deps.onVpnDown(body.error || 'GitLab unreachable while checking pipeline status.');
+                return;
+            }
+            if (!resp.ok || !body || !body.ok) {
+                return;
+            }
+            this.pipelinePollCount++;
+            const patched = {
+                ...this.mr,
+                pipeline: body.pipeline ?? this.mr.pipeline ?? null,
+                pipeline_url: body.pipeline_url !== undefined ? body.pipeline_url : (this.mr.pipeline_url ?? null),
+            };
+            const wasInProgress = isPipelineInProgress(this.mr.pipeline);
+            const isStillInProgress = isPipelineInProgress(patched.pipeline);
+            this.syncOpenMrMetadata(patched);
+            if (this.deps.onMrMetadataUpdated) {
+                this.deps.onMrMetadataUpdated(patched);
+            }
+            if (body.changed && this.deps.onPipelineUpdated) {
+                this.deps.onPipelineUpdated(mr.id);
+            }
+            // If pipeline is still running (e.g. deploy/e2e stage) and coverage is not yet available,
+            // probe coverage on poll ticks so an early-finished Cobertura job resolves automatically.
+            if (wasInProgress && isStillInProgress && this.coverage && !this.coverage.available) {
+                void this.refreshCoverageInPlace();
+            }
+        } catch {
+            // Silent retry on next poll interval
+        } finally {
+            this.pipelinePollInFlight = false;
+        }
+    }
+
+    renderHeaderCiPill() {
+        const slot = this.root.querySelector('#cr-ci-slot');
+        if (!slot || !this.mr) return;
+        slot.textContent = '';
+        const headerCiPill = renderCiPill(this.mr.pipeline, {
+            iconSize: 14,
+            fallbackUrl: this.mr.pipeline_url || null,
+        });
+        if (!headerCiPill) {
+            slot.hidden = true;
+            return;
+        }
+        slot.hidden = false;
+        slot.append(el('span', 'sep-dot', '·'), headerCiPill);
+    }
+
+    renderHeaderJiraLink() {
+        const slot = this.root.querySelector('#cr-jira-slot');
+        if (!slot || !this.mr) return;
+        slot.textContent = '';
+        const jiraBase = this.deps.getJiraUrl ? this.deps.getJiraUrl() : '';
+        const jiraHref = buildJiraIssueUrl(jiraBase, this.mr.jira_ticket);
+        if (!jiraHref || !this.mr.jira_ticket) {
+            slot.hidden = true;
+            return;
+        }
+        slot.hidden = false;
+        const jiraExt = el('a', 'btn btn-ghost btn-xs cr-jira-link', 'Jira ↗');
+        jiraExt.id = 'btn-cr-jira-link';
+        jiraExt.href = jiraHref;
+        jiraExt.target = '_blank';
+        jiraExt.rel = 'noopener noreferrer';
+        jiraExt.title = `Open ${this.mr.jira_ticket} in Jira`;
+        slot.appendChild(jiraExt);
+    }
+
+    syncOpenMrMetadata(updatedMr) {
+        if (!this.mr || !updatedMr || Number(updatedMr.id) !== Number(this.mr.id)) {
+            return false;
+        }
+        const prevPipeline = this.mr.pipeline ?? null;
+        const prevPipelineUrl = this.mr.pipeline_url ?? null;
+        const prevInProgress = isPipelineInProgress(prevPipeline);
+
+        this.mr = {
+            ...this.mr,
+            ...updatedMr,
+        };
+
+        const nextPipeline = this.mr.pipeline ?? null;
+        const nextPipelineUrl = this.mr.pipeline_url ?? null;
+        const nextInProgress = isPipelineInProgress(nextPipeline);
+        const ciChanged = normalizeCiState(prevPipeline) !== normalizeCiState(nextPipeline)
+            || String(prevPipelineUrl || '') !== String(nextPipelineUrl || '');
+
+        if (ciChanged) {
+            this.renderHeaderCiPill();
+        }
+        this.renderHeaderJiraLink();
+        this.syncPipelinePolling();
+
+        if (
+            (prevInProgress && !nextInProgress)
+            || (!nextInProgress && ciChanged && this.coverage && !this.coverage.available)
+        ) {
+            void this.refreshCoverageInPlace();
+        }
+        return ciChanged;
     }
 
     async loadDiscussions(mr, token) {
@@ -2284,6 +2482,10 @@ export class CrViewerController {
             ext.rel = 'noopener noreferrer';
             topLine.appendChild(ext);
         }
+        const jiraSlot = el('span', 'cr-jira-slot');
+        jiraSlot.id = 'cr-jira-slot';
+        jiraSlot.hidden = true;
+        topLine.appendChild(jiraSlot);
 
         const subLine = el('div', 'cr-sub-line');
         const cpPill = el('span', 'cr-cp-pill', '');
@@ -2296,10 +2498,10 @@ export class CrViewerController {
             el('span', 'changes-add mono-sm', `+${mr.additions ?? 0}`),
             el('span', 'changes-del mono-sm', `-${mr.deletions ?? 0}`),
         );
-        const headerCiPill = renderCiPill(mr.pipeline, { iconSize: 14, fallbackUrl: mr.pipeline_url || null });
-        if (headerCiPill) {
-            subLine.append(el('span', 'sep-dot', '·'), headerCiPill);
-        }
+        const ciSlot = el('span', 'cr-ci-slot');
+        ciSlot.id = 'cr-ci-slot';
+        ciSlot.hidden = true;
+        subLine.appendChild(ciSlot);
         const branchFlow = el('span', 'cr-branch-flow');
         branchFlow.id = 'cr-branch-flow';
         branchFlow.hidden = true;
@@ -2516,6 +2718,8 @@ export class CrViewerController {
         this.updateCachePill();
         this.updateCheckpointStatusBadge(false);
         this.updateCheckpointJumpButton();
+        this.renderHeaderCiPill();
+        this.renderHeaderJiraLink();
         this.renderTargetBranchPill();
         this.updateTimerDisplay();
     }

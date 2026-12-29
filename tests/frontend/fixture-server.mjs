@@ -169,6 +169,7 @@ let standupClears = new Map();
 let mrDiscussions = new Map();
 let mrCheckpoints = new Map();
 let coverageOverrides = new Map();
+let pipelineStatusOverrides = new Map();
 let loggedTogglEntries = [];
 
 function buildLargeFixtureCommits(mr, fileCount = 45) {
@@ -428,6 +429,7 @@ function resetPhase4State() {
     mrDiscussions = new Map();
     mrCheckpoints = new Map();
     coverageOverrides = new Map();
+    pipelineStatusOverrides = new Map();
     loggedTogglEntries = [];
 
     const johnAvatar = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" rx="12" fill="%233574f0"/><text x="12" y="16" text-anchor="middle" fill="%23fff" font-size="11" font-family="sans-serif">JR</text></svg>';
@@ -1031,6 +1033,10 @@ const server = http.createServer((req, res) => {
         }
         const payload = {
             ...fixture,
+            meta: {
+                ...(fixture.meta || {}),
+                jira_url: settingsState.jira_url,
+            },
             users: visibleUsers,
             all_users: fixture.users,
             mrs: openMrs.map((m) => enrichMr(m, user, includeStale)),
@@ -1369,6 +1375,45 @@ const server = http.createServer((req, res) => {
             has_more: offset + sliced.length < commits.length,
             commits: sliced,
             files: [],
+        }));
+        return;
+    }
+
+    const pipelineStatusMatch = url.pathname.match(/^\/api\/mrs\/(\d+)\/pipeline-status$/);
+    if (pipelineStatusMatch && req.method === 'GET') {
+        const mrId = Number(pipelineStatusMatch[1]);
+        const mr = fixture.mrs.find((m) => m.id === mrId);
+        if (!mr) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'MR not found' }));
+            return;
+        }
+        const override = pipelineStatusOverrides.get(mrId) || null;
+        if (override && override.vpn_down) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: false,
+                vpn_down: true,
+                auth_error: false,
+                error: override.error || 'GitLab unreachable while checking pipeline status.',
+            }));
+            return;
+        }
+        const nextPipeline = override && override.pipeline !== undefined ? override.pipeline : (mr.pipeline ?? null);
+        const nextPipelineUrl = override && override.pipeline_url !== undefined ? override.pipeline_url : (mr.pipeline_url ?? null);
+        const changed = (mr.pipeline ?? null) !== nextPipeline || (mr.pipeline_url ?? null) !== nextPipelineUrl;
+        if (changed) {
+            mr.pipeline = nextPipeline;
+            mr.pipeline_url = nextPipelineUrl;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            ok: true,
+            mr_id: mrId,
+            changed,
+            pipeline_id: override?.pipeline_id ?? 98415,
+            pipeline: nextPipeline,
+            pipeline_url: nextPipelineUrl,
         }));
         return;
     }
@@ -2029,9 +2074,37 @@ const server = http.createServer((req, res) => {
                 }
             }
             if (patch.resetPhase3) resetPhase3State();
-            if (patch.resetPhase4) resetPhase4State();
+            if (patch.resetPhase4) {
+                resetPhase4State();
+                if (!patch.settings || !('jira_url' in patch.settings)) {
+                    settingsState.jira_url = 'https://jira.example.test/browse/';
+                }
+            }
             if (patch.coverageOverride) {
-                coverageOverrides.set(Number(patch.coverageOverride.mrId), patch.coverageOverride.payload);
+                if (patch.coverageOverride.payload === null) {
+                    coverageOverrides.delete(Number(patch.coverageOverride.mrId));
+                } else {
+                    coverageOverrides.set(Number(patch.coverageOverride.mrId), patch.coverageOverride.payload);
+                }
+            }
+            if (patch.pipelineStatusOverride) {
+                const targetId = Number(patch.pipelineStatusOverride.mrId);
+                if (patch.pipelineStatusOverride.payload === null) {
+                    pipelineStatusOverrides.delete(targetId);
+                } else {
+                    pipelineStatusOverrides.set(targetId, patch.pipelineStatusOverride.payload);
+                }
+            }
+            if (patch.mrPipelinePatch) {
+                const targetMr = fixture.mrs.find((m) => m.id === Number(patch.mrPipelinePatch.mrId));
+                if (targetMr) {
+                    if (patch.mrPipelinePatch.pipeline !== undefined) {
+                        targetMr.pipeline = patch.mrPipelinePatch.pipeline;
+                    }
+                    if (patch.mrPipelinePatch.pipeline_url !== undefined) {
+                        targetMr.pipeline_url = patch.mrPipelinePatch.pipeline_url;
+                    }
+                }
             }
             res.writeHead(204);
             res.end();

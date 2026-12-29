@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    isPipelineInProgress,
     normalizeCiState,
     renderCiPill,
     renderCiStatusIcon,
@@ -211,6 +212,19 @@ test('resolvePipelineUrl accepts valid HTTP(S) URLs and rejects unsafe or missin
     assert.equal(resolvePipelineUrl({ url: 'javascript:alert(1)' }), null);
     assert.equal(resolvePipelineUrl({ url: '' }, ''), null);
     assert.equal(resolvePipelineUrl(null, null), null);
+
+    // isPipelineInProgress detects active GitLab CI states cleanly
+    assert.equal(isPipelineInProgress({ status: 'running', indicator: 'running' }), true);
+    assert.equal(isPipelineInProgress({ status: 'pending', indicator: 'running' }), true);
+    assert.equal(isPipelineInProgress({ status: 'created' }), true);
+    assert.equal(isPipelineInProgress({ status: 'waiting_for_resource' }), true);
+    assert.equal(isPipelineInProgress({ status: 'preparing' }), true);
+    assert.equal(isPipelineInProgress({ status: 'scheduled' }), true);
+    assert.equal(isPipelineInProgress({ status: 'success', indicator: 'check' }), false);
+    assert.equal(isPipelineInProgress({ status: 'failed', indicator: 'fail' }), false);
+    assert.equal(isPipelineInProgress({ status: 'warning', indicator: 'warn' }), false);
+    assert.equal(isPipelineInProgress({ status: 'canceled' }), false);
+    assert.equal(isPipelineInProgress(null), false);
 });
 
 test('renderCiStatusIcon and renderCiPill render clickable <a> links with stopPropagation when URL exists and <span> fallback when absent', () => {

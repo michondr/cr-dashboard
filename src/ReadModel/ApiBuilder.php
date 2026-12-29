@@ -893,6 +893,8 @@ final class ApiBuilder
 
     private function jiraUrl(): string
     {
-        return $this->runtimeConfig !== null ? $this->runtimeConfig->jiraUrl() : $this->config->jiraUrl;
+        return JiraTicket::normalizeBrowseBaseUrl(
+            $this->runtimeConfig !== null ? $this->runtimeConfig->jiraUrl() : $this->config->jiraUrl,
+        );
     }
 }

@@ -6,6 +6,7 @@
 
 import { normalizeCiState, renderCiPill } from './ci-status.js';
 import { createTargetMrPill } from './stacked.js';
+import { buildJiraIssueUrl, stripJiraPrefix } from './toggl.js';
 
 export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved'];
 
@@ -184,15 +185,6 @@ function formatCompactDuration(seconds) {
         return `${Math.floor(s / 3600)}h`;
     }
     return `${Math.floor(s / 86400)}d`;
-}
-
-function stripJiraPrefix(title, ticket) {
-    const raw = title || '';
-    if (!ticket || !raw.startsWith(ticket)) {
-        return raw;
-    }
-    const rest = raw.slice(ticket.length).replace(/^\s*[-–:]\s*/, '');
-    return rest || raw;
 }
 
 /**
@@ -844,11 +836,13 @@ function buildKanbanCard(mr, variant, {
         ids.appendChild(projAv);
     }
     if (mr.jira_ticket) {
-        if (jiraUrl) {
+        const jiraHref = buildJiraIssueUrl(jiraUrl, mr.jira_ticket);
+        if (jiraHref) {
             const jLink = el('a', 'k-jira-link mono-key', mr.jira_ticket);
-            jLink.href = jiraUrl + mr.jira_ticket;
+            jLink.href = jiraHref;
             jLink.target = '_blank';
             jLink.rel = 'noopener noreferrer';
+            jLink.title = `Open ${mr.jira_ticket} in Jira`;
             ids.appendChild(jLink);
         } else {
             ids.appendChild(el('span', 'k-jira-link mono-key', mr.jira_ticket));

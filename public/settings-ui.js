@@ -537,11 +537,11 @@ export class Phase2UiController {
         const integrationsGrid = el('div', 'form-grid-2');
         const jiraInput = this.buildField(
             integrationsGrid,
-            'Jira Browse URL (optional)',
+            'Jira URL (optional)',
             'set-jira-url',
             'url',
             s.jira_url || '',
-            'https://jira.example.com/browse/',
+            'https://example.atlassian.net',
         );
         const appUrlInput = this.buildField(
             integrationsGrid,

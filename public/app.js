@@ -35,6 +35,7 @@ import {
     roundBillableMinutes,
     formatTimerClock,
     renderTemplateDescription,
+    buildJiraIssueUrl,
     TogglTimerManager,
 } from './toggl.js';
 import { CrViewerController, collectMyDiscussionThreads, buildNoteAvatarElement } from './cr-viewer.js';
@@ -608,8 +609,13 @@ function handleRefreshEvent(payload) {
         return;
     }
 
-    if (payload.type === 'changed') {
-        refetchAndPatchRow(payload.mr_id);
+    if (payload.type === 'changed' || payload.type === 'mr_updated' || payload.type === 'pipeline_updated') {
+        if (payload.mr && crViewer && crViewer.isOpen()) {
+            crViewer.syncOpenMrMetadata(payload.mr);
+        }
+        if (payload.mr_id != null) {
+            refetchAndPatchRow(payload.mr_id);
+        }
     }
 }
 
@@ -679,6 +685,20 @@ function syncMrIntoChartData(mrId, mr) {
         if (state.view === VIEW_KANBAN) {
             scheduleKanbanSync();
         }
+    }
+}
+
+function syncOpenCrViewerFromList(mrs) {
+    if (!crViewer || !crViewer.isOpen() || !Array.isArray(mrs)) {
+        return;
+    }
+    const openId = crViewer.mr ? Number(crViewer.mr.id) : 0;
+    if (!openId) {
+        return;
+    }
+    const match = mrs.find((item) => Number(item.id) === openId);
+    if (match) {
+        crViewer.syncOpenMrMetadata(match);
     }
 }
 
@@ -813,6 +833,9 @@ async function refetchAndPatchRow(mrId) {
         const mr = body.mr;
 
         syncMrIntoChartData(mrId, mr);
+        if (mr && crViewer && crViewer.isOpen()) {
+            crViewer.syncOpenMrMetadata(mr);
+        }
 
         if (state.view === VIEW_KANBAN && mr && !isDraftHidden(mr)) {
             const kanbanEl = document.getElementById('kanban-surface');
@@ -1487,6 +1510,7 @@ async function refreshChartsAndMeta() {
         renderHeader(data);
         renderUserFilter(data);
         reconcileMrList(data);
+        syncOpenCrViewerFromList(data.mrs);
         if (state.sidebar.tab === SIDEBAR_TAB_GRAPHS) {
             renderStats(data);
         }
@@ -1836,12 +1860,17 @@ function renderMrCell(colKey, mr) {
         }
         case 'jira': {
             const jira = el('span', 'col-jira');
-            if (mr.jira_ticket && state.jiraUrl) {
+            const jiraHref = buildJiraIssueUrl(state.jiraUrl, mr.jira_ticket);
+            if (mr.jira_ticket && jiraHref) {
                 const link = el('a');
-                link.href = state.jiraUrl + mr.jira_ticket;
+                link.href = jiraHref;
                 link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.title = `Open ${mr.jira_ticket} in Jira`;
                 link.textContent = mr.jira_ticket;
                 jira.appendChild(link);
+            } else if (mr.jira_ticket) {
+                jira.textContent = mr.jira_ticket;
             }
             return jira;
         }
@@ -3191,6 +3220,7 @@ async function loadData(bucket) {
         const fingerprint = buildDataFingerprint(data, bucket);
         if (fingerprint === lastRenderedFingerprint) {
             chartData = data;
+            syncOpenCrViewerFromList(data.mrs);
             return;
         }
         lastRenderedFingerprint = fingerprint;
@@ -3198,6 +3228,7 @@ async function loadData(bucket) {
         usersById = new Map((data.users || []).map((user) => [String(user.id), user]));
         buildColorMap(data.users);
         chartData = data;
+        syncOpenCrViewerFromList(data.mrs);
         renderAll(data);
     } catch (error) {
         showError(`Failed to load data: ${error.message}`);
@@ -3932,6 +3963,7 @@ document.addEventListener('DOMContentLoaded', () => {
             getVerifiedPatUser: () => loadVerifiedPatUser(),
             getActiveUser: () => (state.userId ? usersById.get(String(state.userId)) : null),
             getAllUsers: () => allUsers,
+            getJiraUrl: () => state.jiraUrl || '',
             togglTimer,
             onClose: () => {
                 if (state.view === VIEW_KANBAN && chartData) {
@@ -3958,6 +3990,18 @@ document.addEventListener('DOMContentLoaded', () => {
             onOpenSettings: (tab) => {
                 if (phase2Ui) {
                     phase2Ui.openSettingsModal(tab || phase2Ui.settingsTab || 'gitlab', false);
+                }
+            },
+            onPipelineUpdated: (mrId) => {
+                refetchAndPatchRow(mrId);
+            },
+            onMrMetadataUpdated: (updatedMr) => {
+                if (!updatedMr || !updatedMr.id) return;
+                syncMrIntoChartData(updatedMr.id, updatedMr);
+                const existingRow = document.querySelector(`.mr-row[data-mr-id="${updatedMr.id}"]`);
+                if (existingRow) {
+                    const replacement = renderMrRow(updatedMr);
+                    existingRow.replaceWith(replacement);
                 }
             },
         });

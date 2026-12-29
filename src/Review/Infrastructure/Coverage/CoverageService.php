@@ -40,6 +40,7 @@ final class CoverageService
         'created',
         'waiting_for_resource',
         'preparing',
+        'scheduled',
     ];
 
     public function __construct(
@@ -69,19 +70,17 @@ final class CoverageService
     ): array {
         $clock = $now ?? time();
 
-        if (!$forceRefresh) {
-            $cached = $this->cache->find($projectId, $commitSha);
-            if ($cached !== null) {
-                return [
-                    'available' => $cached['available'],
-                    'commit_sha' => $commitSha,
-                    'pipeline_id' => $cached['pipeline_id'],
-                    'reason' => $cached['reason'],
-                    'files' => $cached['files'],
-                    'cached' => true,
-                    'vpn_down' => false,
-                ];
-            }
+        $cached = $forceRefresh ? null : $this->cache->find($projectId, $commitSha);
+        if ($cached !== null && $cached['available']) {
+            return [
+                'available' => true,
+                'commit_sha' => $commitSha,
+                'pipeline_id' => $cached['pipeline_id'],
+                'reason' => $cached['reason'],
+                'files' => $cached['files'],
+                'cached' => true,
+                'vpn_down' => false,
+            ];
         }
 
         try {
@@ -91,10 +90,8 @@ final class CoverageService
         }
 
         if ($pipelines === []) {
-            $reason = 'No pipeline found for this merge request.';
-            $this->cache->save($projectId, $commitSha, null, false, $reason, [], $clock);
-
-            return $this->unavailable($commitSha, null, $reason);
+            // Never permanently cache "no pipeline yet" — a pipeline may be created right after push
+            return $this->unavailable($commitSha, null, 'No pipeline found for this merge request.');
         }
 
         $latest = $this->selectLatestPipeline($pipelines, $commitSha);
@@ -107,22 +104,51 @@ final class CoverageService
             return $this->unavailable($commitSha, null, $reason);
         }
 
-        if (in_array($status, self::RUNNING_STATUSES, true)) {
-            return $this->unavailable(
-                $commitSha,
-                $pipelineId,
-                sprintf('Latest pipeline (#%d) is still %s.', $pipelineId, $status),
-            );
+        $isRunning = in_array($status, self::RUNNING_STATUSES, true);
+
+        // Reuse negative cache ONLY for the exact same finished pipeline ID when not forced
+        if (
+            !$forceRefresh
+            && !$isRunning
+            && $cached !== null
+            && $cached['pipeline_id'] === $pipelineId
+        ) {
+            return [
+                'available' => false,
+                'commit_sha' => $commitSha,
+                'pipeline_id' => $cached['pipeline_id'],
+                'reason' => $cached['reason'],
+                'files' => [],
+                'cached' => true,
+                'vpn_down' => false,
+            ];
         }
 
         try {
             $jobs = $this->client->jobs($projectId, $pipelineId);
         } catch (GitLabException $e) {
+            if ($isRunning) {
+                return $this->unavailable(
+                    $commitSha,
+                    $pipelineId,
+                    sprintf('Latest pipeline (#%d) is still %s.', $pipelineId, $status),
+                );
+            }
+
             return $this->handleGitLabException($commitSha, $pipelineId, $e, $clock);
         }
 
         $candidates = $this->findCoberturaCandidates($jobs);
         if ($candidates === []) {
+            if ($isRunning) {
+                // Never cache unavailable while pipeline is still running
+                return $this->unavailable(
+                    $commitSha,
+                    $pipelineId,
+                    sprintf('Latest pipeline (#%d) is still %s.', $pipelineId, $status),
+                );
+            }
+
             $reason = sprintf('No Cobertura XML artifact was found in the latest pipeline (#%d).', $pipelineId);
             $this->cache->save($projectId, $commitSha, $pipelineId, false, $reason, [], $clock);
 
@@ -202,6 +228,15 @@ final class CoverageService
                     $httpStatus,
                 );
             }
+        }
+
+        if ($isRunning) {
+            // Coverage job artifact may still be uploading while pipeline is running — never cache negative!
+            return $this->unavailable(
+                $commitSha,
+                $pipelineId,
+                sprintf('Latest pipeline (#%d) is still %s.', $pipelineId, $status),
+            );
         }
 
         $reason = $lastDownloadReason !== ''
