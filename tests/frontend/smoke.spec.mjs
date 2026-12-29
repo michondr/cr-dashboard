@@ -1057,11 +1057,12 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await page.reload();
     await expect(page.locator('#kanban-surface')).toBeVisible();
 
-    // 3. Owner-locked left-to-right column order: Rejected -> Needs my review -> Approved (Standup)
+    // 3. Owner-locked left-to-right column order: Rejected -> Needs my review -> Approved
     const cols = page.locator('#kanban-grid .kanban-col');
     await expect(cols).toHaveCount(3);
     const colOrder = await cols.evaluateAll((els) => els.map((e) => e.dataset.col));
     expect(colOrder).toEqual(['rejected', 'needs_review', 'approved']);
+    await expect(page.locator('.kanban-col[data-col="approved"] .kanban-col-title')).toHaveText('Approved');
 
     const colBoxes = await cols.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().x));
     expect(colBoxes[0]).toBeLessThan(colBoxes[1]);
@@ -2786,11 +2787,9 @@ test('CR checkpoint restores the exact same file and line row after full page re
     expect(beforeReload.path).toBe(targetPath);
     expect(beforeReload.rowTop).not.toBeNull();
 
-    // Perform a FULL page reload (wiping all in-memory measured heights!) and reopen MR 9860
+    // Perform a FULL page reload (wiping all in-memory measured heights!) — ?mr=9860 auto-reopens MR 9860!
     await page.reload();
-    await page.waitForSelector('.mr-row[data-mr-id="9860"]');
-    await page.locator('.mr-row[data-mr-id="9860"] .col-title a').click();
-    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
     const reopenedCard = page.locator(`.cr-file-card[data-file-path="${targetPath}"]`).first();
     await expect(reopenedCard).toHaveAttribute('data-virtual-state', 'mounted', { timeout: 10000 });
     await page.waitForTimeout(500); // wait for all async loads (discussions/coverage/hydration) to settle
@@ -3936,12 +3935,10 @@ test('CR Diff View shows source -> target branch for default and stacked MRs, co
     const lastPath = await lastCard.getAttribute('data-file-path');
     expect(lastPath).toBeTruthy();
 
-    // Wait for checkpoint persistence, reload page, reopen MR 9970 -> last file STILL Seen!
+    // Wait for checkpoint persistence, reload page — ?mr=9970 auto-reopens MR 9970 -> last file STILL Seen!
     await page.waitForTimeout(350);
     await page.reload();
-    await page.waitForSelector('.mr-row[data-mr-id="9970"]');
-    await page.locator('.mr-row[data-mr-id="9970"] .col-title a').click();
-    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
     await expect(page.locator(`.cr-file-card[data-file-path="${lastPath}"]`)).toHaveClass(/is-seen/, { timeout: 5000 });
 
     // Manually uncheck the last file -> stays unchecked even when nudging scroll at bottom!
@@ -4424,7 +4421,9 @@ test('CR Viewer header checkpoint seen counter preserves exact X/N seen count af
     await scroller.evaluate((el) => { el.scrollTop = 2400; });
     await page.waitForTimeout(450);
 
-    // 2. Full page reload -> Reopen MR 9801: header still shows exact seen count (>= seenBefore, never 0!)
+    // 2. Leave to board, full page reload -> Reopen MR 9801: header still shows exact seen count (>= seenBefore, never 0!)
+    await page.locator('#btn-cr-back').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
     await page.reload();
     await page.waitForSelector('.mr-row[data-mr-id="9801"]');
     await page.locator('.mr-row[data-mr-id="9801"] .col-title a').click();
@@ -4790,6 +4789,281 @@ test('Jira links normalize to /browse/<KEY> across Table, Kanban, and CR Viewer 
     expect(Math.abs(jiraBox.y - glBox.y)).toBeLessThanOrEqual(6);
 
     await page.locator('#btn-cr-back').click();
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Approve and Request changes optimistically close CR Viewer immediately on submit, reconcile on success, and reopen with preserved form and partial-failure guard on error', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('Failed to load resource: the server responded with a status of')) {
+            errors.push(m.text());
+        }
+    });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    await page.setViewportSize({ width: 1440, height: 840 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="207"]');
+
+    // Configure Personal GitLab PAT and Toggl token + metadata
+    await page.locator('#btn-settings').click();
+    await page.locator('#set-personal-pat').fill('glpat-jroe-opt-ok');
+    await page.getByRole('button', { name: 'Verify PAT' }).click();
+    await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
+    await page.locator('#settings-nav [data-stab="toggl"]').click();
+    await page.locator('#tgl-token').fill('tgl-opt-token');
+    await page.locator('#btn-toggl-load-meta').click();
+    await expect(page.locator('#tgl-meta-status')).toContainText('Loaded 1 workspace, 2 projects.');
+    await page.locator('#btn-settings-done').click();
+
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(1);
+
+    // --- 1. Delayed Success Path (450ms GitLab delay): modal & CR Viewer close IMMEDIATELY before response finishes ---
+    await request.post('/__test/state', {
+        data: {
+            reviewActionBehavior: { delayMs: 450 },
+            togglBehavior: null,
+        },
+    });
+
+    await page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"] .k-card-title-link').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.locator('#btn-cr-approve').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+
+    let approveResponseFinished = false;
+    const approveRespPromise = page
+        .waitForResponse((r) => r.url().includes('/api/mrs/207/approve') && r.request().method() === 'POST')
+        .then((r) => {
+            approveResponseFinished = true;
+            return r;
+        });
+
+    await page.locator('#btn-toggl-submit').click();
+
+    // Both modal and CR Viewer MUST already be hidden BEFORE the 450ms GitLab HTTP response returns!
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 250 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 250 });
+    expect(approveResponseFinished).toBe(false);
+
+    await approveRespPromise;
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
+
+    // --- 2. GitLab Failure Path (HTTP 500): closes immediately, then reopens CR Viewer + modal with preserved inputs & timer ---
+    await request.post('/__test/state', {
+        data: {
+            reviewActionBehavior: { delayMs: 250, status: 500, error: 'GitLab upstream timeout' },
+            togglBehavior: null,
+        },
+    });
+
+    await page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="205"] .k-card-title-link').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await page.waitForTimeout(1100);
+    await page.locator('#btn-cr-request-changes').click();
+    await expect(page.locator('#toggl-modal')).toBeVisible();
+
+    await page.locator('#toggl-desc-input').fill('Custom rollback review note');
+    await page.locator('#toggl-minutes-input').fill('22');
+
+    let failRespFinished = false;
+    const failRespPromise = page
+        .waitForResponse((r) => r.url().includes('/api/mrs/205/request-changes') && r.request().method() === 'POST')
+        .then((r) => {
+            failRespFinished = true;
+            return r;
+        });
+
+    await page.locator('#btn-toggl-submit').click();
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 200 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 200 });
+    expect(failRespFinished).toBe(false);
+
+    await failRespPromise;
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!205');
+    await expect(page.locator('#toggl-modal')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#toggl-modal-error')).toContainText('GitLab upstream timeout');
+    await expect(page.locator('#toggl-desc-input')).toHaveValue('Custom rollback review note');
+    await expect(page.locator('#toggl-minutes-input')).toHaveValue('22');
+    await expect(page.locator('#btn-toggl-submit')).toHaveText('Request Changes & Log');
+
+    // --- 3. Partial Failure Guard (GitLab 200 OK, Toggl 403 fail): retry ONLY calls Toggl without double-calling GitLab ---
+    await request.post('/__test/state', {
+        data: {
+            reviewActionBehavior: null,
+            togglBehavior: { delayMs: 250, status: 403, error: 'Toggl workspace permission denied' },
+        },
+    });
+
+    await page.locator('#btn-toggl-submit').click();
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 200 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 200 });
+
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#toggl-modal')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#toggl-modal-error')).toContainText('Requested changes on GitLab, but Toggl failed: Toggl workspace permission denied');
+    await expect(page.locator('#btn-toggl-submit')).toHaveText('Retry Toggl log');
+    await expect(page.locator('#btn-toggl-skip')).toHaveText('Skip Toggl');
+    await expect(page.locator('#toggl-desc-input')).toHaveValue('Custom rollback review note');
+    await expect(page.locator('#toggl-minutes-input')).toHaveValue('22');
+
+    const beforeRetryStats = await (await request.get('/__test/toggl')).json();
+    const mr205CallsBeforeRetry = beforeRetryStats.reviewActionCalls.filter((c) => c.mrId === 205).length;
+    expect(mr205CallsBeforeRetry).toBe(2);
+
+    await request.post('/__test/state', { data: { togglBehavior: null } });
+    const togglRetryPromise = page.waitForResponse(
+        (r) => r.url().includes('/api/toggl/time-entries') && r.request().method() === 'POST',
+    );
+    await page.locator('#btn-toggl-submit').click();
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 200 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 200 });
+    await togglRetryPromise;
+
+    const afterRetryStats = await (await request.get('/__test/toggl')).json();
+    const mr205CallsAfterRetry = afterRetryStats.reviewActionCalls.filter((c) => c.mrId === 205).length;
+    expect(mr205CallsAfterRetry).toBe(2);
+    expect(afterRetryStats.entries.some((e) => e.description === 'Custom rollback review note' && e.duration === 22 * 60)).toBe(true);
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with checkpoint, and supports browser Back/Forward across board and stacked MRs', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => {
+        if (m.type() === 'error' && !m.text().includes('Failed to load resource: the server responded with a status of 404')) {
+            errors.push(m.text());
+        }
+    });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+
+    await request.post('/__test/mr', {
+        data: {
+            id: 9991,
+            iid: 991,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-991',
+            title: 'REC-991 - History routing parent MR',
+            description: 'Parent MR for browser history Back/Forward verification.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-28T10:00:00+00:00',
+            updated_at: '2026-12-29T10:00:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/991',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 15,
+            deletions: 2,
+            commits_behind_target: 0,
+            target_branch: 'master',
+            source_branch: 'feat/history-parent',
+            head_sha: 'c9991a001',
+        },
+    });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9992,
+            iid: 992,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null, default_branch: 'master' },
+            jira_ticket: 'REC-992',
+            title: 'REC-992 - History routing stacked child MR',
+            description: 'Child MR targeting feat/history-parent.',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-12-28T11:00:00+00:00',
+            updated_at: '2026-12-29T11:00:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/992',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 0,
+            pipeline: { status: 'success', indicator: 'check', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 22,
+            deletions: 4,
+            commits_behind_target: 0,
+            target_branch: 'feat/history-parent',
+            source_branch: 'feat/history-child',
+            is_non_default_target: true,
+            target_mr: { id: 9991, iid: 991, title: 'REC-991 - History routing parent MR', state: 'opened' },
+            head_sha: 'c9992a001',
+        },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 820 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9992"]');
+
+    // 1. Opening child MR 9992 pushes ?user=2&mr=9992
+    await page.locator('.mr-row[data-mr-id="9992"] .col-title a').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    expect(new URL(page.url()).searchParams.get('user')).toBe('2');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+
+    const firstFileCard = page.locator('.cr-file-card').first();
+    await firstFileCard.locator('.seen-checkbox-input').click();
+    await expect(firstFileCard).toHaveClass(/is-seen/);
+    await page.waitForTimeout(350);
+
+    // 2. Full page.reload() while on /?user=2&mr=9992 automatically reopens MR 9992 with its saved Seen checkpoint!
+    await page.reload();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
+    await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
+    await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/, { timeout: 5000 });
+    expect(new URL(page.url()).searchParams.get('user')).toBe('2');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+
+    // 3. Stacked MR jump (9992 -> 9991) updates URL to ?mr=9991; Back returns to 9992; Back again exits to board; Forward returns to 9992!
+    await page.locator('#cr-target-branch-name').click();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991', { timeout: 10000 });
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('9991');
+
+    await page.goBack();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992', { timeout: 10000 });
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+
+    await page.goBack();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 5000 });
+    expect(new URL(page.url()).searchParams.get('mr')).toBeNull();
+    expect(new URL(page.url()).searchParams.get('user')).toBe('2');
+
+    await page.goForward();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+
+    // 4. Closing via Back to board button pushes board URL without mr
+    await page.locator('#btn-cr-back').click();
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
+    expect(new URL(page.url()).searchParams.get('mr')).toBeNull();
+    expect(new URL(page.url()).searchParams.get('user')).toBe('2');
+
+    // 5. Invalid deep link (/?user=2&mr=999999) gracefully clears mr without breaking
+    await page.goto('/?user=2&mr=999999');
+    await page.waitForSelector('.mr-row[data-mr-id="9992"]');
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
+    await expect.poll(() => new URL(page.url()).searchParams.get('mr'), { timeout: 5000 }).toBeNull();
+
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);
 });

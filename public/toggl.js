@@ -344,6 +344,28 @@ export class TogglTimerManager {
         this.onTick();
     }
 
+    snapshotSession(mrId) {
+        const id = Number(mrId);
+        const s = this.sessions.get(id);
+        if (!s) return null;
+        return {
+            elapsedSec: this.getElapsed(id),
+            manuallyPaused: Boolean(s.manuallyPaused),
+        };
+    }
+
+    restoreSession(mrId, snapshot) {
+        const id = Number(mrId);
+        if (!snapshot) return;
+        this.sessions.set(id, {
+            elapsedSec: Math.max(0, Number(snapshot.elapsedSec) || 0),
+            running: false,
+            startedAtMs: 0,
+            manuallyPaused: Boolean(snapshot.manuallyPaused),
+        });
+        this.onTick();
+    }
+
     addSeconds(mrId, deltaSec) {
         const id = Number(mrId);
         const s = this.sessions.get(id);

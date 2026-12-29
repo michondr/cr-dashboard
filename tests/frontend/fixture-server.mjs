@@ -171,6 +171,9 @@ let mrCheckpoints = new Map();
 let coverageOverrides = new Map();
 let pipelineStatusOverrides = new Map();
 let loggedTogglEntries = [];
+let reviewActionBehavior = null;
+let togglBehavior = null;
+let reviewActionCalls = [];
 
 function buildLargeFixtureCommits(mr, fileCount = 45) {
     const id = mr.id;
@@ -431,6 +434,9 @@ function resetPhase4State() {
     coverageOverrides = new Map();
     pipelineStatusOverrides = new Map();
     loggedTogglEntries = [];
+    reviewActionBehavior = null;
+    togglBehavior = null;
+    reviewActionCalls = [];
 
     const johnAvatar = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" rx="12" fill="%233574f0"/><text x="12" y="16" text-anchor="middle" fill="%23fff" font-size="11" font-family="sans-serif">JR</text></svg>';
 
@@ -1128,35 +1134,55 @@ const server = http.createServer((req, res) => {
             return;
         }
         readBody(req, () => {
-            // Map PAT to user 2 (John Roe) by default, or user 1 if PAT mentions "jane"
-            const uid = pat.toLowerCase().includes('jane') ? 1 : 2;
-            const userObj = fixture.users.find((u) => u.id === uid) || fixture.users[0];
-            if (action === 'approve') {
-                mr.approvers = (mr.approvers || []).filter((a) => a.id !== uid);
-                mr.approvers.push({
-                    id: userObj.id,
-                    name: userObj.name,
-                    username: userObj.username,
-                    avatar_url: userObj.avatar_url,
-                    approved_at: new Date().toISOString(),
-                });
-                reviewSignals.delete(`${mr.id}:${uid}`);
-                const clear = standupClears.get(uid);
-                if (clear) {
-                    clear.cleared_mr_ids.delete(mr.id);
+            reviewActionCalls.push({ mrId, action });
+            const behavior = reviewActionBehavior;
+            const delayMs = behavior && Number(behavior.delayMs) > 0 ? Number(behavior.delayMs) : 0;
+            const respond = () => {
+                if (behavior && Number(behavior.status) >= 400) {
+                    res.writeHead(Number(behavior.status), { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({
+                        ok: false,
+                        auth_error: Boolean(behavior.auth_error),
+                        vpn_down: Boolean(behavior.vpn_down),
+                        error: behavior.error || `GitLab returned HTTP ${behavior.status}`,
+                    }));
+                    return;
                 }
+                // Map PAT to user 2 (John Roe) by default, or user 1 if PAT mentions "jane"
+                const uid = pat.toLowerCase().includes('jane') ? 1 : 2;
+                const userObj = fixture.users.find((u) => u.id === uid) || fixture.users[0];
+                if (action === 'approve') {
+                    mr.approvers = (mr.approvers || []).filter((a) => a.id !== uid);
+                    mr.approvers.push({
+                        id: userObj.id,
+                        name: userObj.name,
+                        username: userObj.username,
+                        avatar_url: userObj.avatar_url,
+                        approved_at: new Date().toISOString(),
+                    });
+                    reviewSignals.delete(`${mr.id}:${uid}`);
+                    const clear = standupClears.get(uid);
+                    if (clear) {
+                        clear.cleared_mr_ids.delete(mr.id);
+                    }
+                } else {
+                    mr.approvers = (mr.approvers || []).filter((a) => a.id !== uid);
+                    reviewSignals.set(`${mr.id}:${uid}`, { requestedChanges: true, returned: false, newCommits: 0 });
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    ok: true,
+                    action: action === 'approve' ? 'approve' : 'request_changes',
+                    mr_id: mrId,
+                    user_id: uid,
+                    kanban: buildKanbanForUser(uid),
+                }));
+            };
+            if (delayMs > 0) {
+                setTimeout(respond, delayMs);
             } else {
-                mr.approvers = (mr.approvers || []).filter((a) => a.id !== uid);
-                reviewSignals.set(`${mr.id}:${uid}`, { requestedChanges: true, returned: false, newCommits: 0 });
+                respond();
             }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                ok: true,
-                action: action === 'approve' ? 'approve' : 'request_changes',
-                mr_id: mrId,
-                user_id: uid,
-                kanban: buildKanbanForUser(uid),
-            }));
         });
         return;
     }
@@ -1741,39 +1767,56 @@ const server = http.createServer((req, res) => {
             return;
         }
         readBody(req, (raw) => {
-            const input = JSON.parse(raw || '{}');
-            const wsId = Number(input.workspace_id || 0);
-            if (!(wsId > 0)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ ok: false, error: 'A valid numeric Toggl workspace_id is required.' }));
-                return;
-            }
-            const mins = input.duration_minutes > 0
-                ? Number(input.duration_minutes)
-                : Math.max(15, Math.ceil(Math.max(1, Number(input.elapsed_seconds) || 0) / 60));
-            const entry = {
-                id: 9000 + loggedTogglEntries.length + 1,
-                workspace_id: wsId,
-                project_id: input.project_id ? Number(input.project_id) : null,
-                description: input.description || '',
-                duration: mins * 60,
-                tags: input.tags || [],
+            const behavior = togglBehavior;
+            const delayMs = behavior && Number(behavior.delayMs) > 0 ? Number(behavior.delayMs) : 0;
+            const respond = () => {
+                if (behavior && Number(behavior.status) >= 400) {
+                    res.writeHead(Number(behavior.status), { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({
+                        ok: false,
+                        error: behavior.error || `Toggl API returned HTTP ${behavior.status}`,
+                    }));
+                    return;
+                }
+                const input = JSON.parse(raw || '{}');
+                const wsId = Number(input.workspace_id || 0);
+                if (!(wsId > 0)) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: false, error: 'A valid numeric Toggl workspace_id is required.' }));
+                    return;
+                }
+                const mins = input.duration_minutes > 0
+                    ? Number(input.duration_minutes)
+                    : Math.max(15, Math.ceil(Math.max(1, Number(input.elapsed_seconds) || 0) / 60));
+                const entry = {
+                    id: 9000 + loggedTogglEntries.length + 1,
+                    workspace_id: wsId,
+                    project_id: input.project_id ? Number(input.project_id) : null,
+                    description: input.description || '',
+                    duration: mins * 60,
+                    tags: input.tags || [],
+                };
+                loggedTogglEntries.push(entry);
+                res.writeHead(201, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    ok: true,
+                    duration_minutes: mins,
+                    duration_seconds: mins * 60,
+                    entry,
+                }));
             };
-            loggedTogglEntries.push(entry);
-            res.writeHead(201, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                ok: true,
-                duration_minutes: mins,
-                duration_seconds: mins * 60,
-                entry,
-            }));
+            if (delayMs > 0) {
+                setTimeout(respond, delayMs);
+            } else {
+                respond();
+            }
         });
         return;
     }
 
     if (url.pathname === '/__test/toggl' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ entries: loggedTogglEntries }));
+        res.end(JSON.stringify({ entries: loggedTogglEntries, reviewActionCalls }));
         return;
     }
 
@@ -2094,6 +2137,12 @@ const server = http.createServer((req, res) => {
                 } else {
                     pipelineStatusOverrides.set(targetId, patch.pipelineStatusOverride.payload);
                 }
+            }
+            if (patch.reviewActionBehavior !== undefined) {
+                reviewActionBehavior = patch.reviewActionBehavior;
+            }
+            if (patch.togglBehavior !== undefined) {
+                togglBehavior = patch.togglBehavior;
             }
             if (patch.mrPipelinePatch) {
                 const targetMr = fixture.mrs.find((m) => m.id === Number(patch.mrPipelinePatch.mrId));

@@ -2,7 +2,7 @@
 // Owner-locked left-to-right column order:
 //   1. Rejected (waiting for fixes)     [left]
 //   2. Needs my review                  [middle: Returned pinned at top + Show/Hide Drafts]
-//   3. Approved (Standup)               [right: includes merged MRs + Clear approved]
+//   3. Approved                         [right: includes merged MRs + Clear approved]
 
 import { normalizeCiState, renderCiPill } from './ci-status.js';
 import { createTargetMrPill } from './stacked.js';
@@ -113,7 +113,7 @@ export function saveWorkspaceView(view, storage = getLocalStorage()) {
  *  - Stale MRs (>60 days old) are excluded from `needs_review` by default unless `showStale` is true.
  *  - Returned-after-changes MRs are pinned strictly above untouched MRs in `needs_review`.
  *  - Draft MRs are filtered out of `needs_review` (and `authored`) when `hideDrafts` is true.
- *  - Approved (Standup) keeps open, stale, and already-merged MRs (approval takes precedence).
+ *  - Approved keeps open, stale, and already-merged MRs (approval takes precedence).
  */
 export function prepareKanbanColumns(kanbanPayload, hideDrafts = false, showStale = false) {
     if (!kanbanPayload || typeof kanbanPayload !== 'object') {
@@ -439,7 +439,7 @@ export function patchKanbanCardInPlace(container, mr, opts) {
 
 /**
  * Renders the 3-column Kanban board in the owner-locked left-to-right order:
- * Rejected -> Needs my review -> Approved (Standup).
+ * Rejected -> Needs my review -> Approved.
  *
  * When re-rendering for the same active reviewer, preserves the persistent
  * board shell and scrollable column containers, reconciling cards in-place
@@ -736,15 +736,15 @@ export function renderKanbanBoard(container, {
     reconcileKeyedChildren(needsBody, buildNeedsEntries());
     colNeeds.appendChild(needsBody);
 
-    // Column 3 (RIGHT): Approved (Standup) with Clear approved button
+    // Column 3 (RIGHT): Approved with Clear approved button
     const colApproved = el('section', 'kanban-col');
     colApproved.dataset.col = 'approved';
-    colApproved.setAttribute('aria-label', 'Approved (Standup)');
+    colApproved.setAttribute('aria-label', 'Approved');
     const appHead = el('div', 'kanban-col-head');
     const appTitleWrap = el('div', 'kanban-col-title-wrap');
     appTitleWrap.append(
         el('span', 'col-dot dot-ok'),
-        el('h2', 'kanban-col-title', 'Approved (Standup)'),
+        el('h2', 'kanban-col-title', 'Approved'),
         el('span', 'col-count', String(cols.approved.length)),
     );
     const clearBtn = el('button', 'btn btn-ghost btn-xs', 'Clear approved');
@@ -764,7 +764,7 @@ export function renderKanbanBoard(container, {
     reconcileKeyedChildren(appBody, buildApprovedEntries());
     colApproved.appendChild(appBody);
 
-    // Strictly locked left-to-right order: Rejected -> Needs my review -> Approved (Standup)
+    // Strictly locked left-to-right order: Rejected -> Needs my review -> Approved
     board.append(colRejected, colNeeds, colApproved);
     container.appendChild(board);
 }

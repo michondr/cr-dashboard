@@ -234,9 +234,22 @@ test('TogglTimerManager auto-starts, auto-pauses on MR switch/leave, and auto-re
         nowMs += 100_000;
         assert.equal(mgr.getElapsed(201), 60);
 
+        // Snapshot & restore preserves tracked seconds across optimistic failure rollback
+        const snap = mgr.snapshotSession(201);
+        assert.deepEqual(snap, { elapsedSec: 60, manuallyPaused: false });
+
         // Reset after log clears accumulator
         mgr.resetAfterLog(201);
         assert.equal(mgr.getElapsed(201), 0);
+
+        mgr.restoreSession(201, snap);
+        assert.equal(mgr.getElapsed(201), 60);
+        assert.equal(mgr.isRunning(201), false);
+        const resumedAfterRestore = mgr.enterMr(201);
+        assert.equal(resumedAfterRestore.resumed, true);
+        assert.equal(mgr.isRunning(201), true);
+        nowMs += 5_000;
+        assert.equal(mgr.getElapsed(201), 65);
     } finally {
         mgr.destroy();
     }

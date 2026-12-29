@@ -55,7 +55,7 @@ Validate every major UX decision in a realistic, interactive browser sandbox bef
 - **Target ergonomics:** Desktop-first (1280px–2560px) with full keyboard/vim productivity, while remaining laptop touchscreen-friendly (Pointer API drag-resizing for sidebar & table columns, smooth vertical scrolling, ≥36–40px comfortable touch targets).
 
 ### 3.3 Interactive Capabilities in the Prototype
-1. **Main Surface Switcher:** `Table` (with 100%-width snapping resizable/toggleable columns, Returned-after-changes highlight, markdown description tooltip) vs. `3-Column Kanban` ordered left-to-right as `Rejected (waiting for fixes)` → `Needs my review` (with Returned pinned at top + Show/Hide Drafts) → `Approved (Standup)` (with `Clear approved`).
+1. **Main Surface Switcher:** `Table` (with 100%-width snapping resizable/toggleable columns, Returned-after-changes highlight, markdown description tooltip) vs. `3-Column Kanban` ordered left-to-right as `Rejected (waiting for fixes)` → `Needs my review` (with Returned pinned at top + Show/Hide Drafts) → `Approved` (with `Clear approved`).
 2. **Collapsible, Resizable Right Sidebar:** Pointer-draggable splitter; tabs for `Leaderboard` (7 directional + optionally separated 3 neutral metrics, respecting `mean | median`) and `Graphs` (stacked scrollable charts with hover values).
 3. **Operations & Simulation Bar:** Incremental vs. Full refresh dropdown with animated progress, online users counter, **"Request a column"** modal + persistent shared header badge, and **"Simulate VPN Down"** trigger.
 4. **Interactive Smooth CR Viewer:** Commit-by-commit vertical stream (production → test separator → tests → commit boundary) + Squashed toggle, `Unified | Side-by-side` diff layout toggle, vim shortcuts (`j`/`k`, `Ctrl+d`/`u`, `n`/`p`, `s`, `?`), coverage gutter + toggleable missing-coverage warning, Sublime-style minimap (Left / Right / Hidden) with lazy-load progress toward 100% and clickable/draggable navigation that remains active after 100%, inline discussions (reply, resolve, add new comment), automatic continuous scroll + file-seen saving & scroll-through auto-marking with toggleable `localStorage` fallback notice, and Toggl live timer bar (auto-pause/resume on MR switch) + editable pre-filled Toggl log dialog with templates and `max(15 min, ceil(elapsed))` rounding.
@@ -136,7 +136,7 @@ Two distinct tokens with strict separation of read vs. write responsibilities:
 - **Watcher-Aware MR Refresh Priority Order:** Connected tabs heartbeat their selected reviewer + hidden users to `POST /api/presence/watch` (PostgreSQL `active_watchers`, 90s TTL, cleared on `beforeunload` beacon). On every dequeue, `RefreshQueueStore` dynamically ranks queued MRs across all currently watching users:
   1. **Tier 1:** Brand-new MRs discovered in GitLab not yet cached on the dashboard (`is_new = true`).
   2. **Tier 2:** Open MRs authored by any active watcher (non-stale first, then stale).
-  3. **Tier 3:** MRs on any active watcher's board left-to-right (excluding that watcher's hidden users; non-stale before stale): **Rejected** → **Needs my review** (**Returned after changes** first, then untouched) → **Approved (Standup)**.
+  3. **Tier 3:** MRs on any active watcher's board left-to-right (excluding that watcher's hidden users; non-stale before stale): **Rejected** → **Needs my review** (**Returned after changes** first, then untouched) → **Approved**.
   4. **Tier 4:** Remaining queued MRs (non-stale open first, then stale/rest). Multi-watcher takes the best (lowest) tier across all online watchers; with no active watchers, Tier 1 (new MRs) precedes active open MRs and the rest.
 - **Hidden-Author Skipping on Incremental Refresh:** During incremental refreshes (`POST /api/refresh?mode=incremental`), MRs authored by users present in the **intersection** of `hidden_users` across all active watchers (or `exclude_users` when 0 watchers are active) are skipped without enqueueing or making GitLab API calls (shrinking `Syncing… x/N` accordingly). When multiple teammates watch simultaneously, only authors hidden by *every* online watcher are skipped so no teammate loses data; **Full refresh** (`mode=full`) and nightly `app:sync` remain complete so unhiding a user later always has baseline data.
   - **Full refresh:** `POST /api/refresh?mode=full&user=<id>` — enqueues a full backfill/reconciliation through `app:refresh-worker` (projects, open MRs, merged MRs within `RETENTION_DAYS`, sub-resources, and stale pruning).
@@ -163,7 +163,7 @@ Replace v1's vertical 55%/45% split with a full-viewport horizontal split:
 |    returned-after-changes highlight)                 | ⋮ | Leaderboard (30d):     |
 |    OR                                                | ⋮ |  7 Directional Metrics |
 |  - 3-Column Kanban (for selected user):              | ⋮ |  + 3 Neutral (toggle)  |
-|    [Rejected] [Needs my review] [Approved (Standup)] | ⋮ |          OR            |
+|    [Rejected] [Needs my review] [Approved] | ⋮ |          OR            |
 |                                                      | ⋮ | Stacked uPlot Graphs   |
 |                                                      | ⋮ |  (vertical scroll)     |
 +------------------------------------------------------+---+------------------------+
@@ -202,7 +202,7 @@ When a specific user is selected in **My view**, the Kanban board renders three 
 
 1. **Rejected (waiting for fixes)** *(left)*
 2. **Needs my review** *(middle — Returned pinned at top + untouched MRs + Show stale)*
-3. **Approved (Standup)** *(right — with Clear approved)*
+3. **Approved** *(right — with Clear approved)*
 
 Unified top-bar toggle buttons (`Show my MRs` — selected ON by default — and `Hide drafts`, persisted in the same preference cookie + `localStorage` store as the user selector) control authored-MR visibility and draft filtering consistently across **both Table and Kanban** views (removing duplicate column/toolbar toggles). Active SSE refresh states (`.refresh-queued` / `.refresh-fetching`) apply to both Table rows and Kanban MR cards (rendered on Kanban cards with the same rotating conic-gradient border animation used by `CI: running` pills). When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
 
@@ -210,9 +210,9 @@ Unified top-bar toggle buttons (`Show my MRs` — selected ON by default — and
 
 For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$), evaluation precedence is:
 
-1. **Approved (Standup) — Right column (Highest Precedence):**
+1. **Approved — Right column (Highest Precedence):**
    - **Condition:** $U$ has an active approval on $M$ (OR $M$ was approved by $U$ and subsequently merged, and $M$ has not been cleared by $U$ via **Clear approved**).
-   - **Precedence Rule:** Approval **always overrides** open discussions or earlier change requests. If $U$ approves an MR that still has unresolved discussions, it belongs in **Approved (Standup)**, not Rejected or Needs my review.
+   - **Precedence Rule:** Approval **always overrides** open discussions or earlier change requests. If $U$ approves an MR that still has unresolved discussions, it belongs in **Approved**, not Rejected or Needs my review.
    - **Standup retention:** Already-merged MRs approved by $U$ remain visible here (badged `Merged`) so the reviewer has an instant daily standup list until clicking **Clear approved** (persisted per user in PostgreSQL `standup_cleared_at` / cleared MR IDs).
 
 2. **Rejected (waiting for fixes) — Left column:**
@@ -222,7 +222,7 @@ For the selected reviewer $U$ and each MR $M$ (where $M.\text{author} \neq U$), 
      AND **no newer commit SHA** has been pushed to $M$ since $U$'s latest request-changes / unresolved-discussion timestamp.
 
 3. **Needs my review — Middle column:**
-   - **Condition:** Not in Approved, not in Rejected, $M$ is `opened`, respecting both the **Show stale** toggle (default **OFF** — stale MRs older than `STALE_DAYS = 60` do not require the user's review/approval by default, and `/api/kanban` / `/api/data` support `?include_stale=0|1`) and the **Show/Hide Drafts** toggle. Already-approved stale MRs remain unaffected in **Approved (Standup)** until **Clear approved**.
+   - **Condition:** Not in Approved, not in Rejected, $M$ is `opened`, respecting both the **Show stale** toggle (default **OFF** — stale MRs older than `STALE_DAYS = 60` do not require the user's review/approval by default, and `/api/kanban` / `/api/data` support `?include_stale=0|1`) and the **Show/Hide Drafts** toggle. Already-approved stale MRs remain unaffected in **Approved** until **Clear approved**.
    - **Two sub-groups inside the column:**
      - **Returned after changes (pinned at the top):** MRs where $U$ gave native GitLab `Request changes` OR started an unresolved discussion thread, **AND a newer commit SHA arrived afterward** (`latest_commit.committed_date > user_last_rejection_at` or `head_sha !== sha_at_rejection`). Rendered with a prominent `Returned after changes` badge + commit delta indicator (e.g., `+2 new commits`).
      - **New / untouched MRs:** Remaining open MRs waiting for $U$'s first review, sorted oldest-waiting or newest-first.

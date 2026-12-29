@@ -848,9 +848,7 @@ async function refetchAndPatchRow(mrId) {
                     onApproveMr: (item) => submitReviewAction(item, 'approve'),
                     onRequestChangesMr: (item) => submitReviewAction(item, 'request_changes'),
                     onOpenMr: (item) => {
-                        if (crViewer) {
-                            crViewer.open(item);
-                        }
+                        void openMrInCrViewer(item);
                     },
                     onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
                     elapsedSec: togglTimer ? togglTimer.getElapsed(mr.id) : 0,
@@ -1163,9 +1161,7 @@ function renderKanban() {
         onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
         onRequestChangesMr: (mr) => submitReviewAction(mr, 'request_changes'),
         onOpenMr: (mr) => {
-            if (crViewer) {
-                crViewer.open(mr);
-            }
+            void openMrInCrViewer(mr);
         },
         onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
         getMrTimerElapsed: (mrId) => (togglTimer ? togglTimer.getElapsed(mrId) : 0),
@@ -1179,41 +1175,10 @@ async function openTargetMrByRef(targetMr) {
     if (!targetMr || targetMr.id == null) return;
     const targetId = Number(targetMr.id);
 
-    const findInCurrentData = () => {
-        if (!chartData) return null;
-        for (const m of chartData.mrs || []) {
-            if (Number(m.id) === targetId) return m;
-        }
-        const kb = chartData.kanban;
-        if (kb) {
-            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.authored]) {
-                for (const m of list || []) {
-                    if (Number(m.id) === targetId) return m;
-                }
-            }
-        }
-        return null;
-    };
-
-    const localMr = findInCurrentData();
-    if (localMr && crViewer) {
-        await crViewer.open(localMr);
+    const found = await findOrFetchMrById(targetId);
+    if (found && crViewer) {
+        await openMrInCrViewer(found, { historyMode: 'push' });
         return;
-    }
-
-    if (crViewer) {
-        try {
-            const resp = await fetch(`/api/mr/${encodeURIComponent(String(targetId))}`);
-            if (resp.ok) {
-                const body = await resp.json().catch(() => null);
-                if (body && body.mr) {
-                    await crViewer.open(body.mr);
-                    return;
-                }
-            }
-        } catch {
-            // Fall through to GitLab link fallback
-        }
     }
 
     if (targetMr.web_url) {
@@ -1250,14 +1215,17 @@ async function clearStandupApproved() {
     }
 }
 
-async function submitReviewAction(mr, action) {
+async function submitReviewAction(mr, action, { silent = false, openSettingsOnAuthError = true } = {}) {
     const pat = loadPersonalPat().trim();
     if (!pat) {
-        showToast('Personal GitLab PAT required — add it in Settings → Connections & Auth.', 'warn');
-        if (phase2Ui) {
+        const msg = 'Personal GitLab PAT required — add it in Settings → Connections & Auth.';
+        if (!silent) {
+            showToast(msg, 'warn');
+        }
+        if (openSettingsOnAuthError && phase2Ui) {
             phase2Ui.openSettingsModal('gitlab', false);
         }
-        return;
+        return { ok: false, authError: true, error: msg };
     }
 
     busyMrIds.add(mr.id);
@@ -1279,39 +1247,52 @@ async function submitReviewAction(mr, action) {
         });
         const body = await response.json().catch(() => ({}));
 
-        if (body.vpn_down && phase2Ui) {
-            phase2Ui.handleHealthEvent({
-                reachable: false,
-                vpn_down: true,
-                auth_error: false,
-                status_code: body.status_code || response.status,
-                error: body.error || 'GitLab unreachable — VPN may be down.',
-                checked_at: new Date().toISOString(),
-            });
-            return;
+        if (body.vpn_down) {
+            const errMsg = body.error || 'GitLab unreachable — VPN may be down.';
+            if (phase2Ui) {
+                phase2Ui.handleHealthEvent({
+                    reachable: false,
+                    vpn_down: true,
+                    auth_error: false,
+                    status_code: body.status_code || response.status,
+                    error: errMsg,
+                    checked_at: new Date().toISOString(),
+                });
+            }
+            return { ok: false, vpnDown: true, error: errMsg };
         }
 
         if (!response.ok || !body.ok) {
-            showToast(body.error || `Action failed (HTTP ${response.status})`, 'fail');
-            if (body.auth_error && phase2Ui) {
+            const errMsg = body.error || `Action failed (HTTP ${response.status})`;
+            if (!silent) {
+                showToast(errMsg, 'fail');
+            }
+            if (body.auth_error && openSettingsOnAuthError && phase2Ui) {
                 phase2Ui.openSettingsModal('gitlab', false);
             }
-            return;
+            return { ok: false, authError: Boolean(body.auth_error), error: errMsg };
         }
 
         if (chartData && body.kanban) {
             chartData.kanban = body.kanban;
         }
-        showToast(
-            action === 'approve'
-                ? `Approved !${mr.iid} — moved to Approved (Standup).`
-                : `Requested changes on !${mr.iid} — moved to Rejected.`,
-            action === 'approve' ? 'ok' : 'warn',
-        );
+        if (!silent) {
+            showToast(
+                action === 'approve'
+                    ? `Approved !${mr.iid} — moved to Approved.`
+                    : `Requested changes on !${mr.iid} — moved to Rejected.`,
+                action === 'approve' ? 'ok' : 'warn',
+            );
+        }
         lastRenderedFingerprint = null;
         await loadData(state.bucket);
+        return { ok: true };
     } catch (error) {
-        showToast(`Review action failed: ${error.message}`, 'fail');
+        const errMsg = `Review action failed: ${error.message}`;
+        if (!silent) {
+            showToast(errMsg, 'fail');
+        }
+        return { ok: false, error: errMsg };
     } finally {
         busyMrIds.delete(mr.id);
         renderKanban();
@@ -1618,7 +1599,100 @@ function setUrlUser(userId) {
     } else {
         url.searchParams.delete('user');
     }
-    history.replaceState(null, '', url.toString());
+    history.replaceState(history.state, '', url.toString());
+}
+
+const recentlyOpenedMrs = new Map();
+let pendingInitialMrId = null;
+let popstateToken = 0;
+
+function readMrIdFromUrl(search = window.location.search) {
+    const raw = new URLSearchParams(search).get('mr');
+    if (!raw || !/^\d+$/.test(raw)) return null;
+    const id = Number(raw);
+    return id > 0 ? id : null;
+}
+
+function syncUrlMr(mrId, { mode = 'push' } = {}) {
+    if (mode === 'none') return;
+    const targetId = mrId != null && Number(mrId) > 0 ? Number(mrId) : null;
+    const currentId = readMrIdFromUrl();
+    if (targetId === currentId) {
+        if (mode === 'replace') {
+            history.replaceState({ ...(history.state || {}), mrId: targetId }, '', window.location.href);
+        }
+        return;
+    }
+    const url = new URL(window.location.href);
+    if (targetId !== null) {
+        url.searchParams.set('mr', String(targetId));
+    } else {
+        url.searchParams.delete('mr');
+    }
+    const nextState = { ...(history.state || {}), mrId: targetId };
+    if (mode === 'replace') {
+        history.replaceState(nextState, '', url.toString());
+    } else {
+        history.pushState(nextState, '', url.toString());
+    }
+}
+
+function findLocalMrById(mrId) {
+    const targetId = Number(mrId);
+    if (!targetId) return null;
+    if (chartData) {
+        for (const m of chartData.mrs || []) {
+            if (Number(m.id) === targetId) return m;
+        }
+        const kb = chartData.kanban;
+        if (kb) {
+            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.authored]) {
+                for (const m of list || []) {
+                    if (Number(m.id) === targetId) return m;
+                }
+            }
+        }
+    }
+    return recentlyOpenedMrs.get(targetId) || null;
+}
+
+async function findOrFetchMrById(mrId) {
+    const local = findLocalMrById(mrId);
+    if (local) return local;
+    try {
+        const resp = await fetch(`/api/mr/${encodeURIComponent(String(mrId))}?include_stale=1`);
+        if (resp.ok) {
+            const body = await resp.json().catch(() => null);
+            if (body && body.mr) {
+                recentlyOpenedMrs.set(Number(body.mr.id), body.mr);
+                return body.mr;
+            }
+        }
+    } catch {
+        // Ignore network errors here; caller handles null
+    }
+    return null;
+}
+
+async function openMrInCrViewer(mr, { historyMode = 'push' } = {}) {
+    if (!crViewer || !mr || mr.id == null) return;
+    recentlyOpenedMrs.set(Number(mr.id), mr);
+    syncUrlMr(mr.id, { mode: historyMode });
+    await crViewer.open(mr);
+}
+
+async function openMrByIdFromUrl(mrId, { historyMode = 'replace', popToken = null } = {}) {
+    if (!crViewer || !mrId) return;
+    const mr = await findOrFetchMrById(mrId);
+    if (popToken !== null && popToken !== popstateToken) {
+        return;
+    }
+    if (mr) {
+        await openMrInCrViewer(mr, { historyMode });
+        return;
+    }
+    syncUrlMr(null, { mode: 'replace' });
+    showToast(`Merge request #${mrId} was not found.`, 'warn');
 }
 
 function el(tag, className, text) {
@@ -1903,7 +1977,7 @@ function renderMrCell(colKey, mr) {
                 if (crViewer) {
                     e.preventDefault();
                     e.stopPropagation();
-                    crViewer.open(mr);
+                    void openMrInCrViewer(mr);
                 }
             });
             title.appendChild(titleLink);
@@ -2033,7 +2107,7 @@ function renderMrCell(colKey, mr) {
             commitButton.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (crViewer && !e.metaKey && !e.ctrlKey) {
-                    crViewer.open(mr);
+                    void openMrInCrViewer(mr);
                     return;
                 }
                 for (const url of mr.commit_diff_urls) {
@@ -2092,7 +2166,7 @@ function renderMrRow(mr, dimmed) {
             return;
         }
         if (crViewer) {
-            crViewer.open(mr);
+            void openMrInCrViewer(mr);
         }
     });
 
@@ -3099,7 +3173,25 @@ function resetZoom() {
     }
 
     if (state.bucket !== 'day') {
-        loadData('day');
+        pendingInitialMrId = readMrIdFromUrl();
+    window.addEventListener('popstate', async () => {
+        const token = ++popstateToken;
+        pendingInitialMrId = null;
+        closeTogglModal();
+        const targetMrId = readMrIdFromUrl();
+        if (targetMrId === null) {
+            if (crViewer && crViewer.isOpen()) {
+                await crViewer.close({ historyMode: 'none' });
+            }
+            return;
+        }
+        if (crViewer && crViewer.isOpen() && Number(crViewer.mr?.id) === targetMrId) {
+            return;
+        }
+        await openMrByIdFromUrl(targetMrId, { historyMode: 'none', popToken: token });
+    });
+
+    loadData('day');
     }
 }
 
@@ -3230,6 +3322,14 @@ async function loadData(bucket) {
         chartData = data;
         syncOpenCrViewerFromList(data.mrs);
         renderAll(data);
+
+        if (pendingInitialMrId !== null) {
+            const targetMrId = pendingInitialMrId;
+            pendingInitialMrId = null;
+            if (readMrIdFromUrl() === targetMrId) {
+                void openMrByIdFromUrl(targetMrId, { historyMode: 'replace' });
+            }
+        }
     } catch (error) {
         showError(`Failed to load data: ${error.message}`);
     }
@@ -3389,16 +3489,22 @@ function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
     }
 }
 
-function openTogglLogModal(mr, action) {
-    pendingTogglAction = { mr, action };
+function openTogglLogModal(mr, action, options = {}) {
+    const gitlabDone = Boolean(options.gitlabDone);
+    const restoreFormState = options.restoreFormState || null;
+    const errorMessage = typeof options.errorMessage === 'string' ? options.errorMessage : '';
+    pendingTogglAction = { mr, action, gitlabDone };
     const cfg = loadTogglConfig();
-    const elapsedSec = togglTimer ? togglTimer.getElapsed(mr.id) : 0;
+    const elapsedSec = Number.isFinite(options.elapsedSecOverride)
+        ? Math.max(0, Number(options.elapsedSecOverride))
+        : (togglTimer ? togglTimer.getElapsed(mr.id) : 0);
     const roundedMin = roundBillableMinutes(elapsedSec);
     const modal = document.getElementById('toggl-modal');
     const sub = document.getElementById('toggl-modal-subtitle');
     const callout = document.getElementById('toggl-rounding-callout');
     const tplSel = document.getElementById('toggl-tpl-select');
     const wsSel = document.getElementById('toggl-ws-select');
+    const wsManual = document.getElementById('toggl-ws-manual');
     const projSel = document.getElementById('toggl-project-select');
     const projInput = document.getElementById('toggl-project-input');
     const minInput = document.getElementById('toggl-minutes-input');
@@ -3408,7 +3514,7 @@ function openTogglLogModal(mr, action) {
     const skipBtn = document.getElementById('btn-toggl-skip');
     if (!modal || !tplSel || !projInput || !minInput || !descInput || !tagsInput) return;
 
-    setTogglModalError('');
+    setTogglModalError(errorMessage);
 
     const myDiscWrap = document.getElementById('toggl-my-discussions');
     if (myDiscWrap) {
@@ -3783,23 +3889,30 @@ function openTogglLogModal(mr, action) {
         }
     }
 
-    const actionLabel = action === 'approve'
-        ? 'Approve MR & log time'
-        : action === 'request_changes'
-            ? 'Request changes & log time'
-            : 'Finish & log review round';
+    const actionLabel = gitlabDone
+        ? (action === 'approve' ? 'Approved on GitLab — retry Toggl log' : 'Changes requested on GitLab — retry Toggl log')
+        : (action === 'approve'
+            ? 'Approve MR & log time'
+            : action === 'request_changes'
+                ? 'Request changes & log time'
+                : 'Finish & log review round');
     if (sub) sub.textContent = `${actionLabel} · !${mr.iid} ${mr.jira_ticket || ''}`;
     if (submitBtn) {
-        submitBtn.textContent = action === 'approve'
-            ? 'Approve & Log to Toggl'
-            : action === 'request_changes'
-                ? 'Request Changes & Log'
-                : 'Log to Toggl';
+        submitBtn.disabled = false;
+        submitBtn.textContent = gitlabDone
+            ? 'Retry Toggl log'
+            : (action === 'approve'
+                ? 'Approve & Log to Toggl'
+                : action === 'request_changes'
+                    ? 'Request Changes & Log'
+                    : 'Log to Toggl');
     }
     if (skipBtn) {
-        skipBtn.textContent = action === 'log_only'
-            ? 'Cancel'
-            : `Skip Toggl & ${action === 'approve' ? 'Approve' : 'Request changes'}`;
+        skipBtn.textContent = gitlabDone
+            ? 'Skip Toggl'
+            : (action === 'log_only'
+                ? 'Cancel'
+                : `Skip Toggl & ${action === 'approve' ? 'Approve' : 'Request changes'}`);
     }
 
     if (callout) {
@@ -3880,6 +3993,34 @@ function openTogglLogModal(mr, action) {
     applyTemplate();
     populateTogglModalSelectors(cfg, true);
 
+    if (restoreFormState) {
+        if (restoreFormState.templateId && [...tplSel.options].some((o) => o.value === restoreFormState.templateId)) {
+            tplSel.value = restoreFormState.templateId;
+        }
+        if (restoreFormState.minutes > 0) {
+            minInput.value = String(restoreFormState.minutes);
+        }
+        if (typeof restoreFormState.project === 'string') {
+            projInput.value = restoreFormState.project;
+        }
+        if (typeof restoreFormState.description === 'string') {
+            descInput.value = restoreFormState.description;
+        }
+        if (typeof restoreFormState.tags === 'string') {
+            tagsInput.value = restoreFormState.tags;
+        }
+        if (wsSel && !wsSel.hidden && restoreFormState.wsSelectValue && [...wsSel.options].some((o) => o.value === restoreFormState.wsSelectValue)) {
+            wsSel.value = restoreFormState.wsSelectValue;
+        }
+        if (wsManual && !wsManual.hidden && typeof restoreFormState.wsManualValue === 'string') {
+            wsManual.value = restoreFormState.wsManualValue;
+        }
+        populateTogglModalSelectors(cfg, true);
+        if (projSel && !projSel.hidden && restoreFormState.projectSelectValue && [...projSel.options].some((o) => o.value === restoreFormState.projectSelectValue)) {
+            projSel.value = restoreFormState.projectSelectValue;
+        }
+    }
+
     modal.hidden = false;
 
     if ((cfg.token || '').trim() && (cfg.workspaces || []).length === 0) {
@@ -3898,6 +4039,213 @@ function closeTogglModal() {
     const modal = document.getElementById('toggl-modal');
     if (modal) modal.hidden = true;
     pendingTogglAction = null;
+}
+
+function snapshotReviewModalForm(pending, logToToggl) {
+    const mr = pending.mr;
+    return {
+        mr,
+        action: pending.action,
+        gitlabDone: Boolean(pending.gitlabDone),
+        logToToggl: Boolean(logToToggl),
+        elapsedSeconds: togglTimer ? togglTimer.getElapsed(mr.id) : 0,
+        timerSnapshot: togglTimer ? togglTimer.snapshotSession(mr.id) : null,
+        formState: {
+            templateId: document.getElementById('toggl-tpl-select')?.value || '',
+            minutes: Math.max(1, Number(document.getElementById('toggl-minutes-input')?.value) || 15),
+            project: (document.getElementById('toggl-project-input')?.value || '').trim(),
+            projectSelectValue: document.getElementById('toggl-project-select')?.value || '',
+            description: (document.getElementById('toggl-desc-input')?.value || '').trim(),
+            tags: (document.getElementById('toggl-tags-input')?.value || '').trim(),
+            wsSelectValue: document.getElementById('toggl-ws-select')?.value || '',
+            wsManualValue: (document.getElementById('toggl-ws-manual')?.value || '').trim(),
+        },
+    };
+}
+
+function recoverFailedReviewSubmission(snapshot, { gitlabDone, errorMessage }) {
+    const mr = snapshot.mr;
+    if (togglTimer && snapshot.timerSnapshot) {
+        togglTimer.restoreSession(mr.id, snapshot.timerSnapshot);
+    }
+
+    const doneVerb = snapshot.action === 'approve' ? 'Approved' : 'Requested changes';
+    const failPrefix = gitlabDone
+        ? `${doneVerb} on GitLab, but Toggl failed: `
+        : '';
+    const fullError = `${failPrefix}${errorMessage}`;
+    showToast(fullError, 'fail');
+
+    const reopenModal = () => {
+        openTogglLogModal(mr, snapshot.action, {
+            gitlabDone,
+            restoreFormState: snapshot.formState,
+            elapsedSecOverride: snapshot.elapsedSeconds,
+            errorMessage: fullError,
+        });
+    };
+
+    if (snapshot.action !== 'log_only' && crViewer) {
+        const alreadyOnSameMr = crViewer.isOpen() && Number(crViewer.mr?.id) === Number(mr.id);
+        if (!alreadyOnSameMr) {
+            void openMrInCrViewer(mr, { historyMode: 'replace' });
+        }
+    }
+    reopenModal();
+}
+
+async function executeOptimisticReviewSubmission(snapshot) {
+    const { mr, action, logToToggl, formState, elapsedSeconds } = snapshot;
+    const isReviewAction = action === 'approve' || action === 'request_changes';
+    let gitlabDone = Boolean(snapshot.gitlabDone);
+    let cfg = loadTogglConfig();
+    const token = (cfg.token || '').trim();
+    const willPostToggl = logToToggl && Boolean(token);
+
+    // 1. Immediately close BOTH modal and CR Viewer (zero spinner wait!)
+    closeTogglModal();
+    if (isReviewAction && crViewer && crViewer.isOpen()) {
+        await crViewer.close({ immediate: true });
+    }
+
+    // 2. Show subtle non-blocking in-flight status toast
+    if (gitlabDone && willPostToggl) {
+        showToast(`Retrying Toggl log (${formState.minutes}m) for !${mr.iid}…`, 'info');
+    } else if (isReviewAction) {
+        const verb = action === 'approve' ? 'Approving' : 'Requesting changes on';
+        const suffix = willPostToggl ? ` & logging ${formState.minutes}m to Toggl…` : '…';
+        showToast(`${verb} !${mr.iid}${suffix}`, 'info');
+    } else if (willPostToggl) {
+        showToast(`Logging ${formState.minutes}m to Toggl for !${mr.iid}…`, 'info');
+    }
+
+    // 3. Execute GitLab review action first (skip if already completed on a previous attempt)
+    if (isReviewAction && !gitlabDone) {
+        const glResult = await submitReviewAction(mr, action, {
+            silent: true,
+            openSettingsOnAuthError: false,
+        });
+        if (!glResult.ok) {
+            recoverFailedReviewSubmission(snapshot, {
+                gitlabDone: false,
+                errorMessage: glResult.error || 'GitLab review action failed.',
+            });
+            return;
+        }
+        gitlabDone = true;
+    }
+
+    // 4. Execute Toggl time-entry logging if requested
+    let loggedToggl = false;
+    let skippedNoTogglToken = false;
+    if (logToToggl) {
+        if (!token) {
+            skippedNoTogglToken = true;
+        } else {
+            let wsNumeric = null;
+            if (/^\d+$/.test(formState.wsSelectValue)) {
+                wsNumeric = Number(formState.wsSelectValue);
+            } else if (/^\d+$/.test(formState.wsManualValue)) {
+                wsNumeric = Number(formState.wsManualValue);
+            } else {
+                wsNumeric = resolveTogglWorkspaceId(cfg);
+            }
+
+            if (!wsNumeric) {
+                const fetched = await fetchAndStoreTogglMetadata(token);
+                if (fetched.ok) {
+                    cfg = fetched.cfg;
+                    wsNumeric = resolveTogglWorkspaceId(cfg);
+                } else {
+                    recoverFailedReviewSubmission(snapshot, {
+                        gitlabDone,
+                        errorMessage: fetched.error || 'Failed to load Toggl workspace metadata.',
+                    });
+                    return;
+                }
+            }
+
+            if (!wsNumeric) {
+                recoverFailedReviewSubmission(snapshot, {
+                    gitlabDone,
+                    errorMessage: 'No valid numeric Toggl workspace ID selected. Click "Load from Toggl" or set your workspace in Settings → Toggl & Templates.',
+                });
+                return;
+            }
+
+            const explicitProjId = /^\d+$/.test(formState.projectSelectValue)
+                ? Number(formState.projectSelectValue)
+                : null;
+            const resolvedProjId = explicitProjId || resolveTogglProjectId(formState.project, cfg.projects, wsNumeric);
+
+            const payload = {
+                workspace_id: wsNumeric,
+                description: formState.description,
+                tags: formState.tags,
+                duration_minutes: formState.minutes,
+                elapsed_seconds: elapsedSeconds > 0 ? elapsedSeconds : formState.minutes * 60,
+            };
+            if (resolvedProjId && resolvedProjId > 0) {
+                payload.project_id = resolvedProjId;
+            }
+
+            try {
+                triggerApiShot('toggl');
+                const resp = await fetch('/api/toggl/time-entries', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Toggl-Token': token,
+                    },
+                    body: JSON.stringify(payload),
+                });
+                const body = await resp.json().catch(() => ({}));
+                if (!resp.ok || !body.ok) {
+                    recoverFailedReviewSubmission(snapshot, {
+                        gitlabDone,
+                        errorMessage: body.error || `Toggl logging failed (HTTP ${resp.status})`,
+                    });
+                    return;
+                }
+                loggedToggl = true;
+            } catch (err) {
+                recoverFailedReviewSubmission(snapshot, {
+                    gitlabDone,
+                    errorMessage: `Toggl logging failed: ${err.message}`,
+                });
+                return;
+            }
+        }
+    }
+
+    // 5. Full success: clear paused timer and show crisp completion toast
+    if (togglTimer) {
+        togglTimer.resetAfterLog(mr.id);
+    }
+    if (!isReviewAction && crViewer && crViewer.isOpen()) {
+        crViewer.updateTimerDisplay();
+    }
+
+    const projLabel = formState.project ? ` [${formState.project}]` : '';
+    if (isReviewAction) {
+        const doneLabel = action === 'approve' ? `Approved !${mr.iid}` : `Requested changes on !${mr.iid}`;
+        if (loggedToggl) {
+            showToast(`${doneLabel} · logged ${formState.minutes}m to Toggl${projLabel}`, action === 'approve' ? 'ok' : 'warn');
+        } else if (skippedNoTogglToken) {
+            showToast(`${doneLabel} (no Toggl token configured — skipped Toggl log).`, 'warn');
+        } else {
+            showToast(
+                action === 'approve'
+                    ? `${doneLabel} — moved to Approved.`
+                    : `${doneLabel} — moved to Rejected.`,
+                action === 'approve' ? 'ok' : 'warn',
+            );
+        }
+    } else if (loggedToggl) {
+        showToast(`Logged ${formState.minutes}m to Toggl${projLabel}: "${formState.description}"`, 'ok');
+    } else if (skippedNoTogglToken) {
+        showToast('No Toggl API token configured in Settings — skipped Toggl POST.', 'warn');
+    }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -3965,7 +4313,8 @@ document.addEventListener('DOMContentLoaded', () => {
             getAllUsers: () => allUsers,
             getJiraUrl: () => state.jiraUrl || '',
             togglTimer,
-            onClose: () => {
+            onClose: ({ historyMode = 'push' } = {}) => {
+                syncUrlMr(null, { mode: historyMode });
                 if (state.view === VIEW_KANBAN && chartData) {
                     renderKanban();
                 }
@@ -4061,117 +4410,42 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     if (togglSkip) {
-        togglSkip.addEventListener('click', async () => {
+        togglSkip.addEventListener('click', () => {
             const pending = pendingTogglAction;
-            closeTogglModal();
-            if (pending && pending.action !== 'log_only') {
-                await submitReviewAction(pending.mr, pending.action);
-                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
-                if (crViewer && crViewer.isOpen()) await crViewer.close();
+            if (!pending) {
+                closeTogglModal();
+                return;
             }
+            if (pending.action === 'log_only') {
+                closeTogglModal();
+                return;
+            }
+            if (pending.gitlabDone) {
+                closeTogglModal();
+                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
+                if (crViewer && crViewer.isOpen()) {
+                    void crViewer.close({ immediate: true });
+                }
+                showToast(
+                    pending.action === 'approve'
+                        ? `Approved !${pending.mr.iid} (skipped Toggl log).`
+                        : `Requested changes on !${pending.mr.iid} (skipped Toggl log).`,
+                    pending.action === 'approve' ? 'ok' : 'warn',
+                );
+                return;
+            }
+            const snapshot = snapshotReviewModalForm(pending, false);
+            void executeOptimisticReviewSubmission(snapshot);
         });
     }
     if (togglForm) {
-        togglForm.addEventListener('submit', async (e) => {
+        togglForm.addEventListener('submit', (e) => {
             e.preventDefault();
             const pending = pendingTogglAction;
             if (!pending) return;
             setTogglModalError('');
-            let cfg = loadTogglConfig();
-            const minutes = Math.max(1, Number(document.getElementById('toggl-minutes-input')?.value) || 15);
-            const project = (document.getElementById('toggl-project-input')?.value || '').trim();
-            const description = (document.getElementById('toggl-desc-input')?.value || '').trim();
-            const tags = (document.getElementById('toggl-tags-input')?.value || '').trim();
-            const wsSel = document.getElementById('toggl-ws-select');
-            const wsManual = document.getElementById('toggl-ws-manual');
-            const projSel = document.getElementById('toggl-project-select');
-
-            const submitBtn = document.getElementById('btn-toggl-submit');
-            if (submitBtn) submitBtn.disabled = true;
-
-            try {
-                const token = (cfg.token || '').trim();
-                if (token) {
-                    let wsNumeric = null;
-                    if (wsSel && !wsSel.hidden && /^\d+$/.test(wsSel.value)) {
-                        wsNumeric = Number(wsSel.value);
-                    } else if (wsManual && !wsManual.hidden && /^\d+$/.test(wsManual.value.trim())) {
-                        wsNumeric = Number(wsManual.value.trim());
-                    } else {
-                        wsNumeric = resolveTogglWorkspaceId(cfg);
-                    }
-
-                    if (!wsNumeric) {
-                        const fetched = await fetchAndStoreTogglMetadata(token);
-                        if (fetched.ok) {
-                            cfg = fetched.cfg;
-                            populateTogglModalSelectors(cfg, true);
-                            wsNumeric = resolveTogglWorkspaceId(cfg);
-                        } else if (fetched.error) {
-                            setTogglModalError(fetched.error);
-                            showToast(fetched.error, 'fail');
-                            return;
-                        }
-                    }
-
-                    if (!wsNumeric) {
-                        const msg = 'No valid numeric Toggl workspace ID selected. Click "Load from Toggl" or set your workspace in Settings → Toggl & Templates.';
-                        setTogglModalError(msg);
-                        showToast(msg, 'fail');
-                        return;
-                    }
-
-                    const explicitProjId = projSel && !projSel.hidden && /^\d+$/.test(projSel.value)
-                        ? Number(projSel.value)
-                        : null;
-                    const resolvedProjId = explicitProjId || resolveTogglProjectId(project, cfg.projects, wsNumeric);
-
-                    const payload = {
-                        workspace_id: wsNumeric,
-                        description,
-                        tags,
-                        duration_minutes: minutes,
-                        elapsed_seconds: togglTimer ? togglTimer.getElapsed(pending.mr.id) : minutes * 60,
-                    };
-                    if (resolvedProjId && resolvedProjId > 0) {
-                        payload.project_id = resolvedProjId;
-                    }
-
-                    triggerApiShot('toggl');
-                    const resp = await fetch('/api/toggl/time-entries', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'X-Toggl-Token': token,
-                        },
-                        body: JSON.stringify(payload),
-                    });
-                    const body = await resp.json().catch(() => ({}));
-                    if (!resp.ok || !body.ok) {
-                        const errMsg = body.error || `Toggl logging failed (HTTP ${resp.status})`;
-                        setTogglModalError(errMsg);
-                        showToast(errMsg, 'fail');
-                        return;
-                    }
-                    const projLabel = project ? ` [${project}]` : '';
-                    showToast(`Logged ${minutes}m to Toggl${projLabel}: "${description}"`, 'ok');
-                } else {
-                    showToast('No Toggl API token configured in Settings — skipped Toggl POST.', 'warn');
-                }
-
-                closeTogglModal();
-                if (pending.action !== 'log_only') {
-                    await submitReviewAction(pending.mr, pending.action);
-                }
-                if (togglTimer) togglTimer.resetAfterLog(pending.mr.id);
-                if (pending.action !== 'log_only' && crViewer && crViewer.isOpen()) {
-                    await crViewer.close();
-                } else if (crViewer && crViewer.isOpen()) {
-                    crViewer.updateTimerDisplay();
-                }
-            } finally {
-                if (submitBtn) submitBtn.disabled = false;
-            }
+            const snapshot = snapshotReviewModalForm(pending, true);
+            void executeOptimisticReviewSubmission(snapshot);
         });
     }
 
@@ -4396,6 +4670,24 @@ document.addEventListener('DOMContentLoaded', () => {
         tickSyncStatus();
         tickRefreshCountdown();
     }, 1000);
+
+    pendingInitialMrId = readMrIdFromUrl();
+    window.addEventListener('popstate', async () => {
+        const token = ++popstateToken;
+        pendingInitialMrId = null;
+        closeTogglModal();
+        const targetMrId = readMrIdFromUrl();
+        if (targetMrId === null) {
+            if (crViewer && crViewer.isOpen()) {
+                await crViewer.close({ historyMode: 'none' });
+            }
+            return;
+        }
+        if (crViewer && crViewer.isOpen() && Number(crViewer.mr?.id) === targetMrId) {
+            return;
+        }
+        await openMrByIdFromUrl(targetMrId, { historyMode: 'none', popToken: token });
+    });
 
     loadData('day');
     loadLeaderboard();

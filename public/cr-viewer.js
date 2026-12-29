@@ -1264,7 +1264,7 @@ export class CrViewerController {
         };
     }
 
-    async close() {
+    async close({ immediate = false, historyMode = 'push' } = {}) {
         if (!this.mr) return;
         this.stopKeyScrollLoop();
         this.stopPipelinePolling();
@@ -1278,7 +1278,16 @@ export class CrViewerController {
         this.savedCheckpointTarget = null;
         this.preserveCheckpointOnJump = false;
         if (this.checkpointLoaded && !this.isRestoringScroll) {
-            await this.persistCheckpointImmediate();
+            if (immediate) {
+                if (this.checkpoint) {
+                    const payload = this.buildCheckpointPayload();
+                    this.checkpoint = { ...this.checkpoint, ...payload };
+                    this.saveLocalCheckpoint(this.mr.id, this.checkpoint);
+                }
+                this.flushCheckpointBeacon();
+            } else {
+                await this.persistCheckpointImmediate();
+            }
         }
         this.openToken++;
         this.diffToken++;
@@ -1303,7 +1312,7 @@ export class CrViewerController {
         this.fileAnchors = [];
         this.root.hidden = true;
         document.body.classList.remove('cr-open');
-        this.deps.onClose();
+        this.deps.onClose({ historyMode });
     }
 
     updateTimerDisplay() {

@@ -7,7 +7,7 @@ A self-hosted **GitLab Code Review Dashboard** built with **Symfony 7.4 (PHP 8.5
 ## Visual Tour
 
 ### 3-Column Reviewer Kanban & 30-Day Leaderboard
-Left-to-right **Rejected → Needs my review** (*Returned after changes* pinned at the top + *Show stale* toggle) **→ Approved (Standup)** (retaining merged MRs until *Clear approved*), compact cards with GitLab circular CI icons (`✓`, `!`, `×`, animated running border) and right-aligned avatars, unified top-bar **Show my MRs** & **Hide drafts**, live presence counter, and the 30-day **Leaderboard** sidebar.
+Left-to-right **Rejected → Needs my review** (*Returned after changes* pinned at the top + *Show stale* toggle) **→ Approved** (retaining merged MRs until *Clear approved*), compact cards with GitLab circular CI icons (`✓`, `!`, `×`, animated running border) and right-aligned avatars, unified top-bar **Show my MRs** & **Hide drafts**, live presence counter, and the 30-day **Leaderboard** sidebar.
 
 ![CR Dashboard v2 — 3-Column Kanban & 30-Day Leaderboard](docs/screenshots/kanban-leaderboard.png)
 
@@ -36,8 +36,8 @@ Zero-restart database-backed cron schedules with live crontab.guru-style English
 ## Key Features
 
 ### Table & 3-Column Reviewer Kanban
-- **3-Column Reviewer Kanban:** Strictly ordered **Rejected (waiting for fixes)** → **Needs my review** (*Returned after changes* pinned above untouched MRs + *Show stale* toggle) → **Approved (Standup)**.
-- **Deterministic Precedence & Standup Retention:** Reviewer approvals always take precedence over open discussions or prior change requests. Approved MRs remain visible in **Approved (Standup)** even after they are merged until you click **Clear approved**.
+- **3-Column Reviewer Kanban:** Strictly ordered **Rejected (waiting for fixes)** → **Needs my review** (*Returned after changes* pinned above untouched MRs + *Show stale* toggle) → **Approved**.
+- **Deterministic Precedence & Standup Retention:** Reviewer approvals always take precedence over open discussions or prior change requests. Approved MRs remain visible in **Approved** even after they are merged until you click **Clear approved**.
 - **Stale MR Filtering (>60 days):** Stale open MRs are excluded from *Needs my review* and *Awaiting my review* by default to keep review queues focused, with a one-click **Show stale** toggle and live stale counter.
 - **Unified Top-Bar Toggles:** **Show my MRs** (enabled by default) and **Hide drafts** share consistent styling and persistence across both Table and Kanban views.
 - **100%-Width Snapping MR Table:** Drag column borders to resize (snaps cleanly to 100% width with no horizontal overflow), drag column headers to reorder, toggle columns in the persistent picker, inspect **Behind master** (`On master` / `-N behind`), hover descriptions for rendered Markdown tooltips, and submit team-visible **"Request a column"** items.
@@ -103,7 +103,7 @@ CR Dashboard leans directly on stock `postgres:17-alpine` rather than pulling la
 - **Atomic `FOR UPDATE SKIP LOCKED` 4-Tier Watcher-Aware Queue:** `RefreshQueueStore::claimNextJob()` ranks queued MRs in PostgreSQL CTEs and atomically claims the next row inside a transaction using `SELECT ... FOR UPDATE OF rq SKIP LOCKED LIMIT 1` + `UPDATE refresh_queue SET state = 'fetching', fetching_started_at = :now ... RETURNING`:
   1. **Tier 1 (highest):** Brand-new MRs discovered in GitLab not yet cached (`is_new = true`).
   2. **Tier 2:** Open MRs authored by any currently watching user (non-stale before stale).
-  3. **Tier 3:** Open MRs visible on active watchers' Kanban boards from left to right (**Rejected → Returned after changes → Needs my review → Approved (Standup)**, non-stale before stale).
+  3. **Tier 3:** Open MRs visible on active watchers' Kanban boards from left to right (**Rejected → Returned after changes → Needs my review → Approved**, non-stale before stale).
   4. **Tier 4:** Remaining queued MRs (plus automatic skipping of authors universally hidden across all active watchers during incremental refresh).
   - Orphaned `fetching` claims older than 300 seconds are automatically reclaimed back to `queued` on worker recovery.
 - **Instant `LISTEN / NOTIFY` Wakeups:** Migration `Version20261222000003` installs PostgreSQL triggers that emit `NOTIFY cr_refresh_queue` (on `refresh_queue` insert/reset, `sync_state.refresh_requested = '1'`, and `active_watchers` updates while queued) and `NOTIFY cr_cron_schedules` (on `cron_schedules` insert/update/delete). `PostgresNotificationListener` opens a dedicated PHP 8.5 `Pdo\Pgsql::getNotify()` connection with automatic reconnect so `app:refresh-worker` and `app:scheduler` wake in near-0ms while retaining 10s/15s safety fallback timeouts.
