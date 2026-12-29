@@ -13,6 +13,10 @@ import {
     loadHideDraftsPref,
     saveHideDraftsPref,
     renderKanbanBoard,
+    patchKanbanCardInPlace,
+    captureScrollAnchor,
+    restoreScrollAnchor,
+    formatReturnedPill,
 } from './kanban.js';
 import {
     SIDEBAR_TAB_LEADERBOARD,
@@ -471,8 +475,24 @@ function refreshProgressRow(mrId) {
     return document.querySelector(`.mr-row[data-mr-id="${CSS.escape(String(mrId))}"]`);
 }
 
-function refreshProgressCard(mrId) {
-    return document.querySelector(`.k-card[data-mr-id="${CSS.escape(String(mrId))}"]`);
+function refreshProgressRows(mrId) {
+    return [...document.querySelectorAll(`.mr-row[data-mr-id="${CSS.escape(String(mrId))}"]`)];
+}
+
+function refreshProgressCards(mrId) {
+    return [...document.querySelectorAll(`.k-card[data-mr-id="${CSS.escape(String(mrId))}"]`)];
+}
+
+function preserveRowRefreshProgress(fromRow, toRow) {
+    if (!fromRow || !toRow || !fromRow.style || !toRow.style) {
+        return;
+    }
+    if (toRow.classList.contains('refresh-fetching')) {
+        const val = fromRow.style.getPropertyValue('--refresh-progress');
+        if (val) {
+            toRow.style.setProperty('--refresh-progress', val);
+        }
+    }
 }
 
 function handleRefreshEvent(payload) {
@@ -549,14 +569,12 @@ function handleRefreshEvent(payload) {
         const expected = payload.requests_expected || 0;
         const ratio = expected > 0 ? payload.requests_done / expected : 0;
         const clamped = String(Math.min(1, Math.max(0, ratio)));
-        const row = refreshProgressRow(payload.mr_id);
-        if (row) {
+        for (const row of refreshProgressRows(payload.mr_id)) {
             row.classList.remove('refresh-queued');
             row.classList.add('refresh-fetching');
             row.style.setProperty('--refresh-progress', clamped);
         }
-        const card = refreshProgressCard(payload.mr_id);
-        if (card) {
+        for (const card of refreshProgressCards(payload.mr_id)) {
             card.classList.remove('refresh-queued');
             card.classList.add('refresh-fetching');
             card.style.setProperty('--refresh-progress', clamped);
@@ -571,13 +589,11 @@ function handleRefreshEvent(payload) {
         const idStr = String(payload.mr_id);
         refreshQueuedIds.delete(idStr);
         refreshFetchingIds.delete(idStr);
-        const row = refreshProgressRow(payload.mr_id);
-        if (row) {
+        for (const row of refreshProgressRows(payload.mr_id)) {
             row.classList.remove('refresh-fetching', 'refresh-queued');
             row.style.removeProperty('--refresh-progress');
         }
-        const card = refreshProgressCard(payload.mr_id);
-        if (card) {
+        for (const card of refreshProgressCards(payload.mr_id)) {
             card.classList.remove('refresh-fetching', 'refresh-queued');
             card.style.removeProperty('--refresh-progress');
         }
@@ -798,6 +814,32 @@ async function refetchAndPatchRow(mrId) {
 
         syncMrIntoChartData(mrId, mr);
 
+        if (state.view === VIEW_KANBAN && mr && !isDraftHidden(mr)) {
+            const kanbanEl = document.getElementById('kanban-surface');
+            if (kanbanEl) {
+                patchKanbanCardInPlace(kanbanEl, mr, {
+                    jiraUrl: state.jiraUrl || '',
+                    busy: busyMrIds.has(mr.id),
+                    refreshQueued: refreshQueuedIds.has(String(mr.id)),
+                    refreshFetching: refreshFetchingIds.has(String(mr.id)),
+                    onApproveMr: (item) => submitReviewAction(item, 'approve'),
+                    onRequestChangesMr: (item) => submitReviewAction(item, 'request_changes'),
+                    onOpenMr: (item) => {
+                        if (crViewer) {
+                            crViewer.open(item);
+                        }
+                    },
+                    onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
+                    elapsedSec: togglTimer ? togglTimer.getElapsed(mr.id) : 0,
+                    seenCount: crViewer ? crViewer.getSeenCountForMr(mr.id) : 0,
+                    renderPipeline,
+                    avatarImage,
+                });
+            }
+        }
+
+        const tableScrollWrap = document.getElementById('table-scroll-wrap');
+        const tableSnap = captureScrollAnchor(tableScrollWrap, '.mr-row[data-mr-id]');
         const existingRow = refreshProgressRow(mrId);
         // 404 / null: no longer cached or no longer open. A draft that the
         // "Hide drafts" checkbox filters out is treated the same way, so a
@@ -808,16 +850,20 @@ async function refetchAndPatchRow(mrId) {
                 removeMrRow(existingRow);
             }
             updateTableHeadingAndSummary();
+            restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
 
             return;
         }
 
         if (existingRow) {
-            existingRow.replaceWith(renderMrRow(mr, mr.stale === true));
+            const nextRow = renderMrRow(mr, mr.stale === true);
+            preserveRowRefreshProgress(existingRow, nextRow);
+            existingRow.replaceWith(nextRow);
         } else {
             spliceNewMrRow(mr);
         }
         updateTableHeadingAndSummary();
+        restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
     } catch {
         // Offline or the API is unreachable; the row keeps its last-known state.
     }
@@ -1020,6 +1066,8 @@ function renderSidebarLeaderboard() {
     if (!lbPane) {
         return;
     }
+    const sidebarBody = document.getElementById('sidebar-body');
+    const savedScrollTop = sidebarBody ? sidebarBody.scrollTop : 0;
     renderLeaderboard(lbPane, {
         leaderboard: leaderboardData,
         mode: getMode(),
@@ -1033,6 +1081,9 @@ function renderSidebarLeaderboard() {
         colorForUser,
         avatarImage,
     });
+    if (sidebarBody) {
+        sidebarBody.scrollTop = savedScrollTop;
+    }
 }
 
 async function loadLeaderboard() {
@@ -1360,8 +1411,8 @@ function reconcileMrList(data) {
     if (!container) {
         return;
     }
-    const tableSurface = document.getElementById('table-surface');
-    const savedScrollTop = tableSurface ? tableSurface.scrollTop : 0;
+    const tableScrollWrap = document.getElementById('table-scroll-wrap');
+    const tableSnap = captureScrollAnchor(tableScrollWrap, '.mr-row[data-mr-id]');
 
     const expectedMrs = (data.mrs || []).filter((mr) => {
         if (isDraftHidden(mr)) return false;
@@ -1385,9 +1436,7 @@ function reconcileMrList(data) {
         : !hasSections;
     if (!structureMatches) {
         renderMrList(data);
-        if (tableSurface) {
-            tableSurface.scrollTop = savedScrollTop;
-        }
+        restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
         return;
     }
 
@@ -1401,16 +1450,16 @@ function reconcileMrList(data) {
     for (const mr of expectedMrs) {
         const existingRow = refreshProgressRow(mr.id);
         if (existingRow) {
-            existingRow.replaceWith(renderMrRow(mr, mr.stale === true));
+            const nextRow = renderMrRow(mr, mr.stale === true);
+            preserveRowRefreshProgress(existingRow, nextRow);
+            existingRow.replaceWith(nextRow);
         } else {
             spliceNewMrRow(mr);
         }
     }
 
     updateTableHeadingAndSummary();
-    if (tableSurface) {
-        tableSurface.scrollTop = savedScrollTop;
-    }
+    restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
 }
 
 // Refetches the dataset to update the charts, header, user list, Kanban,
@@ -1796,8 +1845,11 @@ function renderMrCell(colKey, mr) {
         case 'title': {
             const title = el('span', 'col-title');
             if (mr.returned_after_changes === true) {
+                const ret = formatReturnedPill(mr);
                 const tag = el('span', 'returned-inline-tag');
-                tag.textContent = 'Returned';
+                tag.textContent = ret.text;
+                tag.title = ret.tooltip;
+                tag.setAttribute('aria-label', ret.tooltip);
                 title.appendChild(tag);
             }
             const targetPill = createTargetMrPill(mr, {
@@ -1859,11 +1911,9 @@ function renderMrCell(colKey, mr) {
         }
         case 'state': {
             const stateCell = el('span', 'col-state');
-            const returnedLabel = mr.new_commits_since_review > 0
-                ? `returned (+${mr.new_commits_since_review})`
-                : 'returned';
+            const ret = mr.returned_after_changes ? formatReturnedPill(mr) : null;
             const badges = [
-                mr.returned_after_changes && [returnedLabel, 'status-returned'],
+                ret && [ret.text, 'status-returned', ret.tooltip],
                 mr.draft && ['draft', 'status-draft'],
                 mr.needs_rebase && ['needs rebase', 'status-needs-rebase'],
                 mr.unresolved_discussions > 0 && ['unresolved discussion 📝', 'status-unresolved'],
@@ -1871,9 +1921,13 @@ function renderMrCell(colKey, mr) {
                 mr.approved && !mr.ready && ['approved', 'status-approved'],
                 mr.ready && ['ready ✅', 'status-ready'],
             ].filter(Boolean);
-            for (const [label, cls] of badges) {
+            for (const [label, cls, tooltip] of badges) {
                 const badge = el('span', `badge ${cls}`);
                 badge.textContent = label;
+                if (tooltip) {
+                    badge.title = tooltip;
+                    badge.setAttribute('aria-label', tooltip);
+                }
                 stateCell.appendChild(badge);
             }
             for (const label of mr.labels || []) {
@@ -1987,6 +2041,11 @@ function renderMrRow(mr, dimmed) {
     row.dataset.authorName = mr.author.name || '';
     if (mr.returned_after_changes === true) {
         row.classList.add('is-returned-row');
+    }
+    if (refreshFetchingIds.has(String(mr.id))) {
+        row.classList.add('refresh-fetching');
+    } else if (refreshQueuedIds.has(String(mr.id))) {
+        row.classList.add('refresh-queued');
     }
     if (dimmed) {
         row.classList.add('dim');
@@ -2427,6 +2486,13 @@ function renderStaleLink(staleMrs) {
 
 function renderMrList(data) {
     const container = document.getElementById('mr-list');
+    const tableScrollWrap = document.getElementById('table-scroll-wrap');
+    const nextUserKey = state.userId || '';
+    const sameUser = container.dataset.renderedUserId === nextUserKey;
+    container.dataset.renderedUserId = nextUserKey;
+    const tableSnap = sameUser
+        ? captureScrollAnchor(tableScrollWrap, '.mr-row[data-mr-id]')
+        : { scrollTop: 0, scrollLeft: 0, anchorId: null, anchorOffset: 0 };
     container.textContent = '';
     const mrs = data.mrs.filter((mr) => !isDraftHidden(mr));
 
@@ -2465,6 +2531,7 @@ function renderMrList(data) {
             container.appendChild(renderMrSection('Authored by me', mine));
         }
         container.appendChild(renderMrSection('Awaiting my review', toReview));
+        restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
         return;
     }
 
@@ -2505,6 +2572,7 @@ function renderMrList(data) {
     for (const mr of body) {
         container.appendChild(renderMrRow(mr, false));
     }
+    restoreScrollAnchor(tableScrollWrap, tableSnap, '.mr-row[data-mr-id]');
 }
 
 function renderMrSection(label, mrs) {
@@ -3017,6 +3085,9 @@ function toggleFocusedCell(key, cell) {
 }
 
 function renderStats(data) {
+    const sidebarBody = document.getElementById('sidebar-body');
+    const savedScrollTop = sidebarBody ? sidebarBody.scrollTop : 0;
+
     for (const chart of charts) {
         if (chart) {
             chart.destroy();
@@ -3038,6 +3109,10 @@ function renderStats(data) {
         panel.appendChild(cell);
 
         charts.push(createChart(wrap, key, meta, data));
+    }
+
+    if (sidebarBody) {
+        sidebarBody.scrollTop = savedScrollTop;
     }
 }
 

@@ -74,6 +74,12 @@ import {
     isNonDefaultTargetMr,
     formatTargetBadgeInfo,
 } from '../../public/stacked.js';
+import {
+    formatReturnedPill,
+    captureScrollAnchor,
+    restoreScrollAnchor,
+    reconcileKeyedChildren,
+} from '../../public/kanban.js';
 
 function memoryStorage() {
     const map = new Map();
@@ -823,4 +829,96 @@ test('stacked MR helpers detect non-default targets and format compact and heade
     const branchOnly = formatTargetBadgeInfo({ target_branch: 'release/2026', is_non_default_target: true, target_mr: null }, { compact: false });
     assert.equal(branchOnly.label, '↳ Base: release/2026');
     assert.equal(branchOnly.clickable, false);
+});
+
+test('formatReturnedPill, scroll anchor compensation, and keyed Kanban reconciliation preserve DOM and scroll state', () => {
+    const two = formatReturnedPill({ new_commits_since_review: 2 });
+    assert.equal(two.text, '+2');
+    assert.equal(two.tooltip, 'Returned after changes · +2 new commits since your review');
+
+    const fallback = formatReturnedPill({ new_commits_since_review: 0 });
+    assert.equal(fallback.text, '+1');
+    assert.equal(fallback.tooltip, 'Returned after changes · +1 new commit since your review');
+
+    let item202Top = 12;
+    const item201 = { dataset: { mrId: '201' }, getBoundingClientRect: () => ({ top: -110, bottom: -10 }) };
+    const item202 = { dataset: { mrId: '202' }, getBoundingClientRect: () => ({ top: item202Top, bottom: item202Top + 90 }) };
+    const scrollEl = {
+        scrollTop: 150,
+        scrollLeft: 24,
+        getBoundingClientRect: () => ({ top: 0, height: 300 }),
+        querySelectorAll: () => [item201, item202],
+    };
+
+    const snap = captureScrollAnchor(scrollEl, '.k-card[data-mr-id]');
+    assert.equal(snap.scrollTop, 150);
+    assert.equal(snap.scrollLeft, 24);
+    assert.equal(snap.anchorId, '202');
+    assert.equal(snap.anchorOffset, 12);
+
+    // Card above viewport grew by +40px -> item202 shifts down to top=52 -> scrollTop compensates to 190
+    item202Top = 52;
+    scrollEl.scrollTop = 0;
+    restoreScrollAnchor(scrollEl, snap, '.k-card[data-mr-id]');
+    assert.equal(scrollEl.scrollTop, 190);
+    assert.equal(scrollEl.scrollLeft, 24);
+
+    // Keyed reconciliation keeps unchanged DOM nodes and preserves --refresh-progress on updated nodes
+    const makeFakeNode = (id, fetching = false, progress = '') => {
+        const props = new Map();
+        if (progress) props.set('--refresh-progress', progress);
+        return {
+            id,
+            dataset: {},
+            parentNode: null,
+            classList: { contains: (c) => fetching && c === 'refresh-fetching' },
+            style: {
+                getPropertyValue: (k) => props.get(k) || '',
+                setProperty: (k, v) => props.set(k, v),
+            },
+            remove() {
+                if (this.parentNode) {
+                    const idx = this.parentNode.children.indexOf(this);
+                    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+                    this.parentNode = null;
+                }
+            },
+        };
+    };
+    const parent = {
+        children: [],
+        insertBefore(node, ref) {
+            node.remove();
+            node.parentNode = this;
+            if (!ref) {
+                this.children.push(node);
+            } else {
+                const idx = this.children.indexOf(ref);
+                this.children.splice(idx < 0 ? this.children.length : idx, 0, node);
+            }
+        },
+        replaceChild(next, prev) {
+            const idx = this.children.indexOf(prev);
+            prev.parentNode = null;
+            next.parentNode = this;
+            this.children[idx] = next;
+        },
+    };
+
+    const cardA = makeFakeNode('A');
+    const cardB = makeFakeNode('B', true, '0.75');
+    reconcileKeyedChildren(parent, [
+        { key: 'mr:1', sig: 'sig-a-1', create: () => cardA },
+        { key: 'mr:2', sig: 'sig-b-1', create: () => cardB },
+    ]);
+    assert.deepEqual(parent.children, [cardA, cardB]);
+
+    const cardBUpdated = makeFakeNode('B-v2', true, '');
+    reconcileKeyedChildren(parent, [
+        { key: 'mr:1', sig: 'sig-a-1', create: () => makeFakeNode('A-unused') },
+        { key: 'mr:2', sig: 'sig-b-2', create: () => cardBUpdated },
+    ]);
+    assert.equal(parent.children[0], cardA);
+    assert.equal(parent.children[1], cardBUpdated);
+    assert.equal(cardBUpdated.style.getPropertyValue('--refresh-progress'), '0.75');
 });

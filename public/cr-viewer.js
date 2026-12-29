@@ -2229,7 +2229,7 @@ export class CrViewerController {
                 const isExpanded = this.expandedCommitShas.has(commit.sha);
                 const descPanelId = `cr-commit-desc-${idx}`;
 
-                const boundary = el('div', 'cr-commit-boundary');
+                const boundary = el('div', `cr-commit-boundary${hasDesc ? ' has-flow-desc' : ''}`);
                 boundary.dataset.commitSha = commit.sha;
                 boundary.innerHTML = '<div class="cr-commit-line"></div>';
 
@@ -2245,11 +2245,12 @@ export class CrViewerController {
                 const chevron = el('span', 'cr-commit-chevron');
                 chevron.innerHTML = COMMIT_CHEVRON_SVG;
 
+                const titleSpan = el('span', 'cr-commit-title', commit.title || '');
                 toggle.append(
                     chevron,
                     el('span', 'cr-commit-index', `Commit ${(commit.index ?? idx) + 1} of ${commits.length}`),
                     el('span', 'mono-sha', commit.short_sha || String(commit.sha || '').slice(0, 8)),
-                    el('span', 'cr-commit-title', commit.title || ''),
+                    titleSpan,
                 );
                 if (hasDesc) {
                     const descBadge = el('span', 'cr-commit-desc-badge', '⋯');
@@ -2263,21 +2264,64 @@ export class CrViewerController {
                 const descPanel = el('div', 'cr-commit-desc-panel');
                 descPanel.id = descPanelId;
                 descPanel.hidden = !isExpanded;
-                descPanel.appendChild(el('div', 'cr-commit-desc-full-title', commit.title || ''));
+                const fullTitleEl = el('div', 'cr-commit-desc-full-title', commit.title || '');
+                fullTitleEl.hidden = hasDesc;
+                descPanel.appendChild(fullTitleEl);
                 if (hasDesc) {
                     descPanel.appendChild(el('div', 'cr-commit-desc-body', commitDesc));
                 } else {
                     descPanel.appendChild(el('div', 'cr-commit-desc-empty muted-xs', 'No additional commit description.'));
                 }
 
+                let flowBody = null;
+                if (hasDesc) {
+                    flowBody = el('div', 'cr-commit-body-flow');
+                    flowBody.dataset.commitSha = commit.sha;
+                    flowBody.appendChild(el('div', 'cr-commit-desc-body', commitDesc));
+                }
+
                 toggle.addEventListener('click', (e) => {
                     if (e.target.closest('a, input, [data-no-commit-toggle]')) return;
+                    // When the normal-flow description is currently visible right below
+                    // the unstuck commit bar, collapse/re-expand it directly instead of
+                    // showing a duplicate copy inside the sticky bar.
+                    if (flowBody) {
+                        const bRect = boundary.getBoundingClientRect();
+                        const fRect = flowBody.getBoundingClientRect();
+                        const flowVisibleBelow = !flowBody.hidden && fRect.bottom > bRect.bottom + 8;
+                        const flowManuallyCollapsed = flowBody.hidden && !this.expandedCommitShas.has(commit.sha);
+                        if (flowVisibleBelow) {
+                            flowBody.hidden = true;
+                            boundary.classList.remove('has-flow-desc');
+                            toggle.setAttribute('aria-expanded', 'false');
+                            this.updateCommitStickyHeight(section, boundary);
+                            this.scheduleMinimapDraw();
+                            return;
+                        }
+                        if (flowManuallyCollapsed && bRect.top >= (this.root.querySelector('#cr-diff-scroll')?.getBoundingClientRect().top ?? 0) - 2) {
+                            // Re-open the in-flow description only if we are still at the top of the commit
+                            const firstFile = section.querySelector('.cr-file-card');
+                            const firstFileTop = firstFile ? firstFile.getBoundingClientRect().top : bRect.bottom;
+                            if (firstFileTop >= bRect.bottom - 4) {
+                                flowBody.hidden = false;
+                                boundary.classList.add('has-flow-desc');
+                                this.updateCommitStickyHeight(section, boundary);
+                                this.scheduleMinimapDraw();
+                                return;
+                            }
+                        }
+                    }
+
                     const nextExpanded = !this.expandedCommitShas.has(commit.sha);
                     if (nextExpanded) {
                         this.expandedCommitShas.add(commit.sha);
                     } else {
                         this.expandedCommitShas.delete(commit.sha);
                     }
+                    // Only repeat the full commit title in the peek drawer when the header
+                    // title is actually truncated (or when there is no body description).
+                    const isTitleTruncated = titleSpan.scrollWidth > titleSpan.clientWidth + 2;
+                    fullTitleEl.hidden = hasDesc && !isTitleTruncated;
                     descPanel.hidden = !nextExpanded;
                     toggle.setAttribute('aria-expanded', String(nextExpanded));
                     card.classList.toggle('is-expanded', nextExpanded);
@@ -2288,6 +2332,9 @@ export class CrViewerController {
                 card.append(toggle, descPanel);
                 boundary.appendChild(card);
                 section.appendChild(boundary);
+                if (flowBody) {
+                    section.appendChild(flowBody);
+                }
 
                 const shortSha = commit.short_sha || String(commit.sha || '').slice(0, 8);
                 const ordered = orderCommitFiles(commit.files || [], testPatterns, placement, shortSha);
@@ -3902,6 +3949,36 @@ export class CrViewerController {
                 this.activeCommitIndex = 0;
             }
             this.updateCommitNavUi();
+            this.reconcileStickyCommitDescPanels(scroller);
+        }
+    }
+
+    /**
+     * When scrolling back up to a commit whose normal-flow description glides
+     * back into view beneath the sticky bar, auto-close its sticky peek drawer
+     * so the description is never duplicated on screen.
+     */
+    reconcileStickyCommitDescPanels(scroller) {
+        if (!scroller || this.expandedCommitShas.size === 0) return;
+        for (const section of scroller.querySelectorAll('.cr-commit-section:not(.is-squashed)')) {
+            const sha = section.dataset.commitSha || '';
+            if (!sha || !this.expandedCommitShas.has(sha)) continue;
+            const flowBody = section.querySelector('.cr-commit-body-flow');
+            if (!flowBody || flowBody.hidden) continue;
+            const boundary = section.querySelector('.cr-commit-boundary');
+            if (!boundary) continue;
+            const bRect = boundary.getBoundingClientRect();
+            const fRect = flowBody.getBoundingClientRect();
+            if (fRect.bottom > bRect.bottom + 12) {
+                this.expandedCommitShas.delete(sha);
+                const descPanel = boundary.querySelector('.cr-commit-desc-panel');
+                const card = boundary.querySelector('.cr-commit-card');
+                const toggle = boundary.querySelector('.cr-commit-card-toggle');
+                if (descPanel) descPanel.hidden = true;
+                if (card) card.classList.remove('is-expanded');
+                if (toggle) toggle.setAttribute('aria-expanded', 'false');
+                this.updateCommitStickyHeight(section, boundary);
+            }
         }
     }
 

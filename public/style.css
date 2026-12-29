@@ -2672,6 +2672,27 @@ a.ci-icon-link:focus-visible {
     padding: 8px 0 6px;
     margin: 0 0 6px;
 }
+.cr-commit-boundary.has-flow-desc {
+    padding: 8px 0 0;
+    margin: 0;
+}
+.cr-commit-boundary.has-flow-desc .cr-commit-card {
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+.cr-commit-body-flow {
+    position: relative;
+    z-index: 1;
+    padding: 10px 14px 12px 36px;
+    margin: 0 0 10px;
+    background: color-mix(in srgb, var(--panel) 84%, var(--bg));
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+    border-top: none;
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+}
+.cr-commit-body-flow[hidden] {
+    display: none;
+}
 .cr-commit-boundary.is-squashed {
     position: static;
     z-index: auto;

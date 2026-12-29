@@ -1042,10 +1042,12 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await page.goto('/?user=2');
     await page.waitForSelector('.mr-section');
 
-    // 1. Table view highlights Returned-after-changes MR 207 with badge and row emphasis
+    // 1. Table view highlights Returned-after-changes MR 207 with compact `+2` badge + descriptive tooltip and row emphasis
     const returnedTableRow = page.locator('.mr-row[data-mr-id="207"]');
     await expect(returnedTableRow).toHaveClass(/is-returned-row/);
-    await expect(returnedTableRow.locator('.status-returned')).toContainText('returned (+2)');
+    await expect(returnedTableRow.locator('.status-returned')).toHaveText('+2');
+    await expect(returnedTableRow.locator('.status-returned')).toHaveAttribute('title', /Returned after changes · \+2 new commits/);
+    await expect(returnedTableRow.locator('.returned-inline-tag')).toHaveText('+2');
 
     // 2. Switch to Kanban view and verify persistence across reload
     await page.locator('#view-switch [data-view="kanban"]').click();
@@ -1069,12 +1071,13 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     const colRejected = page.locator('.kanban-col[data-col="rejected"]');
     await expect(colRejected.locator('.k-card[data-mr-id="211"]')).toHaveCount(1);
 
-    // 5. Needs my review (middle): Returned MR 207 is pinned strictly FIRST above untouched MRs
+    // 5. Needs my review (middle): Returned MR 207 is pinned strictly FIRST above untouched MRs with compact `+2` pill + tooltip
     const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
     const needsCards = colNeeds.locator('.k-card');
     const firstNeedsId = await needsCards.first().getAttribute('data-mr-id');
     expect(firstNeedsId).toBe('207');
-    await expect(needsCards.first().locator('.pill-returned')).toContainText('Returned after changes');
+    await expect(needsCards.first().locator('.pill-returned')).toHaveText('+2');
+    await expect(needsCards.first().locator('.pill-returned')).toHaveAttribute('title', /Returned after changes · \+2 new commits/);
 
     // 6. Top-bar "Hide drafts" toggle controls Kanban Draft MR 212 (no duplicate column drafts button)
     await expect(page.locator('#btn-kanban-drafts-toggle')).toHaveCount(0);
@@ -2539,6 +2542,44 @@ test('CR Viewer renders MR description above diffs, minimap commit separation + 
         };
     });
 
+    // 1b. Commit description renders uncollapsed in normal flow right below Commit 1 bar
+    // (showing ONLY description, NOT repeating commit title!) and smoothly glides upward
+    // underneath the sticky commit bar with zero scrollTop jump!
+    const firstFlowDesc = page.locator('.cr-commit-section').first().locator('.cr-commit-body-flow');
+    await expect(firstFlowDesc).toBeVisible();
+    await expect(firstFlowDesc).toContainText('Splits monolithic handlers into focused services.');
+    await expect(firstFlowDesc).not.toContainText('feat: large refactor across core modules');
+
+    const flowBeforeScroll = await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const section = scroller.querySelector('.cr-commit-section');
+        scroller.scrollTop = section.offsetTop;
+        const bRect = section.querySelector('.cr-commit-boundary').getBoundingClientRect();
+        const fRect = section.querySelector('.cr-commit-body-flow').getBoundingClientRect();
+        return {
+            scrollTop: scroller.scrollTop,
+            flowTop: fRect.top,
+            flowBottom: fRect.bottom,
+            boundaryBottom: bRect.bottom,
+        };
+    });
+    expect(flowBeforeScroll.flowBottom).toBeGreaterThan(flowBeforeScroll.boundaryBottom + 20);
+
+    // Scroll down by 24px -> flow description glides smoothly up by ~24px beneath sticky commit bar
+    const flowMidScroll = await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const section = scroller.querySelector('.cr-commit-section');
+        scroller.scrollTop = section.offsetTop + 24;
+        const bRect = section.querySelector('.cr-commit-boundary').getBoundingClientRect();
+        const fRect = section.querySelector('.cr-commit-body-flow').getBoundingClientRect();
+        return {
+            scrollTop: scroller.scrollTop,
+            flowTop: fRect.top,
+            boundaryBottom: bRect.bottom,
+        };
+    });
+    expect(Math.abs((flowBeforeScroll.flowTop - flowMidScroll.flowTop) - 24)).toBeLessThanOrEqual(2);
+
     await page.evaluate(() => {
         const scroller = document.getElementById('cr-diff-scroll');
         const card = scroller.querySelector('.cr-file-card');
@@ -2555,7 +2596,6 @@ test('CR Viewer renders MR description above diffs, minimap commit separation + 
     await expect(firstCommitToggle).toHaveAttribute('aria-expanded', 'true');
     const expandedPanel = page.locator('.cr-commit-section').first().locator('.cr-commit-desc-panel');
     await expect(expandedPanel).toBeVisible();
-    await expect(expandedPanel.locator('.cr-commit-desc-full-title')).toContainText('feat: large refactor across core modules');
     await expect(expandedPanel.locator('.cr-commit-desc-body')).toContainText('Splits monolithic handlers into focused services.');
     await expect(expandedPanel.locator('.cr-commit-desc-body')).toContainText('Preserves API payload compatibility');
 
@@ -2565,7 +2605,24 @@ test('CR Viewer renders MR description above diffs, minimap commit separation + 
     expect(whileExpanded.gap).toBeGreaterThanOrEqual(-0.5);
     expect(whileExpanded.gap).toBeLessThanOrEqual(1);
 
-    // Collapse sticky commit description again -> file header snaps flush back up
+    // Scrolling back to top of Commit 1 auto-closes the sticky peek drawer so description is not duplicated
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const section = scroller.querySelector('.cr-commit-section');
+        scroller.scrollTop = section.offsetTop;
+    });
+    await expect(expandedPanel).toBeHidden();
+    await expect(firstFlowDesc).toBeVisible();
+
+    // Scroll back down into file 1, expand and collapse again to confirm sticky flush restore
+    await page.evaluate(() => {
+        const scroller = document.getElementById('cr-diff-scroll');
+        const card = scroller.querySelector('.cr-file-card');
+        scroller.scrollTop = card.offsetTop + 180;
+    });
+    await page.waitForTimeout(100);
+    await firstCommitToggle.click();
+    await expect(expandedPanel).toBeVisible();
     await firstCommitToggle.click();
     await expect(expandedPanel).toBeHidden();
     await page.waitForTimeout(100);
@@ -3511,6 +3568,155 @@ test('Stacked MRs show only child commits in diff, render clickable target link 
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991');
     await page.locator('#btn-cr-back').click();
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+    expect(errors).toEqual([]);
+});
+
+test('Live SSE sync card refreshes preserve scroll position in Kanban columns, Table, and Right Sidebar without resetting to top', async ({ page, request }) => {
+    const errors = [];
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
+
+    // Seed enough MRs in Needs my review so both Kanban column and Table have plenty of scroll range
+    for (let i = 0; i < 12; i += 1) {
+        const id = 9950 + i;
+        await request.post('/__test/mr', {
+            data: {
+                id,
+                iid: 950 + i,
+                project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+                jira_ticket: `REC-${950 + i}`,
+                title: `REC-${950 + i} - Scroll preservation sync test card #${i + 1}`,
+                description: 'Scroll persistence fixture MR',
+                author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+                state: 'opened',
+                draft: false,
+                stale: false,
+                created_at: `2026-11-24T10:${String(i).padStart(2, '0')}:00+00:00`,
+                updated_at: `2026-11-24T11:${String(i).padStart(2, '0')}:00+00:00`,
+                web_url: `https://gitlab.example.test/group/app/-/merge_requests/${950 + i}`,
+                approvers: [],
+                approvals_count: 0,
+                unresolved_discussions: 0,
+                pipeline: { status: 'success', indicator: 'check', tint: null },
+                commit_count: 1,
+                commit_diff_urls: [],
+                additions: 10 + i,
+                deletions: 2,
+                commits_behind_target: 0,
+                target_branch: 'master',
+                source_branch: `feat/scroll-${i}`,
+                head_sha: `c995${i}a001`,
+            },
+        });
+    }
+
+    await page.setViewportSize({ width: 1440, height: 560 });
+    await page.goto('/?user=2');
+    await page.waitForSelector('.mr-row[data-mr-id="9961"]');
+
+    // 1. Switch to Kanban view, scroll Needs my review column AND Right Sidebar partway down
+    await page.locator('#view-switch [data-view="kanban"]').click();
+    await page.waitForSelector('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="9961"]');
+    await page.waitForTimeout(300); // wait for EventSource connect
+
+    const initialKanbanScroll = await page.evaluate(() => {
+        const colBody = document.querySelector('.kanban-col[data-col="needs_review"] .kanban-col-body');
+        const sidebarBody = document.getElementById('sidebar-body');
+        const untouchedCard = colBody.querySelector('.k-card[data-mr-id="9955"]');
+        window.__savedColBodyRef = colBody;
+        window.__savedUntouchedCardRef = untouchedCard;
+        colBody.scrollTop = 260;
+        if (sidebarBody) sidebarBody.scrollTop = 180;
+        return {
+            colScrollTop: colBody.scrollTop,
+            sidebarScrollTop: sidebarBody ? sidebarBody.scrollTop : 0,
+        };
+    });
+    expect(initialKanbanScroll.colScrollTop).toBeGreaterThanOrEqual(180);
+
+    // Trigger a live SSE sync cycle refreshing MR 9951 (above the viewport!) -> fetching -> changed -> done -> cycle_done
+    await request.post('/__test/sse', { data: { type: 'cycle_started', total: 2, mr_ids: [9951, 9958] } });
+    await request.post('/__test/sse', { data: { type: 'progress', mr_id: 9951, requests_done: 1, requests_expected: 2 } });
+    await request.post('/__test/mr', {
+        data: {
+            id: 9951,
+            iid: 951,
+            project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+            jira_ticket: 'REC-951',
+            title: 'REC-951 - Updated title during live sync refresh',
+            description: 'Updated description',
+            author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+            state: 'opened',
+            draft: false,
+            stale: false,
+            created_at: '2026-11-24T10:01:00+00:00',
+            updated_at: '2026-11-24T12:01:00+00:00',
+            web_url: 'https://gitlab.example.test/group/app/-/merge_requests/951',
+            approvers: [],
+            approvals_count: 0,
+            unresolved_discussions: 2,
+            pipeline: { status: 'running', indicator: 'running', tint: null },
+            commit_count: 2,
+            commit_diff_urls: [],
+            additions: 42,
+            deletions: 7,
+            commits_behind_target: 3,
+            target_branch: 'master',
+            source_branch: 'feat/scroll-1',
+            head_sha: 'c9951a002',
+        },
+    });
+    await request.post('/__test/sse', { data: { type: 'changed', mr_id: 9951 } });
+    await request.post('/__test/sse', { data: { type: 'done', mr_id: 9951 } });
+    await request.post('/__test/sse', { data: { type: 'cycle_done', total: 2, done: 2 } });
+
+    // Wait for debounced scheduleKanbanSync (350ms) + refreshChartsAndMeta() to settle
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="9951"] .k-card-title-link'))
+        .toContainText('Updated title during live sync refresh', { timeout: 5000 });
+    await page.waitForTimeout(500);
+
+    const afterKanbanSync = await page.evaluate(() => {
+        const colBody = document.querySelector('.kanban-col[data-col="needs_review"] .kanban-col-body');
+        const sidebarBody = document.getElementById('sidebar-body');
+        const untouchedCard = colBody.querySelector('.k-card[data-mr-id="9955"]');
+        return {
+            sameColBodyDom: colBody === window.__savedColBodyRef,
+            sameUntouchedCardDom: untouchedCard === window.__savedUntouchedCardRef,
+            colScrollTop: colBody.scrollTop,
+            sidebarScrollTop: sidebarBody ? sidebarBody.scrollTop : 0,
+        };
+    });
+    expect(afterKanbanSync.sameColBodyDom).toBe(true);
+    expect(afterKanbanSync.sameUntouchedCardDom).toBe(true);
+    expect(afterKanbanSync.colScrollTop).toBeGreaterThanOrEqual(initialKanbanScroll.colScrollTop - 25);
+    if (initialKanbanScroll.sidebarScrollTop > 50) {
+        expect(afterKanbanSync.sidebarScrollTop).toBeGreaterThanOrEqual(initialKanbanScroll.sidebarScrollTop - 5);
+    }
+
+    // 2. Switch to Table view, scroll #table-scroll-wrap down, trigger live SSE changed + cycle_done + sync_complete
+    await page.locator('#view-switch [data-view="table"]').click();
+    await page.waitForSelector('#table-scroll-wrap .mr-row[data-mr-id="9961"]');
+
+    const initialTableScroll = await page.evaluate(() => {
+        const wrap = document.getElementById('table-scroll-wrap');
+        wrap.scrollTop = 220;
+        return wrap.scrollTop;
+    });
+    expect(initialTableScroll).toBeGreaterThanOrEqual(150);
+
+    await request.post('/__test/sse', { data: { type: 'progress', mr_id: 9952, requests_done: 1, requests_expected: 2 } });
+    await request.post('/__test/sse', { data: { type: 'changed', mr_id: 9952 } });
+    await request.post('/__test/sse', { data: { type: 'done', mr_id: 9952 } });
+    await request.post('/__test/sse', { data: { type: 'cycle_done', total: 1, done: 1 } });
+    await request.post('/__test/sse', { data: { type: 'sync_complete' } });
+    await page.waitForTimeout(500);
+
+    const afterTableScroll = await page.evaluate(() => document.getElementById('table-scroll-wrap').scrollTop);
+    expect(Math.abs(afterTableScroll - initialTableScroll)).toBeLessThanOrEqual(25);
 
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);

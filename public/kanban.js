@@ -196,8 +196,262 @@ function stripJiraPrefix(title, ticket) {
 }
 
 /**
+ * Formats the compact returned-after-changes pill label (`+N`) and its
+ * descriptive tooltip text for both Kanban cards and Table rows.
+ */
+export function formatReturnedPill(mr) {
+    const raw = Number(mr && mr.new_commits_since_review);
+    const delta = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 1;
+    const commitWord = delta === 1 ? 'commit' : 'commits';
+    return {
+        text: `+${delta}`,
+        tooltip: `Returned after changes · +${delta} new ${commitWord} since your review`,
+    };
+}
+
+/**
+ * Captures the scroll position and top visible item anchor inside a scrollable
+ * container so DOM updates above or inside the viewport never reset scrollTop
+ * or jump the user's visible cards/rows.
+ */
+export function captureScrollAnchor(scrollEl, itemSelector = '.k-card[data-mr-id]') {
+    if (!scrollEl) {
+        return { scrollTop: 0, scrollLeft: 0, anchorId: null, anchorOffset: 0 };
+    }
+    const scrollTop = Number(scrollEl.scrollTop) || 0;
+    const scrollLeft = Number(scrollEl.scrollLeft) || 0;
+    if (scrollTop <= 0 || typeof scrollEl.getBoundingClientRect !== 'function' || typeof scrollEl.querySelectorAll !== 'function') {
+        return { scrollTop, scrollLeft, anchorId: null, anchorOffset: 0 };
+    }
+    const containerRect = scrollEl.getBoundingClientRect();
+    if (!containerRect || containerRect.height <= 0) {
+        return { scrollTop, scrollLeft, anchorId: null, anchorOffset: 0 };
+    }
+    let anchorId = null;
+    let anchorOffset = 0;
+    for (const item of scrollEl.querySelectorAll(itemSelector)) {
+        const rect = item.getBoundingClientRect();
+        if (rect.bottom > containerRect.top + 1) {
+            anchorId = item.dataset ? item.dataset.mrId || null : null;
+            anchorOffset = rect.top - containerRect.top;
+            break;
+        }
+    }
+    return { scrollTop, scrollLeft, anchorId, anchorOffset };
+}
+
+/**
+ * Restores a previously captured scroll snapshot, compensating for height
+ * changes or insertions/removals above the anchored visible item.
+ */
+export function restoreScrollAnchor(scrollEl, snapshot, itemSelector = '.k-card[data-mr-id]') {
+    if (!scrollEl || !snapshot) {
+        return;
+    }
+    scrollEl.scrollLeft = snapshot.scrollLeft || 0;
+    const savedTop = Number(snapshot.scrollTop) || 0;
+    if (savedTop <= 0) {
+        scrollEl.scrollTop = 0;
+        return;
+    }
+    scrollEl.scrollTop = savedTop;
+    if (!snapshot.anchorId || typeof scrollEl.getBoundingClientRect !== 'function' || typeof scrollEl.querySelectorAll !== 'function') {
+        return;
+    }
+    let anchoredEl = null;
+    for (const item of scrollEl.querySelectorAll(itemSelector)) {
+        if (item.dataset && item.dataset.mrId === String(snapshot.anchorId)) {
+            anchoredEl = item;
+            break;
+        }
+    }
+    if (!anchoredEl) {
+        return;
+    }
+    const containerRect = scrollEl.getBoundingClientRect();
+    if (!containerRect || containerRect.height <= 0) {
+        return;
+    }
+    const newOffset = anchoredEl.getBoundingClientRect().top - containerRect.top;
+    const delta = newOffset - snapshot.anchorOffset;
+    if (Math.abs(delta) >= 0.5) {
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + delta);
+    }
+}
+
+function buildCardSignature(mr, variant, {
+    jiraUrl,
+    busy = false,
+    refreshQueued = false,
+    refreshFetching = false,
+    elapsedSec = 0,
+    seenCount = 0,
+}) {
+    const ci = formatCiPill(mr.pipeline);
+    const targetMr = mr.target_mr && typeof mr.target_mr === 'object' ? mr.target_mr : null;
+    return JSON.stringify([
+        mr.id,
+        mr.iid,
+        variant,
+        mr.updated_at || '',
+        mr.head_sha || '',
+        mr.title || '',
+        mr.jira_ticket || '',
+        jiraUrl || '',
+        mr.web_url || '',
+        mr.state || '',
+        Boolean(mr.draft),
+        Boolean(mr.stale),
+        Boolean(mr.needs_rebase),
+        Boolean(mr.ready),
+        Boolean(mr.returned_after_changes),
+        mr.new_commits_since_review || 0,
+        mr.unresolved_discussions || 0,
+        mr.commits_behind_target ?? null,
+        mr.additions ?? null,
+        mr.deletions ?? null,
+        formatCompactDuration(mr.age_seconds),
+        mr.project ? [mr.project.id, mr.project.name, mr.project.avatar_url] : null,
+        mr.author ? [mr.author.id, mr.author.name, mr.author.avatar_url] : null,
+        ci ? [ci.label, ci.cls, ci.running, mr.pipeline_url || (mr.pipeline && mr.pipeline.url) || ''] : null,
+        mr.is_non_default_target ? [mr.target_branch || '', targetMr ? [targetMr.id, targetMr.iid, targetMr.title || ''] : null] : null,
+        Boolean(busy),
+        Boolean(refreshQueued),
+        Boolean(refreshFetching),
+        seenCount || 0,
+        Math.floor(Math.max(0, Number(elapsedSec) || 0)),
+    ]);
+}
+
+function copyRefreshProgressVar(fromNode, toNode) {
+    if (!fromNode || !toNode || !fromNode.style || !toNode.style) {
+        return;
+    }
+    if (toNode.classList && toNode.classList.contains('refresh-fetching')) {
+        const val = fromNode.style.getPropertyValue('--refresh-progress');
+        if (val) {
+            toNode.style.setProperty('--refresh-progress', val);
+        }
+    }
+}
+
+/**
+ * Reconciles a column body's children in-place by stable `data-reconcile-key`
+ * without wiping `parentEl.textContent = ''`. Unchanged cards stay mounted as
+ * the exact same DOM node; changed cards replace in-place while preserving any
+ * active `--refresh-progress` CSS variable.
+ */
+export function reconcileKeyedChildren(parentEl, desiredEntries) {
+    const desiredKeys = new Set(desiredEntries.map((entry) => entry.key));
+    const existingByKey = new Map();
+
+    for (const child of [...parentEl.children]) {
+        const key = child.dataset ? child.dataset.reconcileKey : null;
+        if (!key || !desiredKeys.has(key) || existingByKey.has(key)) {
+            child.remove();
+        } else {
+            existingByKey.set(key, child);
+        }
+    }
+
+    for (let i = 0; i < desiredEntries.length; i += 1) {
+        const entry = desiredEntries[i];
+        const existing = existingByKey.get(entry.key) || null;
+        let nodeToPlace = null;
+
+        if (existing && entry.sig !== undefined && existing.dataset && existing.dataset.reconcileSig === entry.sig) {
+            nodeToPlace = existing;
+        } else {
+            nodeToPlace = entry.create();
+            nodeToPlace.dataset.reconcileKey = entry.key;
+            if (entry.sig !== undefined) {
+                nodeToPlace.dataset.reconcileSig = entry.sig;
+            }
+            if (existing) {
+                copyRefreshProgressVar(existing, nodeToPlace);
+                if (existing.parentNode === parentEl) {
+                    parentEl.replaceChild(nodeToPlace, existing);
+                    existingByKey.set(entry.key, nodeToPlace);
+                }
+            }
+        }
+
+        const currentAtSlot = parentEl.children[i] || null;
+        if (currentAtSlot !== nodeToPlace) {
+            parentEl.insertBefore(nodeToPlace, currentAtSlot);
+        }
+    }
+}
+
+function makeSubheadEntry(key, className, text) {
+    return {
+        key,
+        sig: `${className}|${text}`,
+        create: () => el('div', className, text),
+    };
+}
+
+function makeEmptyEntry(text) {
+    return {
+        key: 'empty',
+        sig: text,
+        create: () => el('div', 'kanban-col-empty', text),
+    };
+}
+
+function makeCardEntry(mr, variant, opts) {
+    return {
+        key: `mr:${mr.id}`,
+        sig: buildCardSignature(mr, variant, opts),
+        create: () => buildKanbanCard(mr, variant, opts),
+    };
+}
+
+function reconcileColumnWithScroll(bodyEl, desiredEntries) {
+    const snap = captureScrollAnchor(bodyEl, '.k-card[data-mr-id]');
+    reconcileKeyedChildren(bodyEl, desiredEntries);
+    restoreScrollAnchor(bodyEl, snap, '.k-card[data-mr-id]');
+}
+
+/**
+ * Patches an already-mounted Kanban card in-place (for immediate SSE `changed`
+ * feedback) without tearing down its column container or disturbing scrollTop.
+ * Returns true if at least one matching card was patched.
+ */
+export function patchKanbanCardInPlace(container, mr, opts) {
+    if (!container || !mr || mr.id == null) {
+        return false;
+    }
+    const selector = `.k-card[data-mr-id="${String(mr.id)}"]`;
+    const cards = [...container.querySelectorAll(selector)];
+    if (cards.length === 0) {
+        return false;
+    }
+    for (const oldCard of cards) {
+        const variant = oldCard.dataset.variant || 'new';
+        const sig = buildCardSignature(mr, variant, opts);
+        if (oldCard.dataset.reconcileSig === sig) {
+            continue;
+        }
+        const scrollParent = oldCard.closest('.kanban-col-body, .authored-strip-cards');
+        const snap = captureScrollAnchor(scrollParent, '.k-card[data-mr-id]');
+        const nextCard = buildKanbanCard(mr, variant, opts);
+        nextCard.dataset.reconcileKey = `mr:${mr.id}`;
+        nextCard.dataset.reconcileSig = sig;
+        copyRefreshProgressVar(oldCard, nextCard);
+        oldCard.replaceWith(nextCard);
+        restoreScrollAnchor(scrollParent, snap, '.k-card[data-mr-id]');
+    }
+    return true;
+}
+
+/**
  * Renders the 3-column Kanban board in the owner-locked left-to-right order:
  * Rejected -> Needs my review -> Approved (Standup).
+ *
+ * When re-rendering for the same active reviewer, preserves the persistent
+ * board shell and scrollable column containers, reconciling cards in-place
+ * while anchoring and restoring scroll positions.
  */
 export function renderKanbanBoard(container, {
     data,
@@ -223,10 +477,17 @@ export function renderKanbanBoard(container, {
     renderPipeline,
     avatarImage,
 }) {
-    container.textContent = '';
+    // Store latest callbacks on the container so persistent header controls
+    // always invoke the newest closures without recreating the shell.
+    container._kanbanCallbacks = {
+        onToggleShowStale,
+        onClearApproved,
+    };
 
     // When "Everyone" is selected, offer a clean one-click reviewer picker
     if (!userId) {
+        delete container.dataset.kanbanUserId;
+        container.textContent = '';
         const prompt = el('div', 'kanban-empty-user');
         prompt.append(
             el('h2', 'kanban-empty-title', 'Select a reviewer for the 3-Column Kanban'),
@@ -257,16 +518,6 @@ export function renderKanbanBoard(container, {
 
     const cols = prepareKanbanColumns(data && data.kanban, hideDrafts, showStale);
 
-    // Sub-toolbar above the 3 columns
-    const toolbar = el('div', 'surface-toolbar kanban-toolbar');
-    const left = el('div', 'toolbar-left kanban-toolbar-left');
-    left.append(
-        el('span', 'toolbar-heading', `${activeUser.name}'s Review Board`),
-        el('span', 'toolbar-hint', 'Click any MR card to open the smooth CR Viewer'),
-    );
-    toolbar.append(left);
-    container.appendChild(toolbar);
-
     const cardOpts = (mr) => ({
         jiraUrl,
         busy: busyMrIds && busyMrIds.has(mr.id),
@@ -282,20 +533,160 @@ export function renderKanbanBoard(container, {
         avatarImage,
     });
 
+    const userKey = String(userId);
+    const existingGrid = container.dataset.kanbanUserId === userKey
+        ? container.querySelector('#kanban-grid')
+        : null;
+    const existingColRejected = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="rejected"] .kanban-col-body') : null;
+    const existingColNeeds = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="needs_review"] .kanban-col-body') : null;
+    const existingColApproved = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="approved"] .kanban-col-body') : null;
+    const canReuseShell = Boolean(existingGrid && existingColRejected && existingColNeeds && existingColApproved);
+
+    const buildAuthoredEntries = () => {
+        if (cols.authored.length === 0) {
+            return [makeEmptyEntry(`No open MRs authored by ${activeUser.name}.`)];
+        }
+        return cols.authored.map((mr) => makeCardEntry(mr, 'authored', cardOpts(mr)));
+    };
+
+    const buildRejectedEntries = () => {
+        if (cols.rejected.length === 0) {
+            return [makeEmptyEntry('No MRs currently waiting on author fixes.')];
+        }
+        return cols.rejected.map((mr) => makeCardEntry(mr, 'rejected', cardOpts(mr)));
+    };
+
+    const buildNeedsEntries = () => {
+        const entries = [];
+        if (cols.needsReturned.length > 0) {
+            entries.push(makeSubheadEntry(
+                'subhead:returned',
+                'kanban-subhead is-returned',
+                `Returned after changes (${cols.needsReturned.length}) · pinned`,
+            ));
+            for (const mr of cols.needsReturned) {
+                entries.push(makeCardEntry(mr, 'returned', cardOpts(mr)));
+            }
+        }
+        if (cols.needsUntouched.length > 0) {
+            if (cols.needsReturned.length > 0) {
+                entries.push(makeSubheadEntry(
+                    'subhead:untouched',
+                    'kanban-subhead',
+                    `New / untouched (${cols.needsUntouched.length})`,
+                ));
+            }
+            for (const mr of cols.needsUntouched) {
+                entries.push(makeCardEntry(mr, 'new', cardOpts(mr)));
+            }
+        }
+        if (entries.length === 0) {
+            entries.push(makeEmptyEntry('Inbox zero — no MRs waiting for your review.'));
+        }
+        return entries;
+    };
+
+    const buildApprovedEntries = () => {
+        if (cols.approved.length === 0) {
+            return [makeEmptyEntry('Standup shelf cleared. MRs you approve appear here (even after merge) until cleared.')];
+        }
+        return cols.approved.map((mr) => makeCardEntry(mr, 'approved', cardOpts(mr)));
+    };
+
+    if (canReuseShell) {
+        const containerScrollTop = container.scrollTop;
+        const containerScrollLeft = container.scrollLeft;
+        const gridScrollLeft = existingGrid.scrollLeft;
+
+        const headingEl = container.querySelector('.kanban-toolbar .toolbar-heading');
+        if (headingEl) {
+            headingEl.textContent = `${activeUser.name}'s Review Board`;
+        }
+
+        // Update or toggle the Authored-by-me strip in-place
+        let strip = container.querySelector('#kanban-authored-strip');
+        if (showAuthoredStrip) {
+            if (!strip) {
+                strip = el('div', 'authored-strip');
+                strip.id = 'kanban-authored-strip';
+                strip.append(el('div', 'authored-strip-label', ''), el('div', 'authored-strip-cards'));
+                container.insertBefore(strip, existingGrid);
+            }
+            const labelEl = strip.querySelector('.authored-strip-label');
+            if (labelEl) {
+                labelEl.textContent = `Authored by ${activeUser.name} (${cols.authored.length})`;
+            }
+            let cardsWrap = strip.querySelector('.authored-strip-cards');
+            if (!cardsWrap) {
+                cardsWrap = el('div', 'authored-strip-cards');
+                strip.appendChild(cardsWrap);
+            }
+            const stripScrollLeft = cardsWrap.scrollLeft;
+            reconcileKeyedChildren(cardsWrap, buildAuthoredEntries());
+            cardsWrap.scrollLeft = stripScrollLeft;
+        } else if (strip) {
+            strip.remove();
+        }
+
+        // Update column header counts & controls in-place
+        const rejCount = existingGrid.querySelector('.kanban-col[data-col="rejected"] .col-count');
+        if (rejCount) {
+            rejCount.textContent = String(cols.rejected.length);
+        }
+        const needsCount = existingGrid.querySelector('.kanban-col[data-col="needs_review"] .col-count');
+        if (needsCount) {
+            needsCount.textContent = String(cols.needsReturned.length + cols.needsUntouched.length);
+        }
+        const staleBtn = existingGrid.querySelector('#btn-kanban-stale-toggle');
+        if (staleBtn) {
+            staleBtn.classList.toggle('is-active', Boolean(showStale));
+            staleBtn.setAttribute('aria-pressed', String(Boolean(showStale)));
+            staleBtn.textContent = showStale
+                ? 'Hide stale'
+                : (cols.staleNeedsReviewCount > 0 ? `Show stale (${cols.staleNeedsReviewCount})` : 'Show stale');
+        }
+        const appCount = existingGrid.querySelector('.kanban-col[data-col="approved"] .col-count');
+        if (appCount) {
+            appCount.textContent = String(cols.approved.length);
+        }
+        const clearBtn = existingGrid.querySelector('#btn-clear-approved');
+        if (clearBtn) {
+            clearBtn.disabled = cols.approved.length === 0;
+        }
+
+        // Reconcile each column body in-place with scroll anchor preservation
+        reconcileColumnWithScroll(existingColRejected, buildRejectedEntries());
+        reconcileColumnWithScroll(existingColNeeds, buildNeedsEntries());
+        reconcileColumnWithScroll(existingColApproved, buildApprovedEntries());
+
+        existingGrid.scrollLeft = gridScrollLeft;
+        container.scrollTop = containerScrollTop;
+        container.scrollLeft = containerScrollLeft;
+        return;
+    }
+
+    // Initial mount (or switched to a different reviewer): build persistent shell
+    container.textContent = '';
+    container.dataset.kanbanUserId = userKey;
+
+    // Sub-toolbar above the 3 columns
+    const toolbar = el('div', 'surface-toolbar kanban-toolbar');
+    const left = el('div', 'toolbar-left kanban-toolbar-left');
+    left.append(
+        el('span', 'toolbar-heading', `${activeUser.name}'s Review Board`),
+        el('span', 'toolbar-hint', 'Click any MR card to open the smooth CR Viewer'),
+    );
+    toolbar.append(left);
+    container.appendChild(toolbar);
+
     // Authored-by-me strip controlled by unified top-bar "Show my MRs" button
     if (showAuthoredStrip) {
         const strip = el('div', 'authored-strip');
         strip.id = 'kanban-authored-strip';
         strip.appendChild(el('div', 'authored-strip-label', `Authored by ${activeUser.name} (${cols.authored.length})`));
-        if (cols.authored.length === 0) {
-            strip.appendChild(el('div', 'kanban-col-empty', `No open MRs authored by ${activeUser.name}.`));
-        } else {
-            const list = el('div', 'authored-strip-cards');
-            for (const mr of cols.authored) {
-                list.appendChild(buildKanbanCard(mr, 'authored', cardOpts(mr)));
-            }
-            strip.appendChild(list);
-        }
+        const list = el('div', 'authored-strip-cards');
+        reconcileKeyedChildren(list, buildAuthoredEntries());
+        strip.appendChild(list);
         container.appendChild(strip);
     }
 
@@ -317,13 +708,7 @@ export function renderKanbanBoard(container, {
     colRejected.appendChild(rejHead);
 
     const rejBody = el('div', 'kanban-col-body');
-    if (cols.rejected.length === 0) {
-        rejBody.appendChild(el('div', 'kanban-col-empty', 'No MRs currently waiting on author fixes.'));
-    } else {
-        for (const mr of cols.rejected) {
-            rejBody.appendChild(buildKanbanCard(mr, 'rejected', cardOpts(mr)));
-        }
-    }
+    reconcileKeyedChildren(rejBody, buildRejectedEntries());
     colRejected.appendChild(rejBody);
 
     // Column 2 (MIDDLE): Needs my review (Returned pinned at top + Show stale & Show/Hide Drafts toggles)
@@ -346,35 +731,17 @@ export function renderKanbanBoard(container, {
         ? 'Hide stale'
         : (cols.staleNeedsReviewCount > 0 ? `Show stale (${cols.staleNeedsReviewCount})` : 'Show stale');
     staleBtn.title = 'Show or hide stale MRs (>60 days old) in Needs my review';
-    if (onToggleShowStale) {
-        staleBtn.addEventListener('click', onToggleShowStale);
-    }
+    staleBtn.addEventListener('click', () => {
+        if (container._kanbanCallbacks && container._kanbanCallbacks.onToggleShowStale) {
+            container._kanbanCallbacks.onToggleShowStale();
+        }
+    });
     needsControls.append(staleBtn);
     needsHead.append(needsTitleWrap, needsControls);
     colNeeds.appendChild(needsHead);
 
     const needsBody = el('div', 'kanban-col-body');
-    if (cols.needsReturned.length > 0) {
-        needsBody.appendChild(el(
-            'div',
-            'kanban-subhead is-returned',
-            `Returned after changes (${cols.needsReturned.length}) · pinned`,
-        ));
-        for (const mr of cols.needsReturned) {
-            needsBody.appendChild(buildKanbanCard(mr, 'returned', cardOpts(mr)));
-        }
-    }
-    if (cols.needsUntouched.length > 0) {
-        if (cols.needsReturned.length > 0) {
-            needsBody.appendChild(el('div', 'kanban-subhead', `New / untouched (${cols.needsUntouched.length})`));
-        }
-        for (const mr of cols.needsUntouched) {
-            needsBody.appendChild(buildKanbanCard(mr, 'new', cardOpts(mr)));
-        }
-    }
-    if (cols.needsReturned.length === 0 && cols.needsUntouched.length === 0) {
-        needsBody.appendChild(el('div', 'kanban-col-empty', 'Inbox zero — no MRs waiting for your review.'));
-    }
+    reconcileKeyedChildren(needsBody, buildNeedsEntries());
     colNeeds.appendChild(needsBody);
 
     // Column 3 (RIGHT): Approved (Standup) with Clear approved button
@@ -393,22 +760,16 @@ export function renderKanbanBoard(container, {
     clearBtn.id = 'btn-clear-approved';
     clearBtn.disabled = cols.approved.length === 0;
     clearBtn.title = 'Clear standup list (removes current & merged approved MRs from this column)';
-    clearBtn.addEventListener('click', onClearApproved);
+    clearBtn.addEventListener('click', () => {
+        if (container._kanbanCallbacks && container._kanbanCallbacks.onClearApproved) {
+            container._kanbanCallbacks.onClearApproved();
+        }
+    });
     appHead.append(appTitleWrap, clearBtn);
     colApproved.appendChild(appHead);
 
     const appBody = el('div', 'kanban-col-body');
-    if (cols.approved.length === 0) {
-        appBody.appendChild(el(
-            'div',
-            'kanban-col-empty',
-            'Standup shelf cleared. MRs you approve appear here (even after merge) until cleared.',
-        ));
-    } else {
-        for (const mr of cols.approved) {
-            appBody.appendChild(buildKanbanCard(mr, 'approved', cardOpts(mr)));
-        }
-    }
+    reconcileKeyedChildren(appBody, buildApprovedEntries());
     colApproved.appendChild(appBody);
 
     // Strictly locked left-to-right order: Rejected -> Needs my review -> Approved (Standup)
@@ -525,12 +886,11 @@ function buildKanbanCard(mr, variant, {
         badges.appendChild(targetPill);
     }
     if (variant === 'returned') {
-        const delta = mr.new_commits_since_review || 1;
-        badges.appendChild(el(
-            'span',
-            'status-pill pill-returned',
-            `Returned after changes · +${delta}`,
-        ));
+        const ret = formatReturnedPill(mr);
+        const pill = el('span', 'status-pill pill-returned', ret.text);
+        pill.title = ret.tooltip;
+        pill.setAttribute('aria-label', ret.tooltip);
+        badges.appendChild(pill);
     }
     if (mr.state === 'merged') {
         badges.appendChild(el('span', 'status-pill pill-merged', 'Merged'));
