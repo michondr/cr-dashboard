@@ -1,5 +1,5 @@
 import { getMode, setMode, MODE_MEAN, MODE_MEDIAN } from './toggle.js';
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown, stripMarkdownToPlainPreview } from './markdown.js';
 import { Phase2UiController, showToast, loadPersonalPat, loadVerifiedPatUser } from './settings-ui.js';
 import {
     VIEW_TABLE,
@@ -3612,7 +3612,7 @@ function openTogglLogModal(mr, action) {
                         if (collapsed && thread.notes.length > 0) {
                             const rootNote = thread.notes[0];
                             const previewSpan = el('span', 'review-my-disc-collapsed-preview');
-                            const previewText = String(rootNote.body || '').replace(/\s+/g, ' ').trim();
+                            const previewText = stripMarkdownToPlainPreview(rootNote.body || '');
                             previewSpan.title = `${rootNote.authorName}: ${previewText}`;
                             previewSpan.append(
                                 buildNoteAvatarElement(rootNote, allUsers, { xs: true }),
@@ -3695,8 +3695,8 @@ function openTogglLogModal(mr, action) {
                                 }
                                 noteHead.appendChild(noteActions);
 
-                                const bodyPreview = el('div', 'review-my-disc-body');
-                                bodyPreview.textContent = note.body;
+                                const bodyPreview = el('div', 'review-my-disc-body cr-md-content');
+                                bodyPreview.innerHTML = renderMarkdown(note.body || '', { externalLinks: true, highlightCode: true });
                                 noteEl.append(noteHead, bodyPreview);
 
                                 if (isConfirmingDel && crViewer) {

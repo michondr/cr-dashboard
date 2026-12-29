@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { renderMarkdown } from '../../public/markdown.js';
+import { renderMarkdown, stripMarkdownToPlainPreview } from '../../public/markdown.js';
 
 test('returns an empty string for empty input', () => {
     assert.equal(renderMarkdown(''), '');
@@ -132,4 +132,33 @@ test('supports outer-pipe-free GFM tables and leaves non-table pipe text intact'
     const plainHtml = renderMarkdown(notATable);
     assert.ok(!plainHtml.includes('<table'));
     assert.ok(plainHtml.includes('<code>A | B</code>'));
+});
+
+test('supports multi-backtick inline code spans and optional Darcula syntax highlighting on fenced blocks with strict XSS safety', () => {
+    const multi = renderMarkdown('Use ``a ` b`` and `` `nested` `` plus `<img src=x onerror=alert(1)>` safely.');
+    assert.ok(multi.includes('<code>a ` b</code>'));
+    assert.ok(multi.includes('<code>`nested`</code>'));
+    assert.ok(multi.includes('<code>&lt;img src=x onerror=alert(1)&gt;</code>'));
+    assert.ok(!multi.includes('<img '));
+
+    const phpBlock = renderMarkdown(
+        'Check this:\n```php\npublic function run(string $x = "<script>"): int { return 1; }\n```',
+        { externalLinks: true, highlightCode: true },
+    );
+    assert.ok(phpBlock.includes('<pre class="cr-md-code" data-lang="php"><code class="lang-php">'));
+    assert.ok(phpBlock.includes('<span class="tok-keyword">public</span>'));
+    assert.ok(phpBlock.includes('<span class="tok-variable">$x</span>'));
+    assert.ok(phpBlock.includes('&lt;script&gt;'));
+    assert.ok(!phpBlock.includes('<script>'));
+
+    // Plain / suggestion fences without known syntax language still render clean escaped <pre><code>
+    const suggestionBlock = renderMarkdown('```suggestion:-0+0\nconst x = "<bad>";\n```', { highlightCode: true });
+    assert.ok(suggestionBlock.includes('<pre><code>const x = &quot;&lt;bad&gt;&quot;;</code></pre>'));
+
+    // Collapsed 1-line preview strips backticks, fences, bold, and links into clean plain text
+    const preview = stripMarkdownToPlainPreview(
+        'Remove `.post` from **route** [docs](https://example.test/doc)\n```php\nreturn $a;\n```',
+    );
+    assert.equal(preview, 'Remove .post from route docs return $a;');
+    assert.ok(!preview.includes('`'));
 });

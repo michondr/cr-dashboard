@@ -1,9 +1,11 @@
-// Minimal, self-contained Markdown → HTML renderer for MR descriptions.
+// Minimal, self-contained Markdown → HTML renderer for MR descriptions & discussion notes.
 //
 // Safety contract: the source text is HTML-escaped before any transform runs,
 // so the returned markup only ever contains tags generated below (plus the
 // user's own text as escaped content). Callers may assign the result via
 // innerHTML without re-escaping; nothing from the source can become markup.
+
+import { highlightLine } from './syntax.js';
 
 const ESCAPE = {
     '&': '&amp;',
@@ -46,6 +48,135 @@ function anchorAttrs(href, externalLinks) {
     return `href="${escaped}"`;
 }
 
+function resolveFenceLanguage(infoString) {
+    const raw = String(infoString || '').trim().split(/[\s:{]/)[0].toLowerCase();
+    if (!raw) return null;
+    switch (raw) {
+        case 'php':
+        case 'phtml':
+            return 'php';
+        case 'js':
+        case 'javascript':
+        case 'mjs':
+        case 'cjs':
+        case 'jsx':
+        case 'ts':
+        case 'typescript':
+        case 'tsx':
+            return 'js';
+        case 'html':
+        case 'htm':
+        case 'xml':
+        case 'svg':
+        case 'twig':
+        case 'vue':
+        case 'latte':
+            return 'markup';
+        case 'css':
+        case 'scss':
+        case 'sass':
+        case 'less':
+            return 'css';
+        case 'json':
+        case 'jsonc':
+            return 'json';
+        case 'yaml':
+        case 'yml':
+        case 'neon':
+            return 'yaml';
+        case 'sql':
+        case 'pgsql':
+        case 'postgres':
+        case 'postgresql':
+        case 'mysql':
+            return 'sql';
+        case 'sh':
+        case 'bash':
+        case 'zsh':
+        case 'shell':
+            return 'shell';
+        case 'dockerfile':
+        case 'docker':
+            return 'dockerfile';
+        case 'makefile':
+        case 'make':
+            return 'makefile';
+        case 'ini':
+        case 'toml':
+        case 'conf':
+        case 'cfg':
+            return 'ini';
+        case 'md':
+        case 'markdown':
+            return 'markdown';
+        default:
+            return null;
+    }
+}
+
+// Scans an already HTML-escaped string for CommonMark inline code spans
+// (`code`, ``a ` b``, ```a `` b```) without crossing newlines.
+function replaceInlineCodeSpans(escaped, protect) {
+    let result = '';
+    let i = 0;
+    const len = escaped.length;
+
+    while (i < len) {
+        if (escaped[i] !== '`') {
+            result += escaped[i];
+            i++;
+            continue;
+        }
+
+        // Count opening backtick run length
+        let tickEnd = i;
+        while (tickEnd < len && escaped[tickEnd] === '`') {
+            tickEnd++;
+        }
+        const tickLen = tickEnd - i;
+
+        // Find matching closing run of EXACT length `tickLen` on the same line
+        let search = tickEnd;
+        let closeStart = -1;
+        while (search < len && escaped[search] !== '\n') {
+            if (escaped[search] === '`') {
+                let runEnd = search;
+                while (runEnd < len && escaped[runEnd] === '`') {
+                    runEnd++;
+                }
+                if (runEnd - search === tickLen) {
+                    closeStart = search;
+                    break;
+                }
+                search = runEnd;
+                continue;
+            }
+            search++;
+        }
+
+        if (closeStart === -1 || closeStart === tickEnd) {
+            result += escaped.slice(i, tickEnd);
+            i = tickEnd;
+            continue;
+        }
+
+        let content = escaped.slice(tickEnd, closeStart);
+        // CommonMark rule: strip one leading & one trailing space if both exist and content isn't all spaces
+        if (
+            content.length >= 2
+            && content.startsWith(' ')
+            && content.endsWith(' ')
+            && content.trim() !== ''
+        ) {
+            content = content.slice(1, -1);
+        }
+        result += protect(`<code>${content}</code>`);
+        i = closeStart + tickLen;
+    }
+
+    return result;
+}
+
 // Inline transforms over a single (raw, unescaped) line. Order matters: code
 // spans and links are protected first so emphasis never touches them.
 function inline(raw, { externalLinks = false } = {}) {
@@ -56,8 +187,8 @@ function inline(raw, { externalLinks = false } = {}) {
         return `\u0000TOK${idx}\u0000`;
     };
 
-    // Inline code first; its content is already escaped and never re-parsed.
-    out = out.replace(/`([^`\n]+)`/g, (_, code) => protect(`<code>${code}</code>`));
+    // Inline code first (single & multi-backtick); content is already escaped and never re-parsed.
+    out = replaceInlineCodeSpans(out, protect);
 
     // Images become links (tooltips/panels must not embed remote images), links
     // are validated so only safe schemes survive.
@@ -199,7 +330,7 @@ function parseTableHeader(headerLine, delimiterLine) {
 
 function isNonParagraphBlockStart(lines, idx) {
     const line = lines[idx];
-    if (/^```/.test(line)) return true;
+    if (/^\s*(`{3,}|~{3,})/.test(line)) return true;
     if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) return true;
     if (/^(#{1,6})\s+/.test(line)) return true;
     if (/^>\s?/.test(line)) return true;
@@ -229,16 +360,36 @@ function renderBlocks(lines, opts) {
             continue;
         }
 
-        // Fenced code block (``` or ```lang ... ```).
-        if (/^```/.test(line)) {
+        // Fenced code block (``` or ~~~ with optional language tag).
+        const fenceOpen = /^\s*(`{3,}|~{3,})\s*([^\s`]*).*$/.exec(line);
+        if (fenceOpen) {
+            const fenceChar = fenceOpen[1][0];
+            const fenceLen = fenceOpen[1].length;
+            const rawInfo = fenceOpen[2] || '';
+            const closeRe = new RegExp(`^\\s*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}\\s*$`);
             const buffer = [];
             i++;
-            while (i < lines.length && !/^```/.test(lines[i])) {
+            while (i < lines.length && !closeRe.test(lines[i])) {
                 buffer.push(lines[i]);
                 i++;
             }
-            i++; // skip the closing fence
-            html.push(`<pre><code>${escapeHtml(buffer.join('\n'))}</code></pre>`);
+            if (i < lines.length) {
+                i++; // skip the closing fence
+            }
+
+            const lang = opts.highlightCode ? resolveFenceLanguage(rawInfo) : null;
+            if (lang) {
+                let state = { block: null };
+                const highlighted = buffer.map((codeLine) => {
+                    const res = highlightLine(codeLine, lang, state);
+                    state = res.state;
+                    return res.html;
+                });
+                const safeLangAttr = escapeHtml(rawInfo.trim().split(/[\s:{]/)[0].toLowerCase());
+                html.push(`<pre class="cr-md-code" data-lang="${safeLangAttr}"><code class="lang-${safeLangAttr}">${highlighted.join('\n')}</code></pre>`);
+            } else {
+                html.push(`<pre><code>${escapeHtml(buffer.join('\n'))}</code></pre>`);
+            }
             continue;
         }
 
@@ -375,4 +526,24 @@ export function renderMarkdown(source, opts = {}) {
     }
 
     return renderBlocks(String(source).replace(/\r\n/g, '\n').split('\n'), opts);
+}
+
+/**
+ * Strips Markdown formatting (fences, backticks, links, emphasis, headings)
+ * into a clean single-line plain-text summary suitable for collapsed thread bars.
+ */
+export function stripMarkdownToPlainPreview(source) {
+    if (!source) return '';
+    return String(source)
+        .replace(/\r\n/g, '\n')
+        .replace(/^\s*(?:`{3,}|~{3,})[^\n]*$/gm, ' ')
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/`+/g, '')
+        .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+        .replace(/^\s*>\s?/gm, '')
+        .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+        .replace(/~~([^~\n]+)~~/g, '$1')
+        .replace(/\s+/g, ' ')
+        .trim();
 }

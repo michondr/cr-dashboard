@@ -455,14 +455,14 @@ function resetPhase4State() {
                         {
                             id: String(noteId),
                             web_url: `${mrBase}#note_${noteId}`,
-                            body: 'Should max retries be configurable via RuntimeConfig instead of hardcoded 10?',
+                            body: 'Should max retries be configurable via `RuntimeConfig` instead of hardcoded `10`?',
                             created_at: '2026-11-24T13:10:00+00:00',
                             author: { id: 2, name: 'John Roe', username: 'jroe', avatar_url: johnAvatar },
                         },
                         {
                             id: String(noteId + 1),
                             web_url: `${mrBase}#note_${noteId + 1}`,
-                            body: 'Good catch — extracted to RuntimeConfig::maxRetries() in the latest commit.',
+                            body: 'Good catch — extracted to `RuntimeConfig::maxRetries()` in the latest commit:\n```php\n$limit = RuntimeConfig::maxRetries();\n```',
                             created_at: '2026-11-24T14:05:00+00:00',
                             author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
                         },

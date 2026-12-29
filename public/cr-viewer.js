@@ -15,7 +15,7 @@ import { formatTimerClock, stripJiraPrefix } from './toggl.js';
 import { renderCiPill } from './ci-status.js';
 import { formatBranchFlowMeta } from './stacked.js';
 import { highlightHunkLines } from './syntax.js';
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown, stripMarkdownToPlainPreview } from './markdown.js';
 import {
     loadViewerPrefs,
     saveViewerPrefs,
@@ -2756,7 +2756,7 @@ export class CrViewerController {
         const body = el('div', 'cr-mr-desc-body');
         body.id = 'cr-mr-desc-body';
         body.hidden = this.descriptionCollapsed;
-        body.innerHTML = renderMarkdown(raw, { externalLinks: true });
+        body.innerHTML = renderMarkdown(raw, { externalLinks: true, highlightCode: true });
 
         toggle.addEventListener('click', () => {
             this.descriptionCollapsed = !this.descriptionCollapsed;
@@ -3779,7 +3779,7 @@ export class CrViewerController {
         if (collapsed && notesArr.length > 0) {
             const rootNote = notesArr[0];
             const rootAuthor = (rootNote.author && rootNote.author.name) || 'Reviewer';
-            const previewText = String(rootNote.body || '').replace(/\s+/g, ' ').trim();
+            const previewText = stripMarkdownToPlainPreview(rootNote.body || '');
             const previewWrap = el('span', 'inline-disc-collapsed-preview');
             previewWrap.title = `${rootAuthor}: ${previewText}`;
             previewWrap.append(
@@ -3999,7 +3999,8 @@ export class CrViewerController {
                         editArea.setSelectionRange(editArea.value.length, editArea.value.length);
                     });
                 } else {
-                    const body = el('div', 'inline-note-body', note.body || '');
+                    const body = el('div', 'inline-note-body cr-md-content');
+                    body.innerHTML = renderMarkdown(note.body || '', { externalLinks: true, highlightCode: true });
                     item.appendChild(body);
                 }
 

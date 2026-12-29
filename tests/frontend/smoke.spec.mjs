@@ -3026,11 +3026,20 @@ test('CR Viewer lets reviewer edit and delete own discussion notes inline and li
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(firstNote.locator('.inline-note-body')).toContainText('Should max retries be configurable');
 
-    // 2. Edit inline and save via Ctrl+Enter -> updates body in-place!
+    // 2. Edit inline with Markdown inline code + fenced PHP block and save via Ctrl+Enter ->
+    //    renders formatted <code> + highlighted <pre><code> AND reopening Edit preserves exact raw Markdown!
+    const mdEditBody = 'Updated: make max retries configurable via `RuntimeConfig`.\n```php\nreturn $this->config->maxRetries();\n```';
     await firstNote.locator('.note-edit-btn').click();
-    await firstNote.locator('.inline-note-edit-textarea').fill('Updated: make max retries configurable via RuntimeConfig.');
+    await firstNote.locator('.inline-note-edit-textarea').fill(mdEditBody);
     await firstNote.locator('.inline-note-edit-textarea').press('Control+Enter');
-    await expect(firstNote.locator('.inline-note-body')).toHaveText('Updated: make max retries configurable via RuntimeConfig.');
+    await expect(firstNote.locator('.inline-note-body')).toContainText('Updated: make max retries configurable via RuntimeConfig.');
+    await expect(firstNote.locator('.inline-note-body p code')).toHaveText('RuntimeConfig');
+    await expect(firstNote.locator('.inline-note-body pre.cr-md-code code .tok-keyword')).toContainText('return');
+
+    // Reopen Edit -> textarea holds original raw Markdown (with backticks, never HTML!), then cancel cleanly
+    await firstNote.locator('.note-edit-btn').click();
+    await expect(firstNote.locator('.inline-note-edit-textarea')).toHaveValue(mdEditBody);
+    await firstNote.locator('.inline-note-edit-textarea').press('Escape');
 
     // 3. Add a second inline discussion during this session
     const addBtn = page.locator('.cr-file-card[data-file-path="src/Service/ReviewHandler.php"] .diff-line.diff-add .diff-comment-trigger').first();
@@ -4128,11 +4137,13 @@ test('Returned MR displays thread replies everywhere and never drops outdated or
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
 
     // Tier 1: Inline discussion with OLD head_sha renders on line 21 WITH both root note & author reply,
-    // real <img> avatar for John Roe, and .avatar-mini initials fallback for avatarless Jane Doe!
+    // Markdown inline <code> + Darcula-highlighted <pre><code>, real <img> avatar for John Roe, and initials fallback for Jane Doe!
     const inlineDisc = page.locator('.inline-disc[data-discussion-id="disc_207_1"]');
     await expect(inlineDisc).toBeVisible();
     await expect(inlineDisc).toContainText('Should max retries be configurable via RuntimeConfig');
     await expect(inlineDisc).toContainText('Good catch — extracted to RuntimeConfig::maxRetries()');
+    await expect(inlineDisc.locator('.inline-note').nth(0).locator('.inline-note-body code').first()).toHaveText('RuntimeConfig');
+    await expect(inlineDisc.locator('.inline-note').nth(1).locator('.inline-note-body pre.cr-md-code code .tok-variable')).toContainText('$limit');
     await expect(inlineDisc.locator('.inline-note').nth(0).locator('img.cr-note-avatar')).toHaveCount(1);
     await expect(inlineDisc.locator('.inline-note').nth(1).locator('.avatar-mini')).toHaveText('JD');
 
@@ -4175,9 +4186,11 @@ test('Returned MR displays thread replies everywhere and never drops outdated or
     await expect(modalResolvedThread).not.toHaveClass(/is-collapsed/);
     await expect(modalResolvedThread).toContainText('Confirmed deleted in the latest push!');
 
-    // Own note gets Delete button & real avatar img, author reply gets initials fallback & no Delete button
+    // Own note gets Delete button, real avatar img, and rendered Markdown <code>; author reply renders highlighted fenced PHP block!
     const thread1 = myDisc.locator('.review-my-disc-item[data-discussion-id="disc_207_1"]');
     await expect(thread1.locator('.review-my-disc-note')).toHaveCount(2);
+    await expect(thread1.locator('.review-my-disc-note').nth(0).locator('.review-my-disc-body code').first()).toHaveText('RuntimeConfig');
+    await expect(thread1.locator('.review-my-disc-note').nth(1).locator('.review-my-disc-body pre.cr-md-code code .tok-variable')).toContainText('$limit');
     await expect(thread1.locator('.review-my-disc-note').nth(0).locator('img.cr-note-avatar')).toHaveCount(1);
     await expect(thread1.locator('.review-my-disc-note').nth(1).locator('.avatar-mini')).toHaveText('JD');
     await expect(thread1.locator('.review-disc-delete-btn')).toHaveCount(1);
@@ -4468,7 +4481,8 @@ test('Resolved discussion threads start collapsed, collapse automatically on Res
     await expect(openThread).toHaveClass(/is-resolved/);
     await expect(openThread).toHaveClass(/is-collapsed/);
     await expect(openThread.locator('.inline-disc-notes')).toHaveCount(0);
-    await expect(openThread.locator('.inline-disc-collapsed-preview')).toContainText('Should max retries be configurable');
+    await expect(openThread.locator('.inline-disc-collapsed-preview')).toContainText('Should max retries be configurable via RuntimeConfig');
+    expect(await openThread.locator('.inline-disc-collapsed-preview').textContent()).not.toContain('`');
     await expect(openThread.locator('.inline-disc-collapsed-preview img.cr-note-avatar')).toHaveCount(1);
 
     await openThread.locator('.disc-resolve-btn').click();
