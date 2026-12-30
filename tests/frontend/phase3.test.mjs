@@ -41,12 +41,13 @@ function memoryStorage() {
     };
 }
 
-test('Kanban left-to-right column order is strictly Rejected -> Needs my review -> Approved', () => {
-    assert.deepEqual(KANBAN_COLUMN_ORDER, ['rejected', 'needs_review', 'approved']);
+test('Kanban left-to-right column order is strictly Rejected -> Needs my review -> Approved -> Merged', () => {
+    assert.deepEqual(KANBAN_COLUMN_ORDER, ['rejected', 'needs_review', 'approved', 'merged']);
 });
 
-test('prepareKanbanColumns pins Returned MRs above untouched, filters drafts, and keeps merged standup MRs', () => {
+test('prepareKanbanColumns pins Returned MRs above untouched, filters drafts, keeps Approved open-only, and isolates Merged column', () => {
     const payload = {
+        user_id: 2,
         rejected: [{ id: 1, state: 'opened', draft: false }],
         needs_review: [
             { id: 2, state: 'opened', draft: false, returned_after_changes: false },
@@ -57,24 +58,32 @@ test('prepareKanbanColumns pins Returned MRs above untouched, filters drafts, an
             { id: 5, state: 'opened', draft: false, unresolved_discussions: 1 },
             { id: 6, state: 'merged', draft: false },
         ],
+        merged: [
+            { id: 9, state: 'merged', draft: false, author: { id: 1 }, approved_by_me: false },
+            { id: 6, state: 'merged', draft: false, author: { id: 1 }, approved_by_me: true },
+            { id: 10, state: 'merged', draft: false, author: { id: 2 }, approved_by_me: false },
+        ],
         authored: [
             { id: 7, state: 'opened', draft: true },
             { id: 8, state: 'opened', draft: false },
         ],
         standup_cleared_at: '2026-12-22T09:00:00+00:00',
+        merged_cleared_at: '2026-12-22T08:00:00+00:00',
     };
 
-    const withDrafts = prepareKanbanColumns(payload, false);
+    const withDrafts = prepareKanbanColumns(payload, false, false, true);
     assert.deepEqual(withDrafts.needsReturned.map((m) => m.id), [3]);
     assert.deepEqual(withDrafts.needsUntouched.map((m) => m.id), [2, 4]);
-    assert.deepEqual(withDrafts.approved.map((m) => m.id), [5, 6]);
+    assert.deepEqual(withDrafts.approved.map((m) => m.id), [5]);
+    assert.deepEqual(withDrafts.merged.map((m) => m.id), [9, 6, 10]);
     assert.deepEqual(withDrafts.authored.map((m) => m.id), [7, 8]);
 
-    const withoutDrafts = prepareKanbanColumns(payload, true);
-    assert.deepEqual(withoutDrafts.needsReturned.map((m) => m.id), [3]);
-    assert.deepEqual(withoutDrafts.needsUntouched.map((m) => m.id), [2]);
-    assert.deepEqual(withoutDrafts.approved.map((m) => m.id), [5, 6]);
-    assert.deepEqual(withoutDrafts.authored.map((m) => m.id), [8]);
+    const withoutDraftsOrMyMrs = prepareKanbanColumns(payload, true, false, false);
+    assert.deepEqual(withoutDraftsOrMyMrs.needsReturned.map((m) => m.id), [3]);
+    assert.deepEqual(withoutDraftsOrMyMrs.needsUntouched.map((m) => m.id), [2]);
+    assert.deepEqual(withoutDraftsOrMyMrs.approved.map((m) => m.id), [5]);
+    assert.deepEqual(withoutDraftsOrMyMrs.merged.map((m) => m.id), [9, 6]);
+    assert.deepEqual(withoutDraftsOrMyMrs.authored.map((m) => m.id), [8]);
 });
 
 test('prepareKanbanColumns excludes stale MRs from Needs my review by default, respects Show stale, and keeps Approved stale MRs', () => {

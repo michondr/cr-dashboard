@@ -164,6 +164,48 @@ const PHASE3_EXTRA_MRS = [
         source_branch: 'infra/pgbouncer',
         commits_behind_target: 0,
     },
+    {
+        id: 214,
+        iid: 214,
+        project: { id: 1, path_with_namespace: 'group/app', name: 'App', avatar_url: null },
+        title: 'REC-314 - Migrate cache serializer to igbinary',
+        jira_ticket: 'REC-314',
+        description: 'Already merged MR not approved by user 2, visible in Merged column without Approved by me pill.',
+        author: { id: 1, name: 'Jane Doe', username: 'jdoe', avatar_url: null },
+        state: 'merged',
+        draft: false,
+        stale: false,
+        created_at: '2026-11-23T08:00:00+00:00',
+        merged_at: '2026-11-25T10:30:00+00:00',
+        closed_at: null,
+        web_url: 'https://gitlab.example.test/group/app/-/merge_requests/214',
+        age_seconds: 174600,
+        time_to_first_approval_seconds: 9200,
+        commit_count: 1,
+        commit_diff_urls: [],
+        additions: 48,
+        deletions: 12,
+        pipeline: {
+            id: 21401,
+            status: 'success',
+            indicator: 'check',
+            tint: null,
+            url: 'https://gitlab.example.test/group/app/-/pipelines/21401',
+        },
+        pipeline_url: 'https://gitlab.example.test/group/app/-/pipelines/21401',
+        approvers: [
+            { id: 3, name: 'Ann Lee', username: 'alee', avatar_url: null, approved_at: '2026-11-25T10:00:00+00:00' },
+        ],
+        needs_rebase: false,
+        unresolved_discussions: 0,
+        approved: true,
+        ready: true,
+        labels: ['perf'],
+        head_sha: 'sha214_final',
+        target_branch: 'master',
+        source_branch: 'perf/igbinary-cache',
+        commits_behind_target: 0,
+    },
 ];
 
 let fixture = null;
@@ -725,6 +767,33 @@ function classifyMrForUser(mr, userId, includeStale = false) {
     }
 
     const uid = Number(userId);
+    const approval = Number(mr.author.id) === uid
+        ? null
+        : (mr.approvers || []).find((a) => Number(a.id) === uid);
+    const approvedByMe = Boolean(approval);
+    const sig = reviewSignals.get(`${mr.id}:${uid}`);
+    const reviewedByMe = approvedByMe || Boolean(sig && sig.requestedChanges);
+
+    if (mr.state === 'merged') {
+        const clear = standupClears.get(uid);
+        const mergedMs = mr.merged_at ? Date.parse(mr.merged_at) : 0;
+        const clearedMergedMs = clear && clear.merged_cleared_at ? Date.parse(clear.merged_cleared_at) : null;
+        const isCleared = Boolean(
+            clear
+            && clearedMergedMs !== null
+            && (mergedMs <= clearedMergedMs || (clear.merged_cleared_mr_ids && clear.merged_cleared_mr_ids.has(mr.id))),
+        );
+        return {
+            bucket: isCleared ? 'merged_cleared' : 'merged',
+            returned_after_changes: false,
+            new_commits_since_review: 0,
+            reviewer_requested_changes: Boolean(sig && sig.requestedChanges),
+            user_unresolved_discussions: 0,
+            approved_by_me: approvedByMe,
+            reviewed_by_me: reviewedByMe,
+        };
+    }
+
     if (Number(mr.author.id) === uid) {
         return {
             bucket: mr.state === 'opened' ? 'authored' : null,
@@ -732,26 +801,8 @@ function classifyMrForUser(mr, userId, includeStale = false) {
             new_commits_since_review: 0,
             reviewer_requested_changes: false,
             user_unresolved_discussions: 0,
-        };
-    }
-
-    // Rule 1: Approval takes strict precedence over open discussions, rejections, and staleness
-    const approval = (mr.approvers || []).find((a) => Number(a.id) === uid);
-    if (approval) {
-        const clear = standupClears.get(uid);
-        const approvedMs = approval.approved_at ? Date.parse(approval.approved_at) : 0;
-        const clearedMs = clear ? Date.parse(clear.cleared_at) : 0;
-        const isCleared = Boolean(
-            clear
-            && approvedMs <= clearedMs
-            && (mr.state === 'merged' || clear.cleared_mr_ids.has(mr.id)),
-        );
-        return {
-            bucket: isCleared ? 'approved_cleared' : 'approved',
-            returned_after_changes: false,
-            new_commits_since_review: 0,
-            reviewer_requested_changes: false,
-            user_unresolved_discussions: 0,
+            approved_by_me: false,
+            reviewed_by_me: false,
         };
     }
 
@@ -762,10 +813,33 @@ function classifyMrForUser(mr, userId, includeStale = false) {
             new_commits_since_review: 0,
             reviewer_requested_changes: false,
             user_unresolved_discussions: 0,
+            approved_by_me: approvedByMe,
+            reviewed_by_me: reviewedByMe,
         };
     }
 
-    const sig = reviewSignals.get(`${mr.id}:${uid}`);
+    // Rule 1: Approval takes strict precedence for open MRs
+    if (approval) {
+        const clear = standupClears.get(uid);
+        const approvedMs = approval.approved_at ? Date.parse(approval.approved_at) : 0;
+        const clearedMs = clear && clear.cleared_at ? Date.parse(clear.cleared_at) : null;
+        const isCleared = Boolean(
+            clear
+            && clearedMs !== null
+            && approvedMs <= clearedMs
+            && clear.cleared_mr_ids.has(mr.id),
+        );
+        return {
+            bucket: isCleared ? 'approved_cleared' : 'approved',
+            returned_after_changes: false,
+            new_commits_since_review: 0,
+            reviewer_requested_changes: false,
+            user_unresolved_discussions: 0,
+            approved_by_me: true,
+            reviewed_by_me: true,
+        };
+    }
+
     if (sig && sig.requestedChanges) {
         if (sig.returned) {
             if (mr.stale && !includeStale) {
@@ -870,6 +944,8 @@ function enrichMr(mr, userId, includeStale = false) {
         new_commits_since_review: cls.new_commits_since_review,
         reviewer_requested_changes: cls.reviewer_requested_changes,
         user_unresolved_discussions: cls.user_unresolved_discussions,
+        approved_by_me: Boolean(cls.approved_by_me),
+        reviewed_by_me: Boolean(cls.reviewed_by_me),
     };
 }
 
@@ -896,6 +972,7 @@ function buildKanbanForUser(userId, excludedIds = new Set(), includeStale = fals
     const needsReturned = [];
     const needsUntouched = [];
     const approvedStandup = [];
+    const merged = [];
     const authored = [];
     let staleNeedsReviewCount = 0;
 
@@ -913,6 +990,8 @@ function buildKanbanForUser(userId, excludedIds = new Set(), includeStale = fals
             }
         } else if (mr.kanban_bucket === 'approved') {
             approvedStandup.push(mr);
+        } else if (mr.kanban_bucket === 'merged') {
+            merged.push(mr);
         } else if (mr.kanban_bucket === 'authored') {
             authored.push(mr);
         } else if (mr.stale && !includeStale) {
@@ -923,14 +1002,18 @@ function buildKanbanForUser(userId, excludedIds = new Set(), includeStale = fals
         }
     }
 
+    merged.sort((a, b) => String(b.merged_at || b.created_at || '').localeCompare(String(a.merged_at || a.created_at || '')));
+
     const clear = standupClears.get(uid);
     return {
         user_id: uid,
         rejected,
         needs_review: [...needsReturned, ...needsUntouched],
         approved_standup: approvedStandup,
+        merged,
         authored,
-        standup_cleared_at: clear ? clear.cleared_at : null,
+        standup_cleared_at: clear ? (clear.cleared_at || null) : null,
+        merged_cleared_at: clear ? (clear.merged_cleared_at || null) : null,
         stale_needs_review_count: staleNeedsReviewCount,
     };
 }
@@ -1092,26 +1175,97 @@ const server = http.createServer((req, res) => {
         readBody(req, (raw) => {
             const input = JSON.parse(raw || '{}');
             const uid = Number(input.user_id || url.searchParams.get('user') || 0);
+            const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
             if (!uid) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ error: 'user_id required.' }));
                 return;
             }
-            const before = buildKanbanForUser(uid);
-            const prev = standupClears.get(uid);
-            const clearedIds = new Set(prev ? prev.cleared_mr_ids : []);
+            const before = buildKanbanForUser(uid, excludedIds);
+            const prev = standupClears.get(uid) || {
+                cleared_at: null,
+                cleared_mr_ids: new Set(),
+                merged_cleared_at: null,
+                merged_cleared_mr_ids: new Set(),
+            };
+            const nowIso = new Date().toISOString();
+            if (input.column === 'merged') {
+                const mergedClearedIds = new Set(prev.merged_cleared_mr_ids || []);
+                for (const mr of before.merged) {
+                    mergedClearedIds.add(mr.id);
+                }
+                standupClears.set(uid, {
+                    ...prev,
+                    merged_cleared_at: nowIso,
+                    merged_cleared_mr_ids: mergedClearedIds,
+                });
+                const after = buildKanbanForUser(uid, excludedIds);
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    ok: true,
+                    user_id: uid,
+                    cleared_count: before.merged.length,
+                    merged_cleared_at: nowIso,
+                    kanban: after,
+                }));
+                return;
+            }
+            const clearedIds = new Set(prev.cleared_mr_ids || []);
             for (const mr of before.approved_standup) {
                 clearedIds.add(mr.id);
             }
-            const clearedAt = new Date().toISOString();
-            standupClears.set(uid, { cleared_at: clearedAt, cleared_mr_ids: clearedIds });
-            const after = buildKanbanForUser(uid);
+            standupClears.set(uid, {
+                ...prev,
+                cleared_at: nowIso,
+                cleared_mr_ids: clearedIds,
+            });
+            const after = buildKanbanForUser(uid, excludedIds);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
                 ok: true,
                 user_id: uid,
                 cleared_count: before.approved_standup.length,
-                cleared_at: clearedAt,
+                cleared_at: nowIso,
+                kanban: after,
+            }));
+        });
+        return;
+    }
+
+    if ((url.pathname === '/api/standup/clear-merged' || url.pathname === '/api/kanban/clear-merged') && req.method === 'POST') {
+        readBody(req, (raw) => {
+            const input = JSON.parse(raw || '{}');
+            const uid = Number(input.user_id || url.searchParams.get('user') || 0);
+            const excludedIds = parseExcludedUserIds(url.searchParams.get('exclude_users'));
+            if (!uid) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'user_id required.' }));
+                return;
+            }
+            const before = buildKanbanForUser(uid, excludedIds);
+            const prev = standupClears.get(uid) || {
+                cleared_at: null,
+                cleared_mr_ids: new Set(),
+                merged_cleared_at: null,
+                merged_cleared_mr_ids: new Set(),
+            };
+            const mergedClearedIds = new Set(prev.merged_cleared_mr_ids || []);
+            for (const mr of before.merged) {
+                mergedClearedIds.add(mr.id);
+            }
+            const mergedClearedAt = new Date().toISOString();
+            standupClears.set(uid, {
+                ...prev,
+                merged_cleared_at: mergedClearedAt,
+                merged_cleared_mr_ids: mergedClearedIds,
+            });
+            const after = buildKanbanForUser(uid, excludedIds);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: true,
+                user_id: uid,
+                cleared_count: before.merged.length,
+                merged_cleared_at: mergedClearedAt,
                 kanban: after,
             }));
         });
@@ -1844,6 +1998,31 @@ const server = http.createServer((req, res) => {
             'Cache-Control': 'private, max-age=3600',
         });
         res.end(pngBytes);
+        return;
+    }
+
+    const mrByIidMatch = url.pathname.match(/^\/api\/mr\/by-iid\/(\d+)$/);
+    if (mrByIidMatch && req.method === 'GET') {
+        const targetIid = Number(mrByIidMatch[1]);
+        const projectParam = url.searchParams.get('project');
+        const targetProjectId = projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
+        const user = url.searchParams.get('user');
+        const matches = fixture.mrs.filter(
+            (candidate) => Number(candidate.iid) === targetIid
+                && (targetProjectId === null || Number(candidate.project?.id ?? candidate.project_id) === targetProjectId),
+        );
+        matches.sort((a, b) => {
+            const aOpen = a.state === 'opened' ? 1 : 0;
+            const bOpen = b.state === 'opened' ? 1 : 0;
+            if (aOpen !== bOpen) return bOpen - aOpen;
+            const aUpd = a.updated_at ? Date.parse(a.updated_at) : 0;
+            const bUpd = b.updated_at ? Date.parse(b.updated_at) : 0;
+            if (aUpd !== bUpd) return bUpd - aUpd;
+            return Number(b.id) - Number(a.id);
+        });
+        const mr = matches[0] || null;
+        res.writeHead(mr === null ? 404 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ mr: mr ? enrichMr(mr, user, true) : null }));
         return;
     }
 

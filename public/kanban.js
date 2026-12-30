@@ -1,14 +1,15 @@
-// 3-Column Reviewer Kanban pure classification/ordering helpers & renderer.
+// 4-Column Reviewer Kanban pure classification/ordering helpers & renderer.
 // Owner-locked left-to-right column order:
 //   1. Rejected (waiting for fixes)     [left]
-//   2. Needs my review                  [middle: Returned pinned at top + Show/Hide Drafts]
-//   3. Approved                         [right: includes merged MRs + Clear approved]
+//   2. Needs my review                  [Returned pinned at top + Show/Hide Drafts]
+//   3. Approved                         [open MRs approved by me + Clear approved]
+//   4. Merged                           [rightmost: all merged MRs + Approved by me pill + Clear merged]
 
 import { normalizeCiState, renderCiPill } from './ci-status.js';
 import { createTargetMrPill } from './stacked.js';
 import { buildJiraIssueUrl, stripJiraPrefix } from './toggl.js';
 
-export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved'];
+export const KANBAN_COLUMN_ORDER = ['rejected', 'needs_review', 'approved', 'merged'];
 
 export const VIEW_STORAGE_KEY = 'cr-dashboard-view-v3';
 export const SHOW_STALE_STORAGE_KEY = 'cr-dashboard-show-stale-v3';
@@ -108,22 +109,33 @@ export function saveWorkspaceView(view, storage = getLocalStorage()) {
 }
 
 /**
- * Pure helper to prepare Kanban columns from an API `/api/data` or `/api/kanban`
- * payload for given `hideDrafts` and `showStale` settings. Guarantees:
+ * Pure helper to prepare 4-column Kanban columns from an API `/api/data` or
+ * `/api/kanban` payload for given `hideDrafts`, `showStale`, and `showMyMrs`
+ * settings. Guarantees:
  *  - Stale MRs (>60 days old) are excluded from `needs_review` by default unless `showStale` is true.
  *  - Returned-after-changes MRs are pinned strictly above untouched MRs in `needs_review`.
  *  - Draft MRs are filtered out of `needs_review` (and `authored`) when `hideDrafts` is true.
- *  - Approved keeps open, stale, and already-merged MRs (approval takes precedence).
+ *  - Approved contains ONLY open (not yet merged) MRs approved by the selected user.
+ *  - Merged (rightmost) contains all recently merged MRs regardless of approval,
+ *    respecting the `showMyMrs` toggle for self-authored merged MRs.
  */
-export function prepareKanbanColumns(kanbanPayload, hideDrafts = false, showStale = false) {
+export function prepareKanbanColumns(
+    kanbanPayload,
+    hideDrafts = false,
+    showStale = false,
+    showMyMrs = true,
+    userId = null,
+) {
     if (!kanbanPayload || typeof kanbanPayload !== 'object') {
         return {
             rejected: [],
             needsReturned: [],
             needsUntouched: [],
             approved: [],
+            merged: [],
             authored: [],
             standupClearedAt: null,
+            mergedClearedAt: null,
             staleNeedsReviewCount: 0,
         };
     }
@@ -139,7 +151,15 @@ export function prepareKanbanColumns(kanbanPayload, hideDrafts = false, showStal
     const needsReturned = filteredNeeds.filter((mr) => mr.returned_after_changes === true);
     const needsUntouched = filteredNeeds.filter((mr) => mr.returned_after_changes !== true);
 
-    const approved = Array.isArray(kanbanPayload.approved_standup) ? [...kanbanPayload.approved_standup] : [];
+    const rawApproved = Array.isArray(kanbanPayload.approved_standup) ? kanbanPayload.approved_standup : [];
+    const approved = rawApproved.filter((mr) => mr.state !== 'merged');
+    const rawMerged = Array.isArray(kanbanPayload.merged) ? kanbanPayload.merged : [];
+    const effectiveUserId = (userId != null && String(userId) !== '')
+        ? userId
+        : (kanbanPayload.user_id != null && String(kanbanPayload.user_id) !== '' ? kanbanPayload.user_id : null);
+    const merged = (!showMyMrs && effectiveUserId != null)
+        ? rawMerged.filter((mr) => String(mr.author && mr.author.id) !== String(effectiveUserId))
+        : [...rawMerged];
     const rawAuthored = Array.isArray(kanbanPayload.authored) ? kanbanPayload.authored : [];
     const authored = hideDrafts ? rawAuthored.filter((mr) => mr.draft !== true) : [...rawAuthored];
     const staleCountFromPayload = Number(kanbanPayload.stale_needs_review_count);
@@ -152,8 +172,10 @@ export function prepareKanbanColumns(kanbanPayload, hideDrafts = false, showStal
         needsReturned,
         needsUntouched,
         approved,
+        merged,
         authored,
         standupClearedAt: kanbanPayload.standup_cleared_at || null,
+        mergedClearedAt: kanbanPayload.merged_cleared_at || null,
         staleNeedsReviewCount,
     };
 }
@@ -292,6 +314,9 @@ function buildCardSignature(mr, variant, {
         jiraUrl || '',
         mr.web_url || '',
         mr.state || '',
+        mr.merged_at || '',
+        Boolean(mr.approved_by_me),
+        Boolean(mr.reviewed_by_me),
         Boolean(mr.draft),
         Boolean(mr.stale),
         Boolean(mr.needs_rebase),
@@ -438,8 +463,8 @@ export function patchKanbanCardInPlace(container, mr, opts) {
 }
 
 /**
- * Renders the 3-column Kanban board in the owner-locked left-to-right order:
- * Rejected -> Needs my review -> Approved.
+ * Renders the 4-column Kanban board in the owner-locked left-to-right order:
+ * Rejected -> Needs my review -> Approved -> Merged.
  *
  * When re-rendering for the same active reviewer, preserves the persistent
  * board shell and scrollable column containers, reconciling cards in-place
@@ -460,6 +485,7 @@ export function renderKanbanBoard(container, {
     onToggleShowStale,
     onToggleAuthoredStrip,
     onClearApproved,
+    onClearMerged,
     onApproveMr,
     onRequestChangesMr,
     onOpenMr,
@@ -474,6 +500,7 @@ export function renderKanbanBoard(container, {
     container._kanbanCallbacks = {
         onToggleShowStale,
         onClearApproved,
+        onClearMerged,
     };
 
     // When "Everyone" is selected, offer a clean one-click reviewer picker
@@ -482,11 +509,11 @@ export function renderKanbanBoard(container, {
         container.textContent = '';
         const prompt = el('div', 'kanban-empty-user');
         prompt.append(
-            el('h2', 'kanban-empty-title', 'Select a reviewer for the 3-Column Kanban'),
+            el('h2', 'kanban-empty-title', 'Select a reviewer for the 4-Column Kanban'),
             el(
                 'p',
                 'muted-sm',
-                'Kanban classifies MRs relative to your personal review queue (Rejected, Needs my review with Returned pinned at top, Approved Standup). Pick a reviewer below or switch to Table view.',
+                'Kanban classifies MRs relative to your personal review queue (Rejected, Needs my review with Returned pinned at top, Approved open MRs, and Merged MRs). Pick a reviewer below or switch to Table view.',
             ),
         );
         const picks = el('div', 'user-quick-picks');
@@ -508,7 +535,13 @@ export function renderKanbanBoard(container, {
         name: `User #${userId}`,
     };
 
-    const cols = prepareKanbanColumns(data && data.kanban, hideDrafts, showStale);
+    const cols = prepareKanbanColumns(
+        data && data.kanban,
+        hideDrafts,
+        showStale,
+        showAuthoredStrip !== false,
+        userId,
+    );
 
     const cardOpts = (mr) => ({
         jiraUrl,
@@ -532,7 +565,10 @@ export function renderKanbanBoard(container, {
     const existingColRejected = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="rejected"] .kanban-col-body') : null;
     const existingColNeeds = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="needs_review"] .kanban-col-body') : null;
     const existingColApproved = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="approved"] .kanban-col-body') : null;
-    const canReuseShell = Boolean(existingGrid && existingColRejected && existingColNeeds && existingColApproved);
+    const existingColMerged = existingGrid ? existingGrid.querySelector('.kanban-col[data-col="merged"] .kanban-col-body') : null;
+    const canReuseShell = Boolean(
+        existingGrid && existingColRejected && existingColNeeds && existingColApproved && existingColMerged,
+    );
 
     const buildAuthoredEntries = () => {
         if (cols.authored.length === 0) {
@@ -580,9 +616,16 @@ export function renderKanbanBoard(container, {
 
     const buildApprovedEntries = () => {
         if (cols.approved.length === 0) {
-            return [makeEmptyEntry('Standup shelf cleared. MRs you approve appear here (even after merge) until cleared.')];
+            return [makeEmptyEntry('No open approved MRs. Open MRs you approve appear here until merged or cleared.')];
         }
         return cols.approved.map((mr) => makeCardEntry(mr, 'approved', cardOpts(mr)));
+    };
+
+    const buildMergedEntries = () => {
+        if (cols.merged.length === 0) {
+            return [makeEmptyEntry('Merged shelf cleared. Newly merged MRs appear here until cleared.')];
+        }
+        return cols.merged.map((mr) => makeCardEntry(mr, 'merged', cardOpts(mr)));
     };
 
     if (canReuseShell) {
@@ -645,11 +688,20 @@ export function renderKanbanBoard(container, {
         if (clearBtn) {
             clearBtn.disabled = cols.approved.length === 0;
         }
+        const mergedCount = existingGrid.querySelector('.kanban-col[data-col="merged"] .col-count');
+        if (mergedCount) {
+            mergedCount.textContent = String(cols.merged.length);
+        }
+        const clearMergedBtn = existingGrid.querySelector('#btn-clear-merged');
+        if (clearMergedBtn) {
+            clearMergedBtn.disabled = cols.merged.length === 0;
+        }
 
         // Reconcile each column body in-place with scroll anchor preservation
         reconcileColumnWithScroll(existingColRejected, buildRejectedEntries());
         reconcileColumnWithScroll(existingColNeeds, buildNeedsEntries());
         reconcileColumnWithScroll(existingColApproved, buildApprovedEntries());
+        reconcileColumnWithScroll(existingColMerged, buildMergedEntries());
 
         existingGrid.scrollLeft = gridScrollLeft;
         container.scrollTop = containerScrollTop;
@@ -736,7 +788,7 @@ export function renderKanbanBoard(container, {
     reconcileKeyedChildren(needsBody, buildNeedsEntries());
     colNeeds.appendChild(needsBody);
 
-    // Column 3 (RIGHT): Approved with Clear approved button
+    // Column 3: Approved (open MRs approved by selected user) with Clear approved button
     const colApproved = el('section', 'kanban-col');
     colApproved.dataset.col = 'approved';
     colApproved.setAttribute('aria-label', 'Approved');
@@ -751,7 +803,7 @@ export function renderKanbanBoard(container, {
     clearBtn.type = 'button';
     clearBtn.id = 'btn-clear-approved';
     clearBtn.disabled = cols.approved.length === 0;
-    clearBtn.title = 'Clear standup list (removes current & merged approved MRs from this column)';
+    clearBtn.title = 'Clear open approved MRs from this column';
     clearBtn.addEventListener('click', () => {
         if (container._kanbanCallbacks && container._kanbanCallbacks.onClearApproved) {
             container._kanbanCallbacks.onClearApproved();
@@ -764,8 +816,36 @@ export function renderKanbanBoard(container, {
     reconcileKeyedChildren(appBody, buildApprovedEntries());
     colApproved.appendChild(appBody);
 
-    // Strictly locked left-to-right order: Rejected -> Needs my review -> Approved
-    board.append(colRejected, colNeeds, colApproved);
+    // Column 4 (RIGHTMOST): Merged (all merged MRs regardless of approval) with Clear merged button
+    const colMerged = el('section', 'kanban-col');
+    colMerged.dataset.col = 'merged';
+    colMerged.setAttribute('aria-label', 'Merged');
+    const mergedHead = el('div', 'kanban-col-head');
+    const mergedTitleWrap = el('div', 'kanban-col-title-wrap');
+    mergedTitleWrap.append(
+        el('span', 'col-dot dot-merged'),
+        el('h2', 'kanban-col-title', 'Merged'),
+        el('span', 'col-count', String(cols.merged.length)),
+    );
+    const clearMergedBtn = el('button', 'btn btn-ghost btn-xs', 'Clear merged');
+    clearMergedBtn.type = 'button';
+    clearMergedBtn.id = 'btn-clear-merged';
+    clearMergedBtn.disabled = cols.merged.length === 0;
+    clearMergedBtn.title = 'Clear merged list (hides merged MRs up to now from this column)';
+    clearMergedBtn.addEventListener('click', () => {
+        if (container._kanbanCallbacks && container._kanbanCallbacks.onClearMerged) {
+            container._kanbanCallbacks.onClearMerged();
+        }
+    });
+    mergedHead.append(mergedTitleWrap, clearMergedBtn);
+    colMerged.appendChild(mergedHead);
+
+    const mergedBody = el('div', 'kanban-col-body');
+    reconcileKeyedChildren(mergedBody, buildMergedEntries());
+    colMerged.appendChild(mergedBody);
+
+    // Strictly locked left-to-right order: Rejected -> Needs my review -> Approved -> Merged
+    board.append(colRejected, colNeeds, colApproved, colMerged);
     container.appendChild(board);
 }
 
@@ -886,7 +966,17 @@ function buildKanbanCard(mr, variant, {
         pill.setAttribute('aria-label', ret.tooltip);
         badges.appendChild(pill);
     }
-    if (mr.state === 'merged') {
+    if (variant === 'merged') {
+        if (mr.approved_by_me === true) {
+            const approvedPill = el('span', 'status-pill pill-approved-by-me', 'Approved by me');
+            approvedPill.title = 'You approved this merge request';
+            badges.appendChild(approvedPill);
+        } else if (mr.reviewed_by_me === true) {
+            const reviewedPill = el('span', 'status-pill pill-reviewed-by-me', 'Reviewed');
+            reviewedPill.title = 'You left review comments on this merge request without approving';
+            badges.appendChild(reviewedPill);
+        }
+    } else if (mr.state === 'merged') {
         badges.appendChild(el('span', 'status-pill pill-merged', 'Merged'));
     }
     if (typeof mr.commits_behind_target === 'number' && mr.commits_behind_target > 0) {

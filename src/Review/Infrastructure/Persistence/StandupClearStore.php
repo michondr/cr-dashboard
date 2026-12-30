@@ -20,10 +20,11 @@ use function json_decode;
 use function json_encode;
 
 /**
- * Portable DBAL persistence for per-user Standup Approved clear markers.
- * Tracks `cleared_at` plus explicitly cleared MR IDs so approved MRs (including
- * already-merged ones) stay visible in the Approved (Standup) column until the
- * user clicks "Clear approved".
+ * Portable DBAL persistence for per-user Kanban clear markers:
+ *  - `cleared_at` / `cleared_mr_ids` for the Approved column ("Clear approved")
+ *  - `merged_cleared_at` / `merged_cleared_mr_ids` for the Merged column ("Clear merged")
+ *
+ * Both clear markers are completely independent per user.
  */
 final class StandupClearStore
 {
@@ -32,13 +33,21 @@ final class StandupClearStore
     }
 
     /**
-     * @return null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>}
+     * @return null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at: null|int,
+     *   merged_cleared_mr_ids: list<int>
+     * }
      */
     public function getForUser(int $userId): null|array
     {
         try {
             $row = $this->connection->fetchAssociative(
-                'SELECT user_id, cleared_at, cleared_mr_ids FROM standup_clears WHERE user_id = ?',
+                'SELECT user_id, cleared_at, cleared_mr_ids, merged_cleared_at, merged_cleared_mr_ids
+                 FROM standup_clears
+                 WHERE user_id = ?',
                 [$userId],
             );
         } catch (TableNotFoundException) {
@@ -50,7 +59,8 @@ final class StandupClearStore
         }
 
         $clearedAt = PortableTimestamp::fromStorage($row['cleared_at'] ?? null);
-        if ($clearedAt === null) {
+        $mergedClearedAt = PortableTimestamp::fromStorage($row['merged_cleared_at'] ?? null);
+        if ($clearedAt === null && $mergedClearedAt === null) {
             return null;
         }
 
@@ -58,26 +68,34 @@ final class StandupClearStore
             'user_id' => $userId,
             'cleared_at' => $clearedAt,
             'cleared_mr_ids' => $this->decodeIds($row['cleared_mr_ids'] ?? null),
+            'merged_cleared_at' => $mergedClearedAt,
+            'merged_cleared_mr_ids' => $this->decodeIds($row['merged_cleared_mr_ids'] ?? null),
         ];
     }
 
     /**
-     * Records a "Clear approved" action for `$userId` at `$now`. Merges the
-     * newly cleared MR IDs with any previously cleared MR IDs.
+     * Records a "Clear approved" action for `$userId` at `$now` without touching
+     * any existing Clear-merged marker.
      *
      * @param list<int> $mrIds
      *
-     * @return array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>}
+     * @return array{
+     *   user_id: int,
+     *   cleared_at: int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at: null|int,
+     *   merged_cleared_mr_ids: list<int>
+     * }
      */
     public function clearForUser(int $userId, array $mrIds, int $now): array
     {
         $existing = $this->getForUser($userId);
-        $merged = array_values(array_unique(array_merge(
+        $mergedIds = array_values(array_unique(array_merge(
             $existing['cleared_mr_ids'] ?? [],
             array_map(static fn (int $id): int => $id, $mrIds),
         )));
 
-        $encoded = json_encode($merged);
+        $encoded = json_encode($mergedIds);
         $json = $encoded === false ? '[]' : $encoded;
 
         $this->connection->executeStatement(
@@ -91,13 +109,58 @@ final class StandupClearStore
         return [
             'user_id' => $userId,
             'cleared_at' => $now,
-            'cleared_mr_ids' => $merged,
+            'cleared_mr_ids' => $mergedIds,
+            'merged_cleared_at' => $existing['merged_cleared_at'] ?? null,
+            'merged_cleared_mr_ids' => $existing['merged_cleared_mr_ids'] ?? [],
         ];
     }
 
     /**
-     * Removes a single MR ID from `$userId`'s cleared set (called when the user
-     * newly approves an MR after a prior Clear approved click).
+     * Records a "Clear merged" action for `$userId` at `$now` without touching
+     * any existing Clear-approved marker.
+     *
+     * @param list<int> $mrIds
+     *
+     * @return array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at: int,
+     *   merged_cleared_mr_ids: list<int>
+     * }
+     */
+    public function clearMergedForUser(int $userId, array $mrIds, int $now): array
+    {
+        $existing = $this->getForUser($userId);
+        $clearedMergedIds = array_values(array_unique(array_merge(
+            $existing['merged_cleared_mr_ids'] ?? [],
+            array_map(static fn (int $id): int => $id, $mrIds),
+        )));
+
+        $encoded = json_encode($clearedMergedIds);
+        $json = $encoded === false ? '[]' : $encoded;
+
+        $this->connection->executeStatement(
+            'INSERT INTO standup_clears (user_id, cleared_at, cleared_mr_ids, merged_cleared_at, merged_cleared_mr_ids)
+             VALUES (?, NULL, ?, ?, ?)
+             ON CONFLICT (user_id) DO UPDATE SET
+                merged_cleared_at = excluded.merged_cleared_at,
+                merged_cleared_mr_ids = excluded.merged_cleared_mr_ids',
+            [$userId, '[]', PortableTimestamp::toStorage($now), $json],
+        );
+
+        return [
+            'user_id' => $userId,
+            'cleared_at' => $existing['cleared_at'] ?? null,
+            'cleared_mr_ids' => $existing['cleared_mr_ids'] ?? [],
+            'merged_cleared_at' => $now,
+            'merged_cleared_mr_ids' => $clearedMergedIds,
+        ];
+    }
+
+    /**
+     * Removes a single MR ID from `$userId`'s cleared-approved set (called when
+     * the user newly approves an MR after a prior Clear approved click).
      */
     public function unclearMergeRequest(int $userId, int $mrId): void
     {

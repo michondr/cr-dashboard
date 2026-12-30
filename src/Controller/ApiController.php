@@ -44,6 +44,26 @@ final class ApiController
         return new JsonResponse(['users' => $this->apiBuilder->buildAllUsers()]);
     }
 
+    #[Route('/api/mr/by-iid/{iid}', name: 'api_mr_by_iid', methods: ['GET'], requirements: ['iid' => '\d+'])]
+    public function mrByIid(Request $request, int $iid): JsonResponse
+    {
+        $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
+        $rawProject = $request->query->get('project');
+        $projectId = is_string($rawProject) && $rawProject !== '' && ctype_digit($rawProject) && (int) $rawProject > 0
+            ? (int) $rawProject
+            : null;
+
+        $mr = $this->apiBuilder->buildMrByIid(
+            $iid,
+            time(),
+            $projectId,
+            $this->resolveUser($request),
+            $excludeUsers,
+        );
+
+        return new JsonResponse(['mr' => $mr], $mr === null ? 404 : 200);
+    }
+
     /**
      * Single-MR payload for SSE-driven row patches: same shape as one element
      * of `mrs` in `/api/data`, without the metrics/users/meta overhead. 404

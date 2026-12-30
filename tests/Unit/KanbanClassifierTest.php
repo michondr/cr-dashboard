@@ -169,16 +169,28 @@ final class KanbanClassifierTest extends TestCase
         self::assertFalse($result['returned_after_changes']);
     }
 
-    public function testStandupRetainsMergedApprovedMrUntilClearedAndShowsNewApprovalsAfterClear(): void
+    public function testApprovedClearHandlesOpenMrsAndMergedColumnTracksAllMergedMrsIndependently(): void
     {
-        $mergedMr = $this->mr(106, authorId: 1, state: 'merged', headSha: 'sha_m');
+        $openApproved = $this->mr(105, authorId: 1, state: 'opened', headSha: 'sha_open');
+        $mergedApproved = $this->mr(106, authorId: 1, state: 'merged', headSha: 'sha_m1');
+        $mergedApproved['merged_at'] = self::NOW - 900;
+        $mergedUnapproved = $this->mr(111, authorId: 1, state: 'merged', headSha: 'sha_m2');
+        $mergedUnapproved['merged_at'] = self::NOW - 300;
+        $mergedReviewedOnly = $this->mr(112, authorId: 1, state: 'merged', headSha: 'sha_m3');
+        $mergedReviewedOnly['merged_at'] = self::NOW - 450;
+        $mergedOld = $this->mr(113, authorId: 1, state: 'merged', headSha: 'sha_old');
+        $mergedOld['merged_at'] = self::NOW - (10 * 86400);
+
         $dataset = new Dataset(
             users: [],
-            mrs: [$mergedMr],
+            mrs: [$openApproved, $mergedApproved, $mergedUnapproved, $mergedReviewedOnly, $mergedOld],
             approvals: [
+                ['merge_request_id' => 105, 'user_id' => 2, 'created_at' => self::NOW - 1200],
                 ['merge_request_id' => 106, 'user_id' => 2, 'created_at' => self::NOW - 1200],
             ],
-            discussions: [],
+            discussions: [
+                ['merge_request_id' => 112, 'user_id' => 2, 'created_at' => self::NOW - 1000, 'resolved' => 1],
+            ],
             commits: [],
             pipelines: [],
             jobs: [],
@@ -186,35 +198,91 @@ final class KanbanClassifierTest extends TestCase
 
         $classifier = new KanbanClassifier();
 
-        // Before clear: merged MR remains visible in Approved (Standup)
-        $beforeClear = $classifier->classify($mergedMr, $dataset, 2, null, null);
-        self::assertSame(KanbanClassifier::BUCKET_APPROVED, $beforeClear['bucket']);
+        // 1. Open approved MR belongs to Approved; merged MRs NEVER appear in Approved
+        $openBeforeClear = $classifier->classify($openApproved, $dataset, 2, null, null, self::NOW);
+        self::assertSame(KanbanClassifier::BUCKET_APPROVED, $openBeforeClear['bucket']);
+        self::assertTrue($openBeforeClear['approved_by_user']);
 
-        // After Clear approved at NOW - 600 (after approval at NOW - 1200): cleared
-        $afterClear = $classifier->classify($mergedMr, $dataset, 2, null, [
+        $mergedApprovedBefore = $classifier->classify($mergedApproved, $dataset, 2, null, null, self::NOW);
+        self::assertSame(KanbanClassifier::BUCKET_MERGED, $mergedApprovedBefore['bucket']);
+        self::assertTrue($mergedApprovedBefore['approved_by_user']);
+        self::assertTrue($mergedApprovedBefore['reviewed_by_user']);
+
+        $mergedUnapprovedBefore = $classifier->classify($mergedUnapproved, $dataset, 2, null, null, self::NOW);
+        self::assertSame(KanbanClassifier::BUCKET_MERGED, $mergedUnapprovedBefore['bucket']);
+        self::assertFalse($mergedUnapprovedBefore['approved_by_user']);
+        self::assertFalse($mergedUnapprovedBefore['reviewed_by_user']);
+
+        $mergedReviewedBefore = $classifier->classify($mergedReviewedOnly, $dataset, 2, null, null, self::NOW);
+        self::assertSame(KanbanClassifier::BUCKET_MERGED, $mergedReviewedBefore['bucket']);
+        self::assertFalse($mergedReviewedBefore['approved_by_user']);
+        self::assertTrue($mergedReviewedBefore['reviewed_by_user']);
+
+        // Merged MR older than default 7-day window is excluded before first clear
+        $mergedOldBefore = $classifier->classify($mergedOld, $dataset, 2, null, null, self::NOW);
+        self::assertSame(KanbanClassifier::BUCKET_MERGED_CLEARED, $mergedOldBefore['bucket']);
+
+        // 2. Clearing Approved clears open approved MR 105, leaving Merged MRs untouched!
+        $approvedClearOnly = [
             'user_id' => 2,
             'cleared_at' => self::NOW - 600,
-            'cleared_mr_ids' => [106],
-        ]);
-        self::assertSame(KanbanClassifier::BUCKET_APPROVED_CLEARED, $afterClear['bucket']);
+            'cleared_mr_ids' => [105],
+            'merged_cleared_at' => null,
+            'merged_cleared_mr_ids' => [],
+        ];
+        self::assertSame(
+            KanbanClassifier::BUCKET_APPROVED_CLEARED,
+            $classifier->classify($openApproved, $dataset, 2, null, $approvedClearOnly, self::NOW)['bucket'],
+        );
+        self::assertSame(
+            KanbanClassifier::BUCKET_MERGED,
+            $classifier->classify($mergedApproved, $dataset, 2, null, $approvedClearOnly, self::NOW)['bucket'],
+        );
+        self::assertSame(
+            KanbanClassifier::BUCKET_MERGED,
+            $classifier->classify($mergedUnapproved, $dataset, 2, null, $approvedClearOnly, self::NOW)['bucket'],
+        );
 
-        // If approved AFTER cleared_at (NOW - 300 > NOW - 600): visible again!
+        // 3. Clearing Merged hides MRs merged at/before merged_cleared_at, while newer merges show up
+        $mergedClearAt = [
+            'user_id' => 2,
+            'cleared_at' => null,
+            'cleared_mr_ids' => [],
+            'merged_cleared_at' => self::NOW - 500,
+            'merged_cleared_mr_ids' => [106],
+        ];
+        self::assertSame(
+            KanbanClassifier::BUCKET_APPROVED,
+            $classifier->classify($openApproved, $dataset, 2, null, $mergedClearAt, self::NOW)['bucket'],
+        );
+        self::assertSame(
+            KanbanClassifier::BUCKET_MERGED_CLEARED,
+            $classifier->classify($mergedApproved, $dataset, 2, null, $mergedClearAt, self::NOW)['bucket'],
+        );
+        self::assertSame(
+            KanbanClassifier::BUCKET_MERGED,
+            $classifier->classify($mergedUnapproved, $dataset, 2, null, $mergedClearAt, self::NOW)['bucket'],
+        );
+
+        // 4. Open MR re-approved AFTER cleared_at becomes visible in Approved again
         $datasetNewApproval = new Dataset(
             users: [],
-            mrs: [$mergedMr],
+            mrs: [$openApproved],
             approvals: [
-                ['merge_request_id' => 106, 'user_id' => 2, 'created_at' => self::NOW - 300],
+                ['merge_request_id' => 105, 'user_id' => 2, 'created_at' => self::NOW - 300],
             ],
             discussions: [],
             commits: [],
             pipelines: [],
             jobs: [],
         );
-        $afterReapprove = $classifier->classify($mergedMr, $datasetNewApproval, 2, null, [
+        $afterReapprove = $classifier->classify($openApproved, $datasetNewApproval, 2, null, [
             'user_id' => 2,
             'cleared_at' => self::NOW - 600,
             'cleared_mr_ids' => [],
-        ]);
+            'merged_cleared_at' => null,
+            'merged_cleared_mr_ids' => [],
+        ], self::NOW);
         self::assertSame(KanbanClassifier::BUCKET_APPROVED, $afterReapprove['bucket']);
     }
 

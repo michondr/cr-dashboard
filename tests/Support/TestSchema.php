@@ -16,6 +16,7 @@ use DoctrineMigrations\Version20261222000003;
 use DoctrineMigrations\Version20261224000001;
 use DoctrineMigrations\Version20261227000001;
 use DoctrineMigrations\Version20261227000002;
+use DoctrineMigrations\Version20261230000001;
 use Psr\Log\NullLogger;
 use RuntimeException;
 
@@ -72,6 +73,10 @@ final class TestSchema
         $projectDefaultBranch = new Version20261227000002($connection, new NullLogger());
         $projectDefaultBranch->up(new Schema());
         self::executeQueries($connection, $projectDefaultBranch);
+
+        $kanbanMergedClear = new Version20261230000001($connection, new NullLogger());
+        $kanbanMergedClear->up(new Schema());
+        self::executeQueries($connection, $kanbanMergedClear);
 
         $connection->close();
     }

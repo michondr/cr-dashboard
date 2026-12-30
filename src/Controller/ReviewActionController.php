@@ -82,13 +82,18 @@ final class ReviewActionController
     public function clearStandup(Request $request): JsonResponse
     {
         $payload = $this->decodeJson($request);
-        $userId = $this->resolveUserId($request, $payload);
-        if ($userId === null) {
-            return new JsonResponse(['error' => 'A positive user_id is required to clear standup approved MRs.'], 400);
+        if (is_array($payload) && ($payload['column'] ?? null) === 'merged') {
+            return $this->clearMerged($request);
         }
 
+        $userId = $this->resolveUserId($request, $payload);
+        if ($userId === null) {
+            return new JsonResponse(['error' => 'A positive user_id is required to clear approved MRs.'], 400);
+        }
+
+        $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
         $now = time();
-        $before = $this->apiBuilder->buildKanban($userId, $now);
+        $before = $this->apiBuilder->buildKanban($userId, $now, $excludeUsers);
         $mrIds = [];
         foreach ($before['approved_standup'] as $mr) {
             if (is_int($mr['id'] ?? null)) {
@@ -97,13 +102,47 @@ final class ReviewActionController
         }
 
         $cleared = $this->standupClears->clearForUser($userId, $mrIds, $now);
-        $after = $this->apiBuilder->buildKanban($userId, $now);
+        $after = $this->apiBuilder->buildKanban($userId, $now, $excludeUsers);
 
         return new JsonResponse([
             'ok' => true,
+            'column' => 'approved',
             'user_id' => $userId,
             'cleared_count' => count($mrIds),
             'cleared_at' => PortableTimestamp::toIso($cleared['cleared_at']),
+            'kanban' => $after,
+        ]);
+    }
+
+    #[Route('/api/standup/clear-merged', name: 'api_standup_clear_merged', methods: ['POST'])]
+    #[Route('/api/kanban/clear-merged', name: 'api_kanban_clear_merged', methods: ['POST'])]
+    public function clearMerged(Request $request): JsonResponse
+    {
+        $payload = $this->decodeJson($request);
+        $userId = $this->resolveUserId($request, $payload);
+        if ($userId === null) {
+            return new JsonResponse(['error' => 'A positive user_id is required to clear merged MRs.'], 400);
+        }
+
+        $excludeUsers = Dataset::parseExcludeUsersParam($request->query->get('exclude_users'));
+        $now = time();
+        $before = $this->apiBuilder->buildKanban($userId, $now, $excludeUsers);
+        $mrIds = [];
+        foreach ($before['merged'] as $mr) {
+            if (is_int($mr['id'] ?? null)) {
+                $mrIds[] = $mr['id'];
+            }
+        }
+
+        $cleared = $this->standupClears->clearMergedForUser($userId, $mrIds, $now);
+        $after = $this->apiBuilder->buildKanban($userId, $now, $excludeUsers);
+
+        return new JsonResponse([
+            'ok' => true,
+            'column' => 'merged',
+            'user_id' => $userId,
+            'cleared_count' => count($mrIds),
+            'merged_cleared_at' => PortableTimestamp::toIso($cleared['merged_cleared_at']),
             'kanban' => $after,
         ]);
     }

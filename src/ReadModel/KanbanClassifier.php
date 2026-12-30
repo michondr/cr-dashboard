@@ -11,22 +11,22 @@ use function is_string;
 use function max;
 
 /**
- * Pure, deterministic per-reviewer Kanban classification engine.
+ * Pure, deterministic per-reviewer 4-column Kanban classification engine.
  *
- * Strict precedence for a selected reviewer U on MR M (author != U):
- *  1. Approved (Standup): U approved M (overrides open discussions / prior
- *     rejections) — including already-merged or stale MRs — unless cleared by U
- *     via "Clear approved" at or after the approval timestamp.
- *  2. Returned after changes (pinned at top of Needs my review): open non-stale
- *     M (or stale when `$includeStale` is true), not approved by U, U previously
- *     requested changes OR started an unresolved discussion, AND a newer commit
- *     SHA arrived afterward.
- *  3. Rejected (waiting for fixes): open M, not approved by U, U requested
- *     changes OR started an unresolved discussion, AND no newer commit SHA
- *     has arrived yet.
- *  4. Needs my review (untouched): remaining open non-stale MRs (stale MRs older
- *     than {@see AppConfig::STALE_DAYS} are excluded by default unless
- *     `$includeStale` is true).
+ * Strict left-to-right columns for a selected reviewer U:
+ *  1. Rejected (waiting for fixes): open M (author != U), not approved by U, U
+ *     requested changes OR started an unresolved discussion, and no newer commit
+ *     SHA has arrived yet.
+ *  2. Needs my review: open non-stale M (author != U, or stale when
+ *     `$includeStale` is true) — Returned after changes pinned first, then
+ *     untouched open MRs.
+ *  3. Approved: ONLY open (not yet merged) MRs (author != U) approved by U
+ *     (overrides open discussions / prior rejections; retains approved stale
+ *     open MRs) unless cleared via "Clear approved" at or after approval.
+ *  4. Merged (rightmost): ALL merged MRs regardless of whether U approved them
+ *     (flagging `approved_by_user` and `reviewed_by_user`), filtered by U's
+ *     independent `merged_cleared_at` marker (or a 7-day default window before
+ *     first clear).
  */
 final class KanbanClassifier
 {
@@ -34,7 +34,15 @@ final class KanbanClassifier
     public const BUCKET_NEEDS_REVIEW = 'needs_review';
     public const BUCKET_APPROVED = 'approved';
     public const BUCKET_APPROVED_CLEARED = 'approved_cleared';
+    public const BUCKET_MERGED = 'merged';
+    public const BUCKET_MERGED_CLEARED = 'merged_cleared';
     public const BUCKET_AUTHORED = 'authored';
+
+    /** Default recency window for Merged column before the user ever clicks Clear merged. */
+    public const MERGED_DEFAULT_WINDOW_DAYS = 7;
+
+    /** Maximum number of newest merged MRs returned in the Merged column. */
+    public const MERGED_MAX_ITEMS = 50;
 
     /**
      * An open MR is stale once its age exceeds {@see AppConfig::STALE_DAYS} (60 days).
@@ -98,7 +106,13 @@ final class KanbanClassifier
      *   approved_at: null|int,
      *   updated_at: int
      * } $reviewState
-     * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at?: null|int,
+     *   merged_cleared_mr_ids?: list<int>
+     * } $standupClear
      *
      * @return array{
      *   bucket: null|string,
@@ -107,7 +121,8 @@ final class KanbanClassifier
      *   head_sha: null|string,
      *   reviewer_requested_changes: bool,
      *   user_unresolved_discussions: int,
-     *   approved_by_user: bool
+     *   approved_by_user: bool,
+     *   reviewed_by_user: bool
      * }
      */
     public function classify(
@@ -126,6 +141,7 @@ final class KanbanClassifier
         $isStale = $now !== null && self::isStale($mr, $now);
 
         $userUnresolvedCount = 0;
+        $userAnyDiscussionCount = 0;
         $latestUnresolvedAt = null;
         foreach ($dataset->discussions as $discussion) {
             if ((int) $discussion['merge_request_id'] !== $mrId) {
@@ -134,6 +150,7 @@ final class KanbanClassifier
             if ((int) $discussion['user_id'] !== $userId) {
                 continue;
             }
+            $userAnyDiscussionCount++;
             if ((int) ($discussion['resolved'] ?? 1) !== 0) {
                 continue;
             }
@@ -146,6 +163,36 @@ final class KanbanClassifier
 
         $requestedChangesAt = $reviewState['requested_changes_at'] ?? null;
         $requestedChangesSha = $reviewState['requested_changes_sha'] ?? null;
+        $effectiveApprovedAt = $authorId === $userId
+            ? null
+            : $this->effectiveApprovedAt($dataset, $mrId, $userId, $reviewState);
+        $approvedByUser = $effectiveApprovedAt !== null;
+        $reviewedByUser = $approvedByUser
+            || (
+                $authorId !== $userId
+                && (
+                    $userAnyDiscussionCount > 0
+                    || $requestedChangesAt !== null
+                    || ($reviewState['discussion_at'] ?? null) !== null
+                )
+            );
+
+        // Merged MRs always belong in the dedicated rightmost Merged column
+        // (regardless of whether the selected user approved them), never in Approved.
+        if ($state === 'merged') {
+            $mergedCleared = $this->isClearedFromMerged($mr, $mrId, $standupClear, $now);
+
+            return [
+                'bucket' => $mergedCleared ? self::BUCKET_MERGED_CLEARED : self::BUCKET_MERGED,
+                'returned_after_changes' => false,
+                'new_commits_since_review' => 0,
+                'head_sha' => $headSha,
+                'reviewer_requested_changes' => $requestedChangesAt !== null,
+                'user_unresolved_discussions' => $userUnresolvedCount,
+                'approved_by_user' => $approvedByUser,
+                'reviewed_by_user' => $reviewedByUser,
+            ];
+        }
 
         if ($authorId === $userId) {
             return [
@@ -156,15 +203,29 @@ final class KanbanClassifier
                 'reviewer_requested_changes' => false,
                 'user_unresolved_discussions' => $userUnresolvedCount,
                 'approved_by_user' => false,
+                'reviewed_by_user' => false,
             ];
         }
 
-        // Rule 1 (Strict highest precedence): Approved (Standup).
-        // Overrides open discussions or earlier change requests, and retains
-        // already-merged MRs until the user clicks "Clear approved".
-        $effectiveApprovedAt = $this->effectiveApprovedAt($dataset, $mrId, $userId, $reviewState);
+        // Only open MRs can be Approved, Rejected, or Needs my review.
+        if ($state !== 'opened') {
+            return [
+                'bucket' => null,
+                'returned_after_changes' => false,
+                'new_commits_since_review' => 0,
+                'head_sha' => $headSha,
+                'reviewer_requested_changes' => $requestedChangesAt !== null,
+                'user_unresolved_discussions' => $userUnresolvedCount,
+                'approved_by_user' => $approvedByUser,
+                'reviewed_by_user' => $reviewedByUser,
+            ];
+        }
+
+        // Rule 1 (Strict highest precedence for open MRs): Approved.
+        // Overrides open discussions or earlier change requests; retains stale
+        // open approved MRs until cleared via "Clear approved".
         if ($effectiveApprovedAt !== null) {
-            $cleared = $this->isClearedFromStandup($mrId, $state, $effectiveApprovedAt, $standupClear);
+            $cleared = $this->isClearedFromStandup($mrId, $effectiveApprovedAt, $standupClear);
 
             return [
                 'bucket' => $cleared ? self::BUCKET_APPROVED_CLEARED : self::BUCKET_APPROVED,
@@ -174,19 +235,7 @@ final class KanbanClassifier
                 'reviewer_requested_changes' => false,
                 'user_unresolved_discussions' => $userUnresolvedCount,
                 'approved_by_user' => true,
-            ];
-        }
-
-        // Only open MRs can be Rejected or Needs my review.
-        if ($state !== 'opened') {
-            return [
-                'bucket' => null,
-                'returned_after_changes' => false,
-                'new_commits_since_review' => 0,
-                'head_sha' => $headSha,
-                'reviewer_requested_changes' => $requestedChangesAt !== null,
-                'user_unresolved_discussions' => $userUnresolvedCount,
-                'approved_by_user' => false,
+                'reviewed_by_user' => true,
             ];
         }
 
@@ -214,6 +263,7 @@ final class KanbanClassifier
                         'reviewer_requested_changes' => $requestedChangesAt !== null,
                         'user_unresolved_discussions' => $userUnresolvedCount,
                         'approved_by_user' => false,
+                        'reviewed_by_user' => $reviewedByUser,
                     ];
                 }
 
@@ -225,6 +275,7 @@ final class KanbanClassifier
                     'reviewer_requested_changes' => $requestedChangesAt !== null,
                     'user_unresolved_discussions' => $userUnresolvedCount,
                     'approved_by_user' => false,
+                    'reviewed_by_user' => $reviewedByUser,
                 ];
             }
 
@@ -237,6 +288,7 @@ final class KanbanClassifier
                 'reviewer_requested_changes' => $requestedChangesAt !== null,
                 'user_unresolved_discussions' => $userUnresolvedCount,
                 'approved_by_user' => false,
+                'reviewed_by_user' => $reviewedByUser,
             ];
         }
 
@@ -251,6 +303,7 @@ final class KanbanClassifier
                 'reviewer_requested_changes' => false,
                 'user_unresolved_discussions' => 0,
                 'approved_by_user' => false,
+                'reviewed_by_user' => $reviewedByUser,
             ];
         }
 
@@ -262,6 +315,7 @@ final class KanbanClassifier
             'reviewer_requested_changes' => false,
             'user_unresolved_discussions' => 0,
             'approved_by_user' => false,
+            'reviewed_by_user' => $reviewedByUser,
         ];
     }
 
@@ -306,27 +360,67 @@ final class KanbanClassifier
     }
 
     /**
-     * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at?: null|int,
+     *   merged_cleared_mr_ids?: list<int>
+     * } $standupClear
      */
     private function isClearedFromStandup(
         int $mrId,
-        string $state,
         int $approvedAt,
         null|array $standupClear,
     ): bool {
-        if ($standupClear === null) {
+        if ($standupClear === null || $standupClear['cleared_at'] === null) {
             return false;
         }
 
         // Any approval recorded strictly after the last Clear approved click
-        // is always shown in Standup Approved.
+        // is always shown in Approved.
         if ($approvedAt > $standupClear['cleared_at']) {
             return false;
         }
 
-        // Merged MRs approved at or before `cleared_at` are cleared, as are any
-        // open MRs explicitly present on the Standup column when Clear was clicked.
-        return $state === 'merged' || in_array($mrId, $standupClear['cleared_mr_ids'], true);
+        return in_array($mrId, $standupClear['cleared_mr_ids'], true);
+    }
+
+    /**
+     * @param array<string, int|float|string|null> $mr
+     * @param null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at?: null|int,
+     *   merged_cleared_mr_ids?: list<int>
+     * } $standupClear
+     */
+    private function isClearedFromMerged(
+        array $mr,
+        int $mrId,
+        null|array $standupClear,
+        null|int $now,
+    ): bool {
+        $effectiveMergedAt = $mr['merged_at'] !== null
+            ? (int) $mr['merged_at']
+            : (int) ($mr['updated_at'] ?? $mr['created_at'] ?? 0);
+
+        $mergedClearedAt = $standupClear['merged_cleared_at'] ?? null;
+        if ($mergedClearedAt !== null) {
+            $clearedIds = $standupClear['merged_cleared_mr_ids'] ?? [];
+
+            return $effectiveMergedAt <= $mergedClearedAt || in_array($mrId, $clearedIds, true);
+        }
+
+        if ($now !== null) {
+            $cutoff = $now - (self::MERGED_DEFAULT_WINDOW_DAYS * 86400);
+            if ($effectiveMergedAt < $cutoff) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

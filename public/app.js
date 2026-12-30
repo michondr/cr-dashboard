@@ -1158,6 +1158,7 @@ function renderKanban() {
             loadData(state.bucket);
         },
         onClearApproved: () => clearStandupApproved(),
+        onClearMerged: () => clearMergedKanban(),
         onApproveMr: (mr) => submitReviewAction(mr, 'approve'),
         onRequestChangesMr: (mr) => submitReviewAction(mr, 'request_changes'),
         onOpenMr: (mr) => {
@@ -1193,7 +1194,9 @@ async function clearStandupApproved() {
         return;
     }
     try {
-        const response = await fetch('/api/standup/clear', {
+        const excluded = formatExcludeUsersParam(state.hiddenUsers);
+        const query = excluded ? `?exclude_users=${encodeURIComponent(excluded)}` : '';
+        const response = await fetch(`/api/standup/clear${query}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ user_id: Number(state.userId) }),
@@ -1207,11 +1210,40 @@ async function clearStandupApproved() {
         }
         renderKanban();
         showToast(
-            `Cleared ${body.cleared_count ?? 0} approved MR${body.cleared_count === 1 ? '' : 's'} from Standup.`,
+            `Cleared ${body.cleared_count ?? 0} approved MR${body.cleared_count === 1 ? '' : 's'}.`,
             'info',
         );
     } catch (error) {
         showToast(`Failed to clear approved list: ${error.message}`, 'fail');
+    }
+}
+
+async function clearMergedKanban() {
+    if (!state.userId) {
+        return;
+    }
+    try {
+        const excluded = formatExcludeUsersParam(state.hiddenUsers);
+        const query = excluded ? `?exclude_users=${encodeURIComponent(excluded)}` : '';
+        const response = await fetch(`/api/standup/clear-merged${query}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user_id: Number(state.userId) }),
+        });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const body = await response.json();
+        if (chartData && body.kanban) {
+            chartData.kanban = body.kanban;
+        }
+        renderKanban();
+        showToast(
+            `Cleared ${body.cleared_count ?? 0} merged MR${body.cleared_count === 1 ? '' : 's'}.`,
+            'info',
+        );
+    } catch (error) {
+        showToast(`Failed to clear merged list: ${error.message}`, 'fail');
     }
 }
 
@@ -1618,33 +1650,100 @@ function setUrlUser(userId) {
 }
 
 const recentlyOpenedMrs = new Map();
-let pendingInitialMrId = null;
+let pendingInitialMrRef = null;
 let popstateToken = 0;
 
-function readMrIdFromUrl(search = window.location.search) {
-    const raw = new URLSearchParams(search).get('mr');
-    if (!raw || !/^\d+$/.test(raw)) return null;
-    const id = Number(raw);
-    return id > 0 ? id : null;
+function readMrRefFromUrl(search = window.location.search) {
+    const params = new URLSearchParams(search);
+    const rawMr = params.get('mr');
+    if (!rawMr || !/^\d+$/.test(rawMr)) return null;
+    const iid = Number(rawMr);
+    if (iid <= 0) return null;
+    const rawProject = params.get('project');
+    const projectId = rawProject && /^\d+$/.test(rawProject) && Number(rawProject) > 0
+        ? Number(rawProject)
+        : null;
+    return { iid, projectId };
 }
 
-function syncUrlMr(mrId, { mode = 'push' } = {}) {
+function getAllLocalMrs() {
+    const byId = new Map();
+    if (chartData) {
+        for (const m of chartData.mrs || []) {
+            if (m && m.id != null) byId.set(Number(m.id), m);
+        }
+        const kb = chartData.kanban;
+        if (kb) {
+            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.merged, kb.authored]) {
+                for (const m of list || []) {
+                    if (m && m.id != null) byId.set(Number(m.id), m);
+                }
+            }
+        }
+    }
+    for (const m of recentlyOpenedMrs.values()) {
+        if (m && m.id != null && !byId.has(Number(m.id))) {
+            byId.set(Number(m.id), m);
+        }
+    }
+    return Array.from(byId.values());
+}
+
+function isMrIidAmbiguousLocally(iid, projectId) {
+    if (!iid || !projectId) return false;
+    for (const m of getAllLocalMrs()) {
+        const mIid = Number(m.iid);
+        const mProj = Number(m.project?.id ?? m.project_id ?? 0);
+        if (mIid === Number(iid) && mProj > 0 && mProj !== Number(projectId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function syncUrlMr(mrOrNull, { mode = 'push' } = {}) {
     if (mode === 'none') return;
-    const targetId = mrId != null && Number(mrId) > 0 ? Number(mrId) : null;
-    const currentId = readMrIdFromUrl();
-    if (targetId === currentId) {
+    let targetIid = null;
+    let targetProjectId = null;
+    if (mrOrNull && typeof mrOrNull === 'object') {
+        const candidateIid = Number(mrOrNull.iid ?? mrOrNull.id);
+        if (candidateIid > 0) {
+            targetIid = candidateIid;
+            const proj = Number(mrOrNull.project?.id ?? mrOrNull.project_id ?? 0);
+            if (proj > 0 && isMrIidAmbiguousLocally(targetIid, proj)) {
+                targetProjectId = proj;
+            }
+        }
+    } else if (mrOrNull != null && Number(mrOrNull) > 0) {
+        targetIid = Number(mrOrNull);
+    }
+
+    const currentRef = readMrRefFromUrl();
+    const currentIid = currentRef ? currentRef.iid : null;
+    const currentProjectId = currentRef ? currentRef.projectId : null;
+    if (targetIid === currentIid && targetProjectId === currentProjectId) {
         if (mode === 'replace') {
-            history.replaceState({ ...(history.state || {}), mrId: targetId }, '', window.location.href);
+            history.replaceState(
+                { ...(history.state || {}), mrIid: targetIid, mrProjectId: targetProjectId },
+                '',
+                window.location.href,
+            );
         }
         return;
     }
     const url = new URL(window.location.href);
-    if (targetId !== null) {
-        url.searchParams.set('mr', String(targetId));
+    if (targetIid !== null) {
+        url.searchParams.set('mr', String(targetIid));
+        if (targetProjectId !== null) {
+            url.searchParams.set('project', String(targetProjectId));
+        } else {
+            url.searchParams.delete('project');
+        }
     } else {
         url.searchParams.delete('mr');
+        url.searchParams.delete('project');
     }
-    const nextState = { ...(history.state || {}), mrId: targetId };
+    const nextState = { ...(history.state || {}), mrIid: targetIid, mrProjectId: targetProjectId };
     if (mode === 'replace') {
         history.replaceState(nextState, '', url.toString());
     } else {
@@ -1661,7 +1760,7 @@ function findLocalMrById(mrId) {
         }
         const kb = chartData.kanban;
         if (kb) {
-            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.authored]) {
+            for (const list of [kb.rejected, kb.needs_review, kb.approved_standup, kb.merged, kb.authored]) {
                 for (const m of list || []) {
                     if (Number(m.id) === targetId) return m;
                 }
@@ -1669,6 +1768,27 @@ function findLocalMrById(mrId) {
         }
     }
     return recentlyOpenedMrs.get(targetId) || null;
+}
+
+function findLocalMrByIid(iid, projectId = null) {
+    const targetIid = Number(iid);
+    if (!targetIid) return null;
+    const matches = getAllLocalMrs().filter((m) => {
+        if (Number(m.iid) !== targetIid) return false;
+        if (projectId != null) {
+            const mProj = Number(m.project?.id ?? m.project_id ?? 0);
+            return mProj === Number(projectId);
+        }
+        return true;
+    });
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => {
+        const aOpen = a.state === 'opened' ? 1 : 0;
+        const bOpen = b.state === 'opened' ? 1 : 0;
+        if (aOpen !== bOpen) return bOpen - aOpen;
+        return Number(b.id) - Number(a.id);
+    });
+    return matches[0];
 }
 
 async function findOrFetchMrById(mrId) {
@@ -1689,16 +1809,38 @@ async function findOrFetchMrById(mrId) {
     return null;
 }
 
+async function findOrFetchMrByIid(iid, projectId = null) {
+    const local = findLocalMrByIid(iid, projectId);
+    if (local) return local;
+    try {
+        const params = new URLSearchParams();
+        if (projectId != null) params.set('project', String(projectId));
+        if (state.userId) params.set('user', String(state.userId));
+        const qs = params.toString();
+        const resp = await fetch(`/api/mr/by-iid/${encodeURIComponent(String(iid))}${qs ? `?${qs}` : ''}`);
+        if (resp.ok) {
+            const body = await resp.json().catch(() => null);
+            if (body && body.mr) {
+                recentlyOpenedMrs.set(Number(body.mr.id), body.mr);
+                return body.mr;
+            }
+        }
+    } catch {
+        // Ignore network errors here; caller handles null
+    }
+    return null;
+}
+
 async function openMrInCrViewer(mr, { historyMode = 'push' } = {}) {
     if (!crViewer || !mr || mr.id == null) return;
     recentlyOpenedMrs.set(Number(mr.id), mr);
-    syncUrlMr(mr.id, { mode: historyMode });
+    syncUrlMr(mr, { mode: historyMode });
     await crViewer.open(mr);
 }
 
-async function openMrByIdFromUrl(mrId, { historyMode = 'replace', popToken = null } = {}) {
-    if (!crViewer || !mrId) return;
-    const mr = await findOrFetchMrById(mrId);
+async function openMrByRefFromUrl(ref, { historyMode = 'replace', popToken = null } = {}) {
+    if (!crViewer || !ref || !ref.iid) return;
+    const mr = await findOrFetchMrByIid(ref.iid, ref.projectId);
     if (popToken !== null && popToken !== popstateToken) {
         return;
     }
@@ -1707,7 +1849,7 @@ async function openMrByIdFromUrl(mrId, { historyMode = 'replace', popToken = nul
         return;
     }
     syncUrlMr(null, { mode: 'replace' });
-    showToast(`Merge request #${mrId} was not found.`, 'warn');
+    showToast(`Merge request !${ref.iid} was not found.`, 'warn');
 }
 
 function el(tag, className, text) {
@@ -3188,25 +3330,7 @@ function resetZoom() {
     }
 
     if (state.bucket !== 'day') {
-        pendingInitialMrId = readMrIdFromUrl();
-    window.addEventListener('popstate', async () => {
-        const token = ++popstateToken;
-        pendingInitialMrId = null;
-        closeTogglModal();
-        const targetMrId = readMrIdFromUrl();
-        if (targetMrId === null) {
-            if (crViewer && crViewer.isOpen()) {
-                await crViewer.close({ historyMode: 'none' });
-            }
-            return;
-        }
-        if (crViewer && crViewer.isOpen() && Number(crViewer.mr?.id) === targetMrId) {
-            return;
-        }
-        await openMrByIdFromUrl(targetMrId, { historyMode: 'none', popToken: token });
-    });
-
-    loadData('day');
+        loadData('day');
     }
 }
 
@@ -3338,11 +3462,16 @@ async function loadData(bucket) {
         syncOpenCrViewerFromList(data.mrs);
         renderAll(data);
 
-        if (pendingInitialMrId !== null) {
-            const targetMrId = pendingInitialMrId;
-            pendingInitialMrId = null;
-            if (readMrIdFromUrl() === targetMrId) {
-                void openMrByIdFromUrl(targetMrId, { historyMode: 'replace' });
+        if (pendingInitialMrRef !== null) {
+            const targetRef = pendingInitialMrRef;
+            pendingInitialMrRef = null;
+            const currentRef = readMrRefFromUrl();
+            if (
+                currentRef
+                && currentRef.iid === targetRef.iid
+                && currentRef.projectId === targetRef.projectId
+            ) {
+                void openMrByRefFromUrl(targetRef, { historyMode: 'replace' });
             }
         }
     } catch (error) {
@@ -4700,22 +4829,28 @@ document.addEventListener('DOMContentLoaded', () => {
         tickRefreshCountdown();
     }, 1000);
 
-    pendingInitialMrId = readMrIdFromUrl();
+    pendingInitialMrRef = readMrRefFromUrl();
     window.addEventListener('popstate', async () => {
         const token = ++popstateToken;
-        pendingInitialMrId = null;
+        pendingInitialMrRef = null;
         closeTogglModal();
-        const targetMrId = readMrIdFromUrl();
-        if (targetMrId === null) {
+        const targetRef = readMrRefFromUrl();
+        if (targetRef === null) {
             if (crViewer && crViewer.isOpen()) {
                 await crViewer.close({ historyMode: 'none' });
             }
             return;
         }
-        if (crViewer && crViewer.isOpen() && Number(crViewer.mr?.id) === targetMrId) {
+        const openProjectId = Number(crViewer?.mr?.project?.id ?? crViewer?.mr?.project_id ?? 0);
+        if (
+            crViewer
+            && crViewer.isOpen()
+            && Number(crViewer.mr?.iid) === targetRef.iid
+            && (targetRef.projectId === null || openProjectId === targetRef.projectId)
+        ) {
             return;
         }
-        await openMrByIdFromUrl(targetMrId, { historyMode: 'none', popToken: token });
+        await openMrByRefFromUrl(targetRef, { historyMode: 'none', popToken: token });
     });
 
     loadData('day');

@@ -55,7 +55,7 @@ Validate every major UX decision in a realistic, interactive browser sandbox bef
 - **Target ergonomics:** Desktop-first (1280px–2560px) with full keyboard/vim productivity, while remaining laptop touchscreen-friendly (Pointer API drag-resizing for sidebar & table columns, smooth vertical scrolling, ≥36–40px comfortable touch targets).
 
 ### 3.3 Interactive Capabilities in the Prototype
-1. **Main Surface Switcher:** `Table` (with 100%-width snapping resizable/toggleable columns, Returned-after-changes highlight, markdown description tooltip) vs. `3-Column Kanban` ordered left-to-right as `Rejected (waiting for fixes)` → `Needs my review` (with Returned pinned at top + Show/Hide Drafts) → `Approved` (with `Clear approved`).
+1. **Main Surface Switcher:** `Table` (with 100%-width snapping resizable/toggleable columns, Returned-after-changes highlight, markdown description tooltip) vs. `4-Column Kanban` ordered left-to-right as `Rejected (waiting for fixes)` → `Needs my review` (with Returned pinned at top + Show/Hide Drafts) → `Approved` (open approved MRs + `Clear approved`) → `Merged` (all recently merged MRs regardless of approval with green `Approved by me` pill + `Clear merged`).
 2. **Collapsible, Resizable Right Sidebar:** Pointer-draggable splitter; tabs for `Leaderboard` (7 directional + optionally separated 3 neutral metrics, respecting `mean | median`) and `Graphs` (stacked scrollable charts with hover values).
 3. **Operations & Simulation Bar:** Incremental vs. Full refresh dropdown with animated progress, online users counter, **"Request a column"** modal + persistent shared header badge, and **"Simulate VPN Down"** trigger.
 4. **Interactive Smooth CR Viewer:** Commit-by-commit vertical stream (production → test separator → tests → commit boundary) + Squashed toggle, `Unified | Side-by-side` diff layout toggle, vim shortcuts (`j`/`k`, `Ctrl+d`/`u`, `n`/`p`, `s`, `?`), coverage gutter + toggleable missing-coverage warning, Sublime-style minimap (Left / Right / Hidden) with lazy-load progress toward 100% and clickable/draggable navigation that remains active after 100%, inline discussions (reply, resolve, add new comment), automatic continuous scroll + file-seen saving & scroll-through auto-marking with toggleable `localStorage` fallback notice, and Toggl live timer bar (auto-pause/resume on MR switch) + editable pre-filled Toggl log dialog with templates and `max(15 min, ceil(elapsed))` rounding.
@@ -202,7 +202,8 @@ When a specific user is selected in **My view**, the Kanban board renders three 
 
 1. **Rejected (waiting for fixes)** *(left)*
 2. **Needs my review** *(middle — Returned pinned at top + untouched MRs + Show stale)*
-3. **Approved** *(right — with Clear approved)*
+3. **Approved** *(open MRs approved by me — with `Clear approved`)*
+4. **Merged** *(rightmost — all recently merged MRs regardless of approval, flagging `Approved by me` and `Reviewed`, with independent `Clear merged` via `POST /api/standup/clear-merged`)*
 
 Unified top-bar toggle buttons (`Show my MRs` — selected ON by default — and `Hide drafts`, persisted in the same preference cookie + `localStorage` store as the user selector) control authored-MR visibility and draft filtering consistently across **both Table and Kanban** views (removing duplicate column/toolbar toggles). Active SSE refresh states (`.refresh-queued` / `.refresh-fetching`) apply to both Table rows and Kanban MR cards (rendered on Kanban cards with the same rotating conic-gradient border animation used by `CI: running` pills). When "Everyone" is selected, the Kanban prompts to pick a user (or quick-picks from team avatars).
 

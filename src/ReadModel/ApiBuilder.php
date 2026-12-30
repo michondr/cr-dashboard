@@ -15,9 +15,11 @@ use App\Shared\Infrastructure\Persistence\SyncStateStore;
 use Doctrine\DBAL\Connection;
 
 use function array_key_exists;
+use function array_slice;
 use function count;
 use function gmdate;
 use function is_array;
+use function is_int;
 use function is_string;
 use function json_decode;
 use function rtrim;
@@ -122,7 +124,7 @@ final class ApiBuilder
     }
 
     /**
-     * Dedicated 3-column Kanban payload for `$userId` (also embedded under
+     * Dedicated 4-column Kanban payload for `$userId` (also embedded under
      * `kanban` in `/api/data?user=<id>`).
      *
      * @param list<string> $excludeUsers
@@ -132,8 +134,10 @@ final class ApiBuilder
      *   rejected: list<array<string, mixed>>,
      *   needs_review: list<array<string, mixed>>,
      *   approved_standup: list<array<string, mixed>>,
+     *   merged: list<array<string, mixed>>,
      *   authored: list<array<string, mixed>>,
      *   standup_cleared_at: null|string,
+     *   merged_cleared_at: null|string,
      *   stale_needs_review_count: int
      * }
      */
@@ -216,6 +220,89 @@ final class ApiBuilder
     }
 
     /**
+     * Payload for a single MR looked up by its GitLab MR number (`iid`), used
+     * for clean `?mr=<iid>` URL deep-links & page reloads (works for open,
+     * merged, and closed MRs alike). Optional `$projectId` disambiguates when
+     * multiple synced projects share the same `!iid`.
+     *
+     * @param list<string> $excludeUsers
+     *
+     * @return array<string, mixed>|null
+     */
+    public function buildMrByIid(
+        int $iid,
+        int $now,
+        null|int $projectId = null,
+        null|int $user = null,
+        array $excludeUsers = [],
+    ): null|array {
+        $fullDataset = $this->dataset->load();
+        $dataset = $fullDataset->excludingUsers($excludeUsers);
+        $reviewStates = $user === null ? [] : ($this->reviewStates?->forUser($user) ?? []);
+        $standupClear = $user === null ? null : $this->standupClears?->getForUser($user);
+
+        /** @var null|array<string, int|float|string|null> $best */
+        $best = null;
+        foreach ($fullDataset->mrs as $mr) {
+            if ((int) $mr['iid'] !== $iid) {
+                continue;
+            }
+            if ($projectId !== null && (int) $mr['project_id'] !== $projectId) {
+                continue;
+            }
+            if ($best === null) {
+                $best = $mr;
+                continue;
+            }
+            $mrOpen = (string) $mr['state'] === 'opened' ? 1 : 0;
+            $bestOpen = (string) $best['state'] === 'opened' ? 1 : 0;
+            if ($mrOpen !== $bestOpen) {
+                if ($mrOpen > $bestOpen) {
+                    $best = $mr;
+                }
+                continue;
+            }
+            $mrUpdated = (int) ($mr['updated_at'] ?? 0);
+            $bestUpdated = (int) ($best['updated_at'] ?? 0);
+            if ($mrUpdated !== $bestUpdated) {
+                if ($mrUpdated > $bestUpdated) {
+                    $best = $mr;
+                }
+                continue;
+            }
+            if ((int) $mr['id'] > (int) $best['id']) {
+                $best = $mr;
+            }
+        }
+
+        if ($best === null) {
+            return null;
+        }
+
+        $mrId = (int) $best['id'];
+        $classification = $user === null
+            ? null
+            : $this->kanbanClassifier->classify(
+                $best,
+                $dataset,
+                $user,
+                $reviewStates[$mrId] ?? null,
+                $standupClear,
+                $now,
+                true,
+            );
+
+        return $this->buildMrRow(
+            $best,
+            $this->dataset->projectInfos(),
+            $dataset,
+            $now,
+            $classification,
+            $fullDataset->mrs,
+        );
+    }
+
+    /**
      * @return array<string, int|string|null>
      */
     private function buildMeta(int $now): array
@@ -281,7 +368,13 @@ final class ApiBuilder
      *   approved_at: null|int,
      *   updated_at: int
      * }> $reviewStates
-     * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at?: null|int,
+     *   merged_cleared_mr_ids?: list<int>
+     * } $standupClear
      * @param null|list<array<string, int|float|string|null>> $allMrs
      *
      * @return list<array<string, mixed>>
@@ -326,10 +419,11 @@ final class ApiBuilder
     }
 
     /**
-     * Builds the 3-column Kanban payload for `$userId`:
-     * Rejected (left) -> Needs my review (middle, Returned pinned at top; stale
-     * MRs excluded by default unless `$includeStale` is true) -> Approved
-     * (Standup) (right, including already-merged & approved stale MRs until cleared).
+     * Builds the 4-column Kanban payload for `$userId`:
+     * Rejected -> Needs my review (Returned pinned top; stale MRs excluded by
+     * default unless `$includeStale` is true) -> Approved (open approved MRs
+     * until cleared) -> Merged (all recently merged MRs regardless of approval,
+     * flagging `approved_by_me` and `reviewed_by_me`, until cleared).
      *
      * @param array<int, array{
      *   id: int,
@@ -348,7 +442,13 @@ final class ApiBuilder
      *   approved_at: null|int,
      *   updated_at: int
      * }> $reviewStates
-     * @param null|array{user_id: int, cleared_at: int, cleared_mr_ids: list<int>} $standupClear
+     * @param null|array{
+     *   user_id: int,
+     *   cleared_at: null|int,
+     *   cleared_mr_ids: list<int>,
+     *   merged_cleared_at?: null|int,
+     *   merged_cleared_mr_ids?: list<int>
+     * } $standupClear
      * @param null|list<array<string, int|float|string|null>> $allMrs
      *
      * @return array{
@@ -356,8 +456,10 @@ final class ApiBuilder
      *   rejected: list<array<string, mixed>>,
      *   needs_review: list<array<string, mixed>>,
      *   approved_standup: list<array<string, mixed>>,
+     *   merged: list<array<string, mixed>>,
      *   authored: list<array<string, mixed>>,
      *   standup_cleared_at: null|string,
+     *   merged_cleared_at: null|string,
      *   stale_needs_review_count: int
      * }
      */
@@ -376,6 +478,7 @@ final class ApiBuilder
         $needsReturned = [];
         $needsUntouched = [];
         $approvedStandup = [];
+        $merged = [];
         $authored = [];
         $staleNeedsReviewCount = 0;
 
@@ -392,7 +495,11 @@ final class ApiBuilder
                 $includeStale,
             );
             $bucket = $classification['bucket'];
-            if ($bucket === null || $bucket === KanbanClassifier::BUCKET_APPROVED_CLEARED) {
+            if (
+                $bucket === null
+                || $bucket === KanbanClassifier::BUCKET_APPROVED_CLEARED
+                || $bucket === KanbanClassifier::BUCKET_MERGED_CLEARED
+            ) {
                 if ($isStale && !$includeStale) {
                     $withStale = $this->kanbanClassifier->classify(
                         $mr,
@@ -424,6 +531,8 @@ final class ApiBuilder
                 }
             } elseif ($bucket === KanbanClassifier::BUCKET_APPROVED) {
                 $approvedStandup[] = $row;
+            } elseif ($bucket === KanbanClassifier::BUCKET_MERGED) {
+                $merged[] = $row;
             } elseif ($bucket === KanbanClassifier::BUCKET_AUTHORED) {
                 $authored[] = $row;
             }
@@ -438,23 +547,42 @@ final class ApiBuilder
         usort($needsUntouched, $sortByCreatedAsc);
         usort($authored, $sortByCreatedAsc);
         usort($approvedStandup, static function (array $a, array $b): int {
+            $bTime = is_string($b['created_at'] ?? null) ? $b['created_at'] : '';
+            $aTime = is_string($a['created_at'] ?? null) ? $a['created_at'] : '';
+
+            return strcmp($bTime, $aTime);
+        });
+        usort($merged, static function (array $a, array $b): int {
             $bTime = is_string($b['merged_at'] ?? null)
                 ? $b['merged_at']
                 : (is_string($b['created_at'] ?? null) ? $b['created_at'] : '');
             $aTime = is_string($a['merged_at'] ?? null)
                 ? $a['merged_at']
                 : (is_string($a['created_at'] ?? null) ? $a['created_at'] : '');
+            $cmp = strcmp($bTime, $aTime);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
 
-            return strcmp($bTime, $aTime);
+            $bId = is_int($b['id'] ?? null) ? $b['id'] : 0;
+            $aId = is_int($a['id'] ?? null) ? $a['id'] : 0;
+
+            return $bId <=> $aId;
         });
+        $merged = array_slice($merged, 0, KanbanClassifier::MERGED_MAX_ITEMS);
+
+        $clearedAt = $standupClear['cleared_at'] ?? null;
+        $mergedClearedAt = $standupClear['merged_cleared_at'] ?? null;
 
         return [
             'user_id' => $userId,
             'rejected' => $rejected,
             'needs_review' => [...$needsReturned, ...$needsUntouched],
             'approved_standup' => $approvedStandup,
+            'merged' => $merged,
             'authored' => $authored,
-            'standup_cleared_at' => $standupClear === null ? null : $this->iso($standupClear['cleared_at']),
+            'standup_cleared_at' => $clearedAt === null ? null : $this->iso($clearedAt),
+            'merged_cleared_at' => $mergedClearedAt === null ? null : $this->iso($mergedClearedAt),
             'stale_needs_review_count' => $staleNeedsReviewCount,
         ];
     }
@@ -520,7 +648,8 @@ final class ApiBuilder
      *   head_sha: null|string,
      *   reviewer_requested_changes: bool,
      *   user_unresolved_discussions: int,
-     *   approved_by_user: bool
+     *   approved_by_user: bool,
+     *   reviewed_by_user: bool
      * } $classification
      * @param null|list<array<string, int|float|string|null>> $allMrs
      *
@@ -637,6 +766,8 @@ final class ApiBuilder
             'new_commits_since_review' => $classification['new_commits_since_review'] ?? 0,
             'reviewer_requested_changes' => $classification['reviewer_requested_changes'] ?? false,
             'user_unresolved_discussions' => $classification['user_unresolved_discussions'] ?? 0,
+            'approved_by_me' => $classification['approved_by_user'] ?? false,
+            'reviewed_by_me' => $classification['reviewed_by_user'] ?? false,
         ];
     }
 

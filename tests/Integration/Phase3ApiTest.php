@@ -299,9 +299,24 @@ final class Phase3ApiTest extends TestCase
             self::assertIsArray($item);
             $approvedIds[] = $item['id'];
         }
-        // Both MR 601 (open, approved with open discussion) and MR 602 (merged) are in Standup!
+        // MR 601 (open, approved with open discussion) is in Approved; MR 602 (merged) is in Merged!
         self::assertContains(601, $approvedIds);
-        self::assertContains(602, $approvedIds);
+        self::assertNotContains(602, $approvedIds);
+
+        $mergedList = $okBody['kanban']['merged'];
+        self::assertIsArray($mergedList);
+        $mergedById = [];
+        foreach ($mergedList as $item) {
+            self::assertIsArray($item);
+            $idKey = is_int($item['id'] ?? null) ? $item['id'] : 0;
+            $mergedById[$idKey] = $item;
+        }
+        self::assertArrayHasKey(602, $mergedById);
+        self::assertTrue($mergedById[602]['approved_by_me']);
+        self::assertArrayHasKey(606, $mergedById);
+        self::assertFalse($mergedById[606]['approved_by_me']);
+        // Merged column is ordered newest-merged first (606 merged at -600 before 602 merged at -1800)
+        self::assertSame([606, 602], array_column($mergedList, 'id'));
 
         // Ensure personal PAT was NEVER stored in app_settings
         $storedSettings = $this->connection->fetchAllAssociative('SELECT setting_value FROM app_settings');
@@ -325,18 +340,35 @@ final class Phase3ApiTest extends TestCase
         self::assertIsArray($rejectedList[0]);
         self::assertSame(603, $rejectedList[0]['id']);
 
-        // 6. POST /api/standup/clear empties Approved (Standup) (both open 601 and merged 602)
+        // 6. POST /api/standup/clear empties ONLY Approved (open MR 601), leaving Merged (606, 602) intact!
         $clearJson = (string) json_encode(['user_id' => 2]);
         $clearReq = Request::create('/api/standup/clear', 'POST', [], [], [], [], $clearJson);
         $clearResp = $controller->clearStandup($clearReq);
         self::assertSame(200, $clearResp->getStatusCode());
         $clearBody = $this->decodeResponse($clearResp->getContent());
         self::assertTrue($clearBody['ok']);
-        self::assertSame(2, $clearBody['cleared_count']);
+        self::assertSame(1, $clearBody['cleared_count']);
         self::assertIsArray($clearBody['kanban']);
         $standupAfterClear = $clearBody['kanban']['approved_standup'];
         self::assertIsArray($standupAfterClear);
         self::assertCount(0, $standupAfterClear);
+        $mergedAfterApprovedClear = $clearBody['kanban']['merged'];
+        self::assertIsArray($mergedAfterApprovedClear);
+        self::assertSame([606, 602], array_column($mergedAfterApprovedClear, 'id'));
+
+        // 6b. POST /api/standup/clear-merged empties Merged (606, 602) independently!
+        $clearMergedReq = Request::create('/api/standup/clear-merged', 'POST', [], [], [], [], $clearJson);
+        $clearMergedResp = $controller->clearMerged($clearMergedReq);
+        self::assertSame(200, $clearMergedResp->getStatusCode());
+        $clearMergedBody = $this->decodeResponse($clearMergedResp->getContent());
+        self::assertTrue($clearMergedBody['ok']);
+        self::assertSame('merged', $clearMergedBody['column']);
+        self::assertSame(2, $clearMergedBody['cleared_count']);
+        self::assertIsArray($clearMergedBody['kanban']);
+        $mergedAfterClear = $clearMergedBody['kanban']['merged'];
+        self::assertIsArray($mergedAfterClear);
+        self::assertCount(0, $mergedAfterClear);
+        self::assertNotNull($clearMergedBody['kanban']['merged_cleared_at']);
 
         // 7. GET /api/leaderboard returns 7 directional + 3 neutral metrics in median mode
         $lbController = new LeaderboardController(
@@ -793,6 +825,52 @@ final class Phase3ApiTest extends TestCase
         self::assertTrue($badPatBody['auth_error']);
     }
 
+    public function testBuildMrByIidResolvesOpenAndMergedMrsAndDisambiguatesByProject(): void
+    {
+        $now = time();
+        $this->seedBasicUsersAndMrs($now);
+
+        // Add second project sharing iid=61 to verify optional project_id disambiguation
+        $this->connection->executeStatement(
+            'INSERT INTO projects (id, path_with_namespace, name, avatar_url) VALUES (2, ?, ?, NULL)',
+            ['group/other', 'Other'],
+        );
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (701, 61, 2, ?, ?, 1, ?, FALSE, ?, NULL, NULL, ?, ?, ?)',
+            [
+                'REC-701 - Other project MR !61',
+                'desc',
+                'opened',
+                PortableTimestamp::toStorage($now - self::DAY),
+                PortableTimestamp::toStorage($now - 600),
+                'https://gitlab.example/other/mr/61',
+                'sha_701',
+            ],
+        );
+
+        // Lookup merged MR by iid (62 -> MR 602) works even though it is merged
+        $mergedByIid = $this->apiBuilder->buildMrByIid(62, $now, null, 2);
+        self::assertNotNull($mergedByIid);
+        self::assertSame(602, $mergedByIid['id']);
+        self::assertSame(62, $mergedByIid['iid']);
+        self::assertSame('merged', $mergedByIid['state']);
+        self::assertTrue($mergedByIid['approved_by_me']);
+
+        // Project disambiguation picks exact project when iid collides
+        $proj1 = $this->apiBuilder->buildMrByIid(61, $now, 1, 2);
+        $proj2 = $this->apiBuilder->buildMrByIid(61, $now, 2, 2);
+        self::assertNotNull($proj1);
+        self::assertNotNull($proj2);
+        self::assertSame(601, $proj1['id']);
+        self::assertSame(701, $proj2['id']);
+
+        // Missing iid returns null
+        self::assertNull($this->apiBuilder->buildMrByIid(999999, $now));
+    }
+
     protected function tearDown(): void
     {
         $this->connection->close();
@@ -870,6 +948,24 @@ final class Phase3ApiTest extends TestCase
                 PortableTimestamp::toStorage($now - 3600),
                 'https://gitlab.example/mr/63',
                 'sha_603',
+            ],
+        );
+
+        // MR 606: recently merged, NOT approved by Bob (appears in Merged column without approved_by_me)
+        $this->connection->executeStatement(
+            'INSERT INTO merge_requests (
+                id, iid, project_id, title, description, author_id, state, draft,
+                created_at, merged_at, closed_at, updated_at, web_url, head_sha
+            ) VALUES (606, 66, 1, ?, ?, 1, ?, FALSE, ?, ?, NULL, ?, ?, ?)',
+            [
+                'REC-606 - Merged without Bob approval',
+                'desc',
+                'merged',
+                PortableTimestamp::toStorage($now - (2 * self::DAY)),
+                PortableTimestamp::toStorage($now - 600),
+                PortableTimestamp::toStorage($now - 600),
+                'https://gitlab.example/mr/66',
+                'sha_606',
             ],
         );
     }

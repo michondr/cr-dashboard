@@ -1036,7 +1036,7 @@ test('Phase 3: Leaderboard renders 7 directional + separated 3 neutral metrics a
     await expect(page.locator('#agg-mode-switch [data-agg="median"]')).toHaveClass(/active/);
 });
 
-test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Drafts toggle, Approval precedence, Merged Standup + Clear approved, and inline actions', async ({ page, request }) => {
+test('Phase 3: 4-Column Kanban ordering, Returned pinning + Table highlight, Drafts toggle, Approval precedence, Merged column + Approved by me badge, independent Clear buttons, and inline actions', async ({ page, request }) => {
     await request.post('/__test/state', { data: { resetPhase3: true } });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/?user=2');
@@ -1057,22 +1057,24 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await page.reload();
     await expect(page.locator('#kanban-surface')).toBeVisible();
 
-    // 3. Owner-locked left-to-right column order: Rejected -> Needs my review -> Approved
+    // 3. Owner-locked left-to-right 4-column order: Rejected -> Needs my review -> Approved -> Merged
     const cols = page.locator('#kanban-grid .kanban-col');
-    await expect(cols).toHaveCount(3);
+    await expect(cols).toHaveCount(4);
     const colOrder = await cols.evaluateAll((els) => els.map((e) => e.dataset.col));
-    expect(colOrder).toEqual(['rejected', 'needs_review', 'approved']);
+    expect(colOrder).toEqual(['rejected', 'needs_review', 'approved', 'merged']);
     await expect(page.locator('.kanban-col[data-col="approved"] .kanban-col-title')).toHaveText('Approved');
+    await expect(page.locator('.kanban-col[data-col="merged"] .kanban-col-title')).toHaveText('Merged');
 
     const colBoxes = await cols.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().x));
     expect(colBoxes[0]).toBeLessThan(colBoxes[1]);
     expect(colBoxes[1]).toBeLessThan(colBoxes[2]);
+    expect(colBoxes[2]).toBeLessThan(colBoxes[3]);
 
     // 4. Rejected (left) contains MR 211
     const colRejected = page.locator('.kanban-col[data-col="rejected"]');
     await expect(colRejected.locator('.k-card[data-mr-id="211"]')).toHaveCount(1);
 
-    // 5. Needs my review (middle): Returned MR 207 is pinned strictly FIRST above untouched MRs with compact `+2` pill + tooltip
+    // 5. Needs my review (2nd): Returned MR 207 is pinned strictly FIRST above untouched MRs with compact `+2` pill + tooltip
     const colNeeds = page.locator('.kanban-col[data-col="needs_review"]');
     const needsCards = colNeeds.locator('.k-card');
     const firstNeedsId = await needsCards.first().getAttribute('data-mr-id');
@@ -1089,15 +1091,21 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
     await page.locator('#hide-drafts').click();
     await expect(colNeeds.locator('.k-card[data-mr-id="212"]')).toHaveCount(1);
 
-    // 7. Approved (Standup) (right):
-    //    - MR 204 (approved by user 2 WITH 1 unresolved discussion -> approval takes precedence, plus CI: running pill!)
-    //    - MR 213 (already MERGED -> retained for standup with Merged badge!)
+    // 7. Approved (3rd): open approved MRs ONLY (MR 204 with unresolved discussion -> approval precedence, NO merged MRs!)
     const colApproved = page.locator('.kanban-col[data-col="approved"]');
     await expect(colApproved.locator('.k-card[data-mr-id="204"]')).toHaveCount(1);
     await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-purple')).toContainText('Approved');
     await expect(colApproved.locator('.k-card[data-mr-id="204"] .pill-ci-running')).toHaveText('CI: running');
-    await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(1);
-    await expect(colApproved.locator('.k-card[data-mr-id="213"] .pill-merged')).toContainText('Merged');
+    await expect(colApproved.locator('.k-card[data-mr-id="213"]')).toHaveCount(0);
+    await expect(colApproved.locator('.k-card[data-mr-id="214"]')).toHaveCount(0);
+
+    // 7b. Merged (4th, rightmost): ALL recently merged MRs ordered newest-first (214 then 213),
+    //     with crisp green "Approved by me" badge ONLY on MR 213 (approved by user 2)!
+    const colMerged = page.locator('.kanban-col[data-col="merged"]');
+    const mergedCardIds = await colMerged.locator('.k-card').evaluateAll((els) => els.map((e) => e.dataset.mrId));
+    expect(mergedCardIds).toEqual(['214', '213']);
+    await expect(colMerged.locator('.k-card[data-mr-id="213"] .pill-approved-by-me')).toHaveText('Approved by me');
+    await expect(colMerged.locator('.k-card[data-mr-id="214"] .pill-approved-by-me')).toHaveCount(0);
 
     // Kanban cards show CI pills (CI: pass on MR 211), right column with +/- & age above bottom-right author avatar, and NO card-level Approve/Reject buttons
     const card211 = colRejected.locator('.k-card[data-mr-id="211"]');
@@ -1123,11 +1131,17 @@ test('Phase 3: 3-Column Kanban ordering, Returned pinning + Table highlight, Dra
         avatarNearRight: true,
     });
 
-    // 8. Clear approved empties Approved (Standup) (including merged MR 213) and persists across reload
+    // 8. Clear approved empties ONLY Approved (leaving Merged intact!), and Clear merged empties Merged independently & persists across reload
     await page.locator('#btn-clear-approved').click();
     await expect(colApproved.locator('.k-card')).toHaveCount(0);
+    await expect(colMerged.locator('.k-card')).toHaveCount(2);
+
+    await page.locator('#btn-clear-merged').click();
+    await expect(colMerged.locator('.k-card')).toHaveCount(0);
+
     await page.reload();
     await expect(page.locator('.kanban-col[data-col="approved"] .k-card')).toHaveCount(0);
+    await expect(page.locator('.kanban-col[data-col="merged"] .k-card')).toHaveCount(0);
 
     // 9. Opening MR 207 from Kanban into CR Viewer and approving moves it into Approved (Standup) live
     await page.evaluate(() => {
@@ -5010,37 +5024,37 @@ test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with che
     await page.goto('/?user=2');
     await page.waitForSelector('.mr-row[data-mr-id="9992"]');
 
-    // 1. Opening child MR 9992 pushes ?user=2&mr=9992
+    // 1. Opening child MR 9992 pushes GitLab iid ?user=2&mr=992 (NOT internal DB id 9992!)
     await page.locator('.mr-row[data-mr-id="9992"] .col-title a').click();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
     expect(new URL(page.url()).searchParams.get('user')).toBe('2');
-    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('992');
 
     const firstFileCard = page.locator('.cr-file-card').first();
     await firstFileCard.locator('.seen-checkbox-input').click();
     await expect(firstFileCard).toHaveClass(/is-seen/);
     await page.waitForTimeout(350);
 
-    // 2. Full page.reload() while on /?user=2&mr=9992 automatically reopens MR 9992 with its saved Seen checkpoint!
+    // 2. Full page.reload() while on /?user=2&mr=992 automatically reopens MR !992 with its saved Seen checkpoint!
     await page.reload();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
     await expect(page.locator('.cr-file-card').first()).toHaveClass(/is-seen/, { timeout: 5000 });
     expect(new URL(page.url()).searchParams.get('user')).toBe('2');
-    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('992');
 
-    // 3. Stacked MR jump (9992 -> 9991) updates URL to ?mr=9991; Back returns to 9992; Back again exits to board; Forward returns to 9992!
+    // 3. Stacked MR jump (!992 -> !991) updates URL to ?mr=991; Back returns to 992; Back again exits to board; Forward returns to 992!
     await page.locator('#cr-target-branch-name').click();
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!991', { timeout: 10000 });
-    expect(new URL(page.url()).searchParams.get('mr')).toBe('9991');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('991');
 
     await page.goBack();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992', { timeout: 10000 });
-    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('992');
 
     await page.goBack();
     await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 5000 });
@@ -5050,7 +5064,7 @@ test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with che
     await page.goForward();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!992');
-    expect(new URL(page.url()).searchParams.get('mr')).toBe('9992');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('992');
 
     // 4. Closing via Back to board button pushes board URL without mr
     await page.locator('#btn-cr-back').click();
@@ -5058,7 +5072,14 @@ test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with che
     expect(new URL(page.url()).searchParams.get('mr')).toBeNull();
     expect(new URL(page.url()).searchParams.get('user')).toBe('2');
 
-    // 5. Invalid deep link (/?user=2&mr=999999) gracefully clears mr without breaking
+    // 5. Direct deep link to a merged MR by GitLab iid (/?user=2&mr=213) resolves via /api/mr/by-iid/213 cleanly
+    await page.goto('/?user=2&mr=213');
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.cr-header .cr-iid')).toHaveText('!213');
+    await expect(page.locator('#cr-mr-state-pill')).toHaveText('Merged');
+    expect(new URL(page.url()).searchParams.get('mr')).toBe('213');
+
+    // 6. Invalid deep link (/?user=2&mr=999999) gracefully clears mr without breaking
     await page.goto('/?user=2&mr=999999');
     await page.waitForSelector('.mr-row[data-mr-id="9992"]');
     await expect(page.locator('#cr-viewer-overlay')).toBeHidden();
@@ -5159,9 +5180,9 @@ test('Already-merged MR shows Merged badge with disabled Approve/Request changes
     await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
     await page.locator('#btn-settings-done').click();
 
-    // 1. Open already-merged MR 213 from Kanban Approved column -> Merged badge shown, Approve & Request changes disabled, Finish & log enabled!
+    // 1. Open already-merged MR 213 from Kanban Merged column -> Merged badge shown, Approve & Request changes disabled, Finish & log enabled!
     await page.locator('#view-switch [data-view="kanban"]').click();
-    const mergedCard = page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="213"] .k-card-title-link');
+    const mergedCard = page.locator('.kanban-col[data-col="merged"] .k-card[data-mr-id="213"] .k-card-title-link');
     await expect(mergedCard).toBeVisible();
     await mergedCard.click();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
