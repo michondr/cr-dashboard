@@ -14,6 +14,7 @@ import {
     saveHideDraftsPref,
     renderKanbanBoard,
     patchKanbanCardInPlace,
+    snapshotKanbanPlacement,
     captureScrollAnchor,
     restoreScrollAnchor,
     formatReturnedPill,
@@ -38,7 +39,13 @@ import {
     buildJiraIssueUrl,
     TogglTimerManager,
 } from './toggl.js';
-import { CrViewerController, collectMyDiscussionThreads, buildNoteAvatarElement } from './cr-viewer.js';
+import {
+    CrViewerController,
+    collectAllDiscussionThreads,
+    collectMyDiscussionThreads,
+    buildNoteAvatarElement,
+    copyTextToClipboard,
+} from './cr-viewer.js';
 import { setPullActivity, bumpPullDone, triggerApiShot } from './activity.js';
 import {
     loadHiddenUsers,
@@ -248,6 +255,7 @@ let usersById = new Map();
 let allUsers = [];
 let leaderboardData = null;
 let busyMrIds = new Set();
+const pendingOptimisticMoves = new Map();
 let refreshQueuedIds = new Set();
 let refreshFetchingIds = new Set();
 let sseErrorStreak = 0;
@@ -1137,6 +1145,7 @@ function renderKanban() {
         showAuthoredStrip: state.showMyMrs,
         jiraUrl: state.jiraUrl || '',
         busyMrIds,
+        optimisticMoves: pendingOptimisticMoves,
         refreshQueuedIds,
         refreshFetchingIds,
         onSelectUser: (uid) => {
@@ -1247,9 +1256,41 @@ async function clearMergedKanban() {
     }
 }
 
+function beginOptimisticKanbanMove(mr, action) {
+    const targetCol = action === 'approve'
+        ? 'approved'
+        : (action === 'request_changes' ? 'rejected' : null);
+    if (!mr || mr.id == null || !targetCol || !state.userId) {
+        return null;
+    }
+    const mrId = Number(mr.id);
+    const placement = snapshotKanbanPlacement(chartData && chartData.kanban, mrId);
+    const entry = {
+        mr,
+        action,
+        targetCol,
+        userId: String(state.userId),
+        originalCol: placement.originalCol,
+        originalIndex: placement.originalIndex,
+    };
+    pendingOptimisticMoves.set(mrId, entry);
+    renderKanban();
+    return entry;
+}
+
+function clearOptimisticKanbanMove(mrId, { rerender = true } = {}) {
+    const numericId = Number(mrId);
+    const had = pendingOptimisticMoves.delete(numericId);
+    if (rerender && had) {
+        renderKanban();
+    }
+    return had;
+}
+
 async function submitReviewAction(mr, action, { silent = false, openSettingsOnAuthError = true } = {}) {
     const pat = loadPersonalPat().trim();
     if (!pat) {
+        clearOptimisticKanbanMove(mr.id, { rerender: true });
         const msg = 'Personal GitLab PAT required — add it in Settings → Connections & Auth.';
         if (!silent) {
             showToast(msg, 'warn');
@@ -1280,6 +1321,7 @@ async function submitReviewAction(mr, action, { silent = false, openSettingsOnAu
         const body = await response.json().catch(() => ({}));
 
         if (body.vpn_down) {
+            clearOptimisticKanbanMove(mr.id, { rerender: false });
             const errMsg = body.error || 'GitLab unreachable — VPN may be down.';
             if (phase2Ui) {
                 phase2Ui.handleHealthEvent({
@@ -1295,6 +1337,7 @@ async function submitReviewAction(mr, action, { silent = false, openSettingsOnAu
         }
 
         if (!response.ok || !body.ok) {
+            clearOptimisticKanbanMove(mr.id, { rerender: false });
             const errMsg = body.error || `Action failed (HTTP ${response.status})`;
             const mrState = typeof body.mr_state === 'string' ? body.mr_state : null;
             if (mrState === 'merged' || mrState === 'closed') {
@@ -1323,6 +1366,8 @@ async function submitReviewAction(mr, action, { silent = false, openSettingsOnAu
         if (chartData && body.kanban) {
             chartData.kanban = body.kanban;
         }
+        clearOptimisticKanbanMove(mr.id, { rerender: false });
+        renderKanban();
         if (!silent) {
             showToast(
                 action === 'approve'
@@ -1335,6 +1380,7 @@ async function submitReviewAction(mr, action, { silent = false, openSettingsOnAu
         await loadData(state.bucket);
         return { ok: true };
     } catch (error) {
+        clearOptimisticKanbanMove(mr.id, { rerender: false });
         const errMsg = `Review action failed: ${error.message}`;
         if (!silent) {
             showToast(errMsg, 'fail');
@@ -3633,6 +3679,455 @@ function populateTogglModalSelectors(cfg, preserveProjectValue = true) {
     }
 }
 
+let activeDiscussionsModalMr = null;
+let activeDiscussionsModalRenderer = null;
+
+function renderThreadedDiscussionsPanel(container, {
+    mr,
+    mode = 'mine',
+    idPrefix = 'review',
+    onJumpToLocation = null,
+}) {
+    let confirmDeleteNoteKey = null;
+    let confirmDeleteAll = false;
+    let busyKey = null;
+    let inlineError = '';
+    const modalCollapsedOverrides = new Map();
+    const isThreadCollapsed = (thread) => {
+        const key = String(thread.discussionId || '');
+        if (key && modalCollapsedOverrides.has(key)) {
+            return Boolean(modalCollapsedOverrides.get(key));
+        }
+        return Boolean(thread.resolved);
+    };
+
+    const renderPanel = () => {
+        const discussions = crViewer ? crViewer.getDiscussions() : [];
+        const reviewer = crViewer
+            ? crViewer.getCurrentReviewerIdentity()
+            : (loadVerifiedPatUser() || (state.userId ? usersById.get(String(state.userId)) : null));
+        const sessionNotes = crViewer ? crViewer.sessionNoteIds : null;
+        const threads = mode === 'all'
+            ? collectAllDiscussionThreads(discussions, reviewer, sessionNotes, mr?.web_url || '')
+            : collectMyDiscussionThreads(discussions, reviewer, sessionNotes, mr?.web_url || '');
+        const allOwnNotes = [];
+        for (const thread of threads) {
+            for (const ownNote of thread.ownNotes) {
+                if (thread.discussionId && ownNote.id) {
+                    allOwnNotes.push({ discussionId: thread.discussionId, noteId: ownNote.id });
+                }
+            }
+        }
+        const unresolvedDiscIds = [
+            ...new Set(
+                threads
+                    .filter((t) => t.resolvable && !t.resolved && t.discussionId)
+                    .map((t) => t.discussionId),
+            ),
+        ];
+        const isBusy = busyKey !== null;
+
+        container.textContent = '';
+        container.hidden = false;
+
+        const headerBar = el('div', 'review-my-disc-header');
+        const head = el('div', 'review-my-disc-head');
+        const headStrong = el('strong');
+        if (mode === 'all') {
+            headStrong.textContent = threads.length > 0
+                ? `Discussions (${unresolvedDiscIds.length} unresolved / ${threads.length} total)`
+                : 'Discussions (0)';
+        } else {
+            headStrong.textContent = `Your discussions on this MR (${threads.length})`;
+        }
+        head.appendChild(headStrong);
+        headerBar.appendChild(head);
+
+        if (threads.length > 0 && crViewer) {
+            const headActions = el('div', 'review-my-disc-head-actions');
+
+            if (unresolvedDiscIds.length > 0 && !confirmDeleteAll) {
+                const resolveAllBtn = el('button', 'btn btn-secondary btn-xs review-disc-resolve-all-btn');
+                resolveAllBtn.type = 'button';
+                resolveAllBtn.id = `btn-${idPrefix}-resolve-all`;
+                resolveAllBtn.textContent = busyKey === 'resolve-all' ? 'Resolving…' : 'Resolve all';
+                resolveAllBtn.disabled = isBusy;
+                resolveAllBtn.title = `Resolve all ${unresolvedDiscIds.length} unresolved discussion${unresolvedDiscIds.length === 1 ? '' : 's'}`;
+                resolveAllBtn.addEventListener('click', async () => {
+                    const targets = [...unresolvedDiscIds];
+                    if (targets.length === 0) return;
+                    confirmDeleteNoteKey = null;
+                    confirmDeleteAll = false;
+                    inlineError = '';
+                    busyKey = 'resolve-all';
+                    renderPanel();
+                    let resolvedCount = 0;
+                    const failures = [];
+                    for (const discId of targets) {
+                        const res = await crViewer.setDiscussionResolvedById(discId, true, { silentToast: true });
+                        if (res.ok) {
+                            resolvedCount += 1;
+                            modalCollapsedOverrides.set(String(discId), true);
+                        } else {
+                            failures.push(res.error || 'Failed to resolve discussion.');
+                        }
+                        renderPanel();
+                    }
+                    busyKey = null;
+                    if (failures.length > 0) {
+                        inlineError = failures[0];
+                    }
+                    if (resolvedCount > 0) {
+                        showToast(
+                            `Resolved ${resolvedCount} discussion${resolvedCount === 1 ? '' : 's'}`,
+                            'info',
+                        );
+                    }
+                    renderPanel();
+                });
+                headActions.appendChild(resolveAllBtn);
+            }
+
+            if (allOwnNotes.length > 0) {
+                if (confirmDeleteAll) {
+                    const confirmAllBar = el('div', 'review-disc-delete-all-confirm');
+                    const label = el('span', 'inline-note-delete-label');
+                    label.textContent = `Delete all ${allOwnNotes.length} ${allOwnNotes.length === 1 ? 'note' : 'notes'}?`;
+                    const confirmAllBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-all-confirm-btn');
+                    confirmAllBtn.type = 'button';
+                    confirmAllBtn.id = `btn-${idPrefix}-delete-all-confirm`;
+                    confirmAllBtn.textContent = busyKey === 'delete-all' ? 'Deleting…' : 'Confirm';
+                    confirmAllBtn.disabled = isBusy;
+                    const cancelAllBtn = el('button', 'btn btn-ghost btn-xs review-disc-delete-all-cancel-btn');
+                    cancelAllBtn.type = 'button';
+                    cancelAllBtn.id = `btn-${idPrefix}-delete-all-cancel`;
+                    cancelAllBtn.textContent = 'Cancel';
+                    cancelAllBtn.disabled = isBusy;
+
+                    cancelAllBtn.addEventListener('click', () => {
+                        confirmDeleteAll = false;
+                        inlineError = '';
+                        renderPanel();
+                    });
+                    confirmAllBtn.addEventListener('click', async () => {
+                        const targets = [...allOwnNotes];
+                        if (targets.length === 0) return;
+                        confirmDeleteNoteKey = null;
+                        inlineError = '';
+                        busyKey = 'delete-all';
+                        renderPanel();
+                        let deletedCount = 0;
+                        const failures = [];
+                        for (const target of targets) {
+                            const res = await crViewer.deleteDiscussionNoteById(
+                                target.discussionId,
+                                target.noteId,
+                                { silentToast: true },
+                            );
+                            if (res.ok) {
+                                deletedCount += 1;
+                            } else {
+                                failures.push(res.error || 'Failed to delete note.');
+                            }
+                            renderPanel();
+                        }
+                        busyKey = null;
+                        confirmDeleteAll = false;
+                        if (failures.length > 0) {
+                            inlineError = failures[0];
+                        }
+                        if (deletedCount > 0) {
+                            showToast(
+                                `Deleted ${deletedCount} discussion note${deletedCount === 1 ? '' : 's'}`,
+                                'info',
+                            );
+                        }
+                        renderPanel();
+                    });
+                    confirmAllBar.append(label, confirmAllBtn, cancelAllBtn);
+                    headActions.appendChild(confirmAllBar);
+                } else {
+                    const deleteAllBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-all-btn');
+                    deleteAllBtn.type = 'button';
+                    deleteAllBtn.id = `btn-${idPrefix}-delete-all`;
+                    deleteAllBtn.textContent = 'Delete all';
+                    deleteAllBtn.disabled = isBusy;
+                    deleteAllBtn.title = `Delete all ${allOwnNotes.length} of your notes on this MR`;
+                    deleteAllBtn.addEventListener('click', () => {
+                        confirmDeleteNoteKey = null;
+                        confirmDeleteAll = true;
+                        inlineError = '';
+                        renderPanel();
+                    });
+                    headActions.appendChild(deleteAllBtn);
+                }
+            }
+
+            headerBar.appendChild(headActions);
+        }
+        container.appendChild(headerBar);
+
+        if (inlineError) {
+            const errEl = el('div', 'inline-note-error review-my-disc-error');
+            errEl.setAttribute('role', 'alert');
+            errEl.textContent = inlineError;
+            container.appendChild(errEl);
+        }
+
+        if (threads.length === 0) {
+            const emptyNote = el('div', 'muted-xs review-my-disc-empty');
+            emptyNote.textContent = mode === 'all'
+                ? 'No discussions on this MR yet.'
+                : 'You haven\'t left any discussions on this MR yet.';
+            container.appendChild(emptyNote);
+        } else {
+            const listEl = el('div', 'review-my-disc-list');
+            for (const thread of threads) {
+                const discKey = String(thread.discussionId || '');
+                const collapsed = isThreadCollapsed(thread);
+                const row = el('div', `review-my-disc-item${thread.resolved ? ' is-resolved' : ''}${collapsed ? ' is-collapsed' : ''}`);
+                row.dataset.discussionId = discKey;
+                if (thread.notes[0]?.id) {
+                    row.dataset.noteId = thread.notes[0].id;
+                }
+
+                const toggleThread = () => {
+                    if (!discKey) return;
+                    modalCollapsedOverrides.set(discKey, !collapsed);
+                    renderPanel();
+                };
+
+                const metaRow = el('div', 'review-my-disc-meta');
+                metaRow.addEventListener('click', (e) => {
+                    if (e.target.closest('button, a, input, textarea')) return;
+                    toggleThread();
+                });
+
+                const toggleBtn = el('button', 'btn btn-ghost btn-xs review-my-disc-toggle', collapsed ? '▸' : '▾');
+                toggleBtn.type = 'button';
+                toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+                toggleBtn.setAttribute('aria-label', collapsed ? 'Expand thread' : 'Collapse thread');
+                toggleBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    toggleThread();
+                });
+
+                let locEl;
+                if (onJumpToLocation && thread.filePath) {
+                    locEl = el('button', 'review-my-disc-loc review-my-disc-loc-btn mono-xs', thread.locationLabel);
+                    locEl.type = 'button';
+                    locEl.title = `Jump to ${thread.locationLabel} in diff`;
+                    locEl.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        onJumpToLocation(thread.filePath, thread.lineNo);
+                    });
+                } else {
+                    locEl = el('span', 'review-my-disc-loc mono-xs', thread.locationLabel);
+                }
+
+                const statusSpan = el('span', `disc-status-pill ${thread.resolved ? 'is-resolved' : 'is-open'}`);
+                statusSpan.textContent = thread.resolved ? 'Resolved' : 'Unresolved';
+                metaRow.append(toggleBtn, locEl, statusSpan);
+
+                if (thread.notes.length > 1) {
+                    const replyCount = thread.notes.length - 1;
+                    const replyBadge = el('span', 'review-my-disc-reply-count mono-xs');
+                    replyBadge.textContent = `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}`;
+                    metaRow.appendChild(replyBadge);
+                }
+
+                if (collapsed && thread.notes.length > 0) {
+                    const rootNote = thread.notes[0];
+                    const previewSpan = el('span', 'review-my-disc-collapsed-preview');
+                    const previewText = stripMarkdownToPlainPreview(rootNote.body || '');
+                    previewSpan.title = `${rootNote.authorName}: ${previewText}`;
+                    previewSpan.append(
+                        buildNoteAvatarElement(rootNote, allUsers, { xs: true }),
+                        el('strong', 'review-my-disc-preview-author', rootNote.authorName),
+                        el('span', 'review-my-disc-preview-text', previewText),
+                    );
+                    metaRow.appendChild(previewSpan);
+                }
+
+                const actionsWrap = el('div', 'review-my-disc-actions');
+                if (crViewer && thread.resolvable && thread.discussionId) {
+                    const resolveBtn = el('button', 'btn btn-ghost btn-xs review-disc-resolve-btn');
+                    resolveBtn.type = 'button';
+                    resolveBtn.textContent = busyKey === `resolve:${thread.discussionId}`
+                        ? (thread.resolved ? 'Reopening…' : 'Resolving…')
+                        : (thread.resolved ? 'Unresolve' : 'Resolve');
+                    resolveBtn.disabled = isBusy;
+                    resolveBtn.addEventListener('click', async (e) => {
+                        e.stopPropagation();
+                        confirmDeleteAll = false;
+                        confirmDeleteNoteKey = null;
+                        inlineError = '';
+                        const nextResolved = !thread.resolved;
+                        busyKey = `resolve:${thread.discussionId}`;
+                        renderPanel();
+                        const res = await crViewer.setDiscussionResolvedById(thread.discussionId, nextResolved);
+                        busyKey = null;
+                        if (res.ok) {
+                            modalCollapsedOverrides.set(discKey, nextResolved);
+                        } else {
+                            inlineError = res.error || 'Failed to update discussion.';
+                        }
+                        renderPanel();
+                    });
+                    actionsWrap.appendChild(resolveBtn);
+                }
+                metaRow.appendChild(actionsWrap);
+                row.appendChild(metaRow);
+
+                if (!collapsed) {
+                    const notesList = el('div', 'review-my-disc-notes');
+                    thread.notes.forEach((note, idx) => {
+                        const noteKey = `${thread.discussionId}::${note.id}`;
+                        const isConfirmingDel = confirmDeleteNoteKey === noteKey;
+                        const noteEl = el('div', `review-my-disc-note${idx > 0 ? ' is-reply' : ''}`);
+                        noteEl.dataset.noteId = note.id;
+
+                        const noteHead = el('div', 'review-my-disc-note-head');
+                        const avatarEl = buildNoteAvatarElement(note, allUsers, { xs: true });
+                        const authorEl = el('strong', 'review-my-disc-note-author');
+                        authorEl.textContent = note.authorName;
+                        noteHead.append(avatarEl, authorEl);
+                        if (note.createdAt) {
+                            const tsEl = el('span', 'muted-xs mono-xs');
+                            tsEl.textContent = note.createdAt.slice(0, 16).replace('T', ' ');
+                            noteHead.appendChild(tsEl);
+                        }
+
+                        const noteActions = el('div', 'review-my-disc-note-actions');
+                        if (note.webUrl) {
+                            const link = el('a', 'review-my-disc-link mono-xs');
+                            link.textContent = `#note_${note.id} ↗`;
+                            link.href = note.webUrl;
+                            link.target = '_blank';
+                            link.rel = 'noopener noreferrer';
+                            noteActions.appendChild(link);
+
+                            const copyBtn = el('button', 'btn btn-ghost btn-xs review-disc-copy-link-btn', 'Copy link');
+                            copyBtn.type = 'button';
+                            copyBtn.title = `Copy link to #note_${note.id}`;
+                            copyBtn.addEventListener('click', async () => {
+                                const copied = await copyTextToClipboard(note.webUrl);
+                                if (copied) {
+                                    copyBtn.textContent = 'Copied';
+                                    setTimeout(() => { copyBtn.textContent = 'Copy link'; }, 1400);
+                                    showToast(`Copied #note_${note.id} link`, 'info');
+                                }
+                            });
+                            noteActions.appendChild(copyBtn);
+                        }
+                        if (crViewer && note.isOwn && thread.discussionId && note.id) {
+                            const delBtn = el('button', 'btn btn-ghost btn-xs note-action-danger review-disc-delete-btn');
+                            delBtn.type = 'button';
+                            delBtn.textContent = 'Delete';
+                            delBtn.disabled = isBusy;
+                            delBtn.addEventListener('click', () => {
+                                confirmDeleteAll = false;
+                                confirmDeleteNoteKey = isConfirmingDel ? null : noteKey;
+                                inlineError = '';
+                                renderPanel();
+                            });
+                            noteActions.appendChild(delBtn);
+                        }
+                        noteHead.appendChild(noteActions);
+
+                        const bodyPreview = el('div', 'review-my-disc-body cr-md-content');
+                        const projectId = Number(mr?.project?.id || mr?.project_id || 0) || null;
+                        bodyPreview.innerHTML = renderMarkdown(note.body || '', {
+                            externalLinks: true,
+                            highlightCode: true,
+                            renderImages: true,
+                            projectId,
+                        });
+                        noteEl.append(noteHead, bodyPreview);
+
+                        if (isConfirmingDel && crViewer) {
+                            const confirmBar = el('div', 'inline-note-delete-confirm review-disc-delete-confirm');
+                            const lbl = el('span', 'inline-note-delete-label');
+                            lbl.textContent = 'Delete?';
+                            const confirmBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-confirm-btn');
+                            confirmBtn.type = 'button';
+                            confirmBtn.textContent = busyKey === `delete:${noteKey}` ? 'Deleting…' : 'Confirm';
+                            confirmBtn.disabled = isBusy;
+                            const cancelBtn = el('button', 'btn btn-ghost btn-xs review-disc-delete-cancel-btn');
+                            cancelBtn.type = 'button';
+                            cancelBtn.textContent = 'Cancel';
+                            cancelBtn.disabled = isBusy;
+
+                            cancelBtn.addEventListener('click', () => {
+                                confirmDeleteNoteKey = null;
+                                inlineError = '';
+                                renderPanel();
+                            });
+                            confirmBtn.addEventListener('click', async () => {
+                                inlineError = '';
+                                busyKey = `delete:${noteKey}`;
+                                renderPanel();
+                                const res = await crViewer.deleteDiscussionNoteById(thread.discussionId, note.id);
+                                busyKey = null;
+                                if (res.ok) {
+                                    confirmDeleteNoteKey = null;
+                                } else {
+                                    inlineError = res.error || 'Failed to delete note.';
+                                }
+                                renderPanel();
+                            });
+                            confirmBar.append(lbl, confirmBtn, cancelBtn);
+                            noteEl.appendChild(confirmBar);
+                        }
+
+                        notesList.appendChild(noteEl);
+                    });
+
+                    row.appendChild(notesList);
+                }
+                listEl.appendChild(row);
+            }
+            container.appendChild(listEl);
+        }
+    };
+
+    renderPanel();
+    return renderPanel;
+}
+
+function openDiscussionsModal(mr) {
+    const modal = document.getElementById('cr-discussions-modal');
+    const sub = document.getElementById('cr-discussions-modal-subtitle');
+    const content = document.getElementById('cr-discussions-modal-content');
+    if (!modal || !content || !mr) return;
+
+    activeDiscussionsModalMr = mr;
+    if (sub) {
+        const prefix = mr.jira_ticket ? `${mr.jira_ticket} · ` : '';
+        sub.textContent = `!${mr.iid} · ${prefix}${mr.title || ''}`;
+    }
+
+    activeDiscussionsModalRenderer = renderThreadedDiscussionsPanel(content, {
+        mr,
+        mode: 'all',
+        idPrefix: 'disc-modal',
+        onJumpToLocation: (filePath, lineNo) => {
+            closeDiscussionsModal();
+            if (crViewer) {
+                crViewer.jumpToDiscussionLocation(filePath, lineNo);
+            }
+        },
+    });
+    modal.hidden = false;
+}
+
+function closeDiscussionsModal() {
+    const modal = document.getElementById('cr-discussions-modal');
+    if (modal) modal.hidden = true;
+    activeDiscussionsModalMr = null;
+    activeDiscussionsModalRenderer = null;
+}
+
 function openTogglLogModal(mr, action, options = {}) {
     const gitlabDone = Boolean(options.gitlabDone);
     const restoreFormState = options.restoreFormState || null;
@@ -3663,376 +4158,11 @@ function openTogglLogModal(mr, action, options = {}) {
     const myDiscWrap = document.getElementById('toggl-my-discussions');
     if (myDiscWrap) {
         if (action === 'approve' || action === 'request_changes') {
-            let confirmDeleteNoteKey = null;
-            let confirmDeleteAll = false;
-            let busyKey = null;
-            let inlineError = '';
-            const modalCollapsedOverrides = new Map();
-            const isThreadCollapsed = (thread) => {
-                const key = String(thread.discussionId || '');
-                if (key && modalCollapsedOverrides.has(key)) {
-                    return Boolean(modalCollapsedOverrides.get(key));
-                }
-                return Boolean(thread.resolved);
-            };
-
-            const renderMyDiscussionsSection = () => {
-                const discussions = crViewer ? crViewer.getDiscussions() : [];
-                const reviewer = crViewer
-                    ? crViewer.getCurrentReviewerIdentity()
-                    : (loadVerifiedPatUser() || (state.userId ? usersById.get(String(state.userId)) : null));
-                const sessionNotes = crViewer ? crViewer.sessionNoteIds : null;
-                const myThreads = collectMyDiscussionThreads(discussions, reviewer, sessionNotes, mr.web_url || '');
-                const allOwnNotes = [];
-                for (const thread of myThreads) {
-                    for (const ownNote of thread.ownNotes) {
-                        if (thread.discussionId && ownNote.id) {
-                            allOwnNotes.push({ discussionId: thread.discussionId, noteId: ownNote.id });
-                        }
-                    }
-                }
-                const unresolvedDiscIds = [
-                    ...new Set(
-                        myThreads
-                            .filter((t) => t.resolvable && !t.resolved && t.discussionId)
-                            .map((t) => t.discussionId),
-                    ),
-                ];
-                const isBusy = busyKey !== null;
-
-                myDiscWrap.textContent = '';
-                myDiscWrap.hidden = false;
-
-                const headerBar = el('div', 'review-my-disc-header');
-                const head = el('div', 'review-my-disc-head');
-                const headStrong = el('strong');
-                headStrong.textContent = `Your discussions on this MR (${myThreads.length})`;
-                head.appendChild(headStrong);
-                headerBar.appendChild(head);
-
-                if (myThreads.length > 0 && crViewer) {
-                    const headActions = el('div', 'review-my-disc-head-actions');
-
-                    if (unresolvedDiscIds.length > 0 && !confirmDeleteAll) {
-                        const resolveAllBtn = el('button', 'btn btn-secondary btn-xs review-disc-resolve-all-btn');
-                        resolveAllBtn.type = 'button';
-                        resolveAllBtn.id = 'btn-review-resolve-all';
-                        resolveAllBtn.textContent = busyKey === 'resolve-all' ? 'Resolving…' : 'Resolve all';
-                        resolveAllBtn.disabled = isBusy;
-                        resolveAllBtn.title = `Resolve all ${unresolvedDiscIds.length} unresolved discussion${unresolvedDiscIds.length === 1 ? '' : 's'}`;
-                        resolveAllBtn.addEventListener('click', async () => {
-                            const targets = [...unresolvedDiscIds];
-                            if (targets.length === 0) return;
-                            confirmDeleteNoteKey = null;
-                            confirmDeleteAll = false;
-                            inlineError = '';
-                            busyKey = 'resolve-all';
-                            renderMyDiscussionsSection();
-                            let resolvedCount = 0;
-                            const failures = [];
-                            for (const discId of targets) {
-                                const res = await crViewer.setDiscussionResolvedById(discId, true, { silentToast: true });
-                                if (res.ok) {
-                                    resolvedCount += 1;
-                                    modalCollapsedOverrides.set(String(discId), true);
-                                } else {
-                                    failures.push(res.error || 'Failed to resolve discussion.');
-                                }
-                                renderMyDiscussionsSection();
-                            }
-                            busyKey = null;
-                            if (failures.length > 0) {
-                                inlineError = failures[0];
-                            }
-                            if (resolvedCount > 0) {
-                                showToast(
-                                    `Resolved ${resolvedCount} discussion${resolvedCount === 1 ? '' : 's'}`,
-                                    'info',
-                                );
-                            }
-                            renderMyDiscussionsSection();
-                        });
-                        headActions.appendChild(resolveAllBtn);
-                    }
-
-                    if (allOwnNotes.length > 0) {
-                        if (confirmDeleteAll) {
-                            const confirmAllBar = el('div', 'review-disc-delete-all-confirm');
-                            const label = el('span', 'inline-note-delete-label');
-                            label.textContent = `Delete all ${allOwnNotes.length} ${allOwnNotes.length === 1 ? 'note' : 'notes'}?`;
-                            const confirmAllBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-all-confirm-btn');
-                            confirmAllBtn.type = 'button';
-                            confirmAllBtn.id = 'btn-review-delete-all-confirm';
-                            confirmAllBtn.textContent = busyKey === 'delete-all' ? 'Deleting…' : 'Confirm';
-                            confirmAllBtn.disabled = isBusy;
-                            const cancelAllBtn = el('button', 'btn btn-ghost btn-xs review-disc-delete-all-cancel-btn');
-                            cancelAllBtn.type = 'button';
-                            cancelAllBtn.id = 'btn-review-delete-all-cancel';
-                            cancelAllBtn.textContent = 'Cancel';
-                            cancelAllBtn.disabled = isBusy;
-
-                            cancelAllBtn.addEventListener('click', () => {
-                                confirmDeleteAll = false;
-                                inlineError = '';
-                                renderMyDiscussionsSection();
-                            });
-                            confirmAllBtn.addEventListener('click', async () => {
-                                const targets = [...allOwnNotes];
-                                if (targets.length === 0) return;
-                                confirmDeleteNoteKey = null;
-                                inlineError = '';
-                                busyKey = 'delete-all';
-                                renderMyDiscussionsSection();
-                                let deletedCount = 0;
-                                const failures = [];
-                                for (const target of targets) {
-                                    const res = await crViewer.deleteDiscussionNoteById(
-                                        target.discussionId,
-                                        target.noteId,
-                                        { silentToast: true },
-                                    );
-                                    if (res.ok) {
-                                        deletedCount += 1;
-                                    } else {
-                                        failures.push(res.error || 'Failed to delete note.');
-                                    }
-                                    renderMyDiscussionsSection();
-                                }
-                                busyKey = null;
-                                confirmDeleteAll = false;
-                                if (failures.length > 0) {
-                                    inlineError = failures[0];
-                                }
-                                if (deletedCount > 0) {
-                                    showToast(
-                                        `Deleted ${deletedCount} discussion note${deletedCount === 1 ? '' : 's'}`,
-                                        'info',
-                                    );
-                                }
-                                renderMyDiscussionsSection();
-                            });
-                            confirmAllBar.append(label, confirmAllBtn, cancelAllBtn);
-                            headActions.appendChild(confirmAllBar);
-                        } else {
-                            const deleteAllBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-all-btn');
-                            deleteAllBtn.type = 'button';
-                            deleteAllBtn.id = 'btn-review-delete-all';
-                            deleteAllBtn.textContent = 'Delete all';
-                            deleteAllBtn.disabled = isBusy;
-                            deleteAllBtn.title = `Delete all ${allOwnNotes.length} of your notes on this MR`;
-                            deleteAllBtn.addEventListener('click', () => {
-                                confirmDeleteNoteKey = null;
-                                confirmDeleteAll = true;
-                                inlineError = '';
-                                renderMyDiscussionsSection();
-                            });
-                            headActions.appendChild(deleteAllBtn);
-                        }
-                    }
-
-                    headerBar.appendChild(headActions);
-                }
-                myDiscWrap.appendChild(headerBar);
-
-                if (inlineError) {
-                    const errEl = el('div', 'inline-note-error review-my-disc-error');
-                    errEl.setAttribute('role', 'alert');
-                    errEl.textContent = inlineError;
-                    myDiscWrap.appendChild(errEl);
-                }
-
-                if (myThreads.length === 0) {
-                    const emptyNote = el('div', 'muted-xs review-my-disc-empty');
-                    emptyNote.textContent = 'You haven\'t left any discussions on this MR yet.';
-                    myDiscWrap.appendChild(emptyNote);
-                } else {
-                    const listEl = el('div', 'review-my-disc-list');
-                    for (const thread of myThreads) {
-                        const discKey = String(thread.discussionId || '');
-                        const collapsed = isThreadCollapsed(thread);
-                        const row = el('div', `review-my-disc-item${thread.resolved ? ' is-resolved' : ''}${collapsed ? ' is-collapsed' : ''}`);
-                        row.dataset.discussionId = discKey;
-                        if (thread.notes[0]?.id) {
-                            row.dataset.noteId = thread.notes[0].id;
-                        }
-
-                        const toggleThread = () => {
-                            if (!discKey) return;
-                            modalCollapsedOverrides.set(discKey, !collapsed);
-                            renderMyDiscussionsSection();
-                        };
-
-                        const metaRow = el('div', 'review-my-disc-meta');
-                        metaRow.addEventListener('click', (e) => {
-                            if (e.target.closest('button, a, input, textarea')) return;
-                            toggleThread();
-                        });
-
-                        const toggleBtn = el('button', 'btn btn-ghost btn-xs review-my-disc-toggle', collapsed ? '▸' : '▾');
-                        toggleBtn.type = 'button';
-                        toggleBtn.setAttribute('aria-expanded', String(!collapsed));
-                        toggleBtn.setAttribute('aria-label', collapsed ? 'Expand thread' : 'Collapse thread');
-                        toggleBtn.addEventListener('click', (e) => {
-                            e.stopPropagation();
-                            toggleThread();
-                        });
-
-                        const locSpan = el('span', 'review-my-disc-loc mono-xs');
-                        locSpan.textContent = thread.locationLabel;
-                        const statusSpan = el('span', `disc-status-pill ${thread.resolved ? 'is-resolved' : 'is-open'}`);
-                        statusSpan.textContent = thread.resolved ? 'Resolved' : 'Unresolved';
-                        metaRow.append(toggleBtn, locSpan, statusSpan);
-
-                        if (thread.notes.length > 1) {
-                            const replyCount = thread.notes.length - 1;
-                            const replyBadge = el('span', 'review-my-disc-reply-count mono-xs');
-                            replyBadge.textContent = `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}`;
-                            metaRow.appendChild(replyBadge);
-                        }
-
-                        if (collapsed && thread.notes.length > 0) {
-                            const rootNote = thread.notes[0];
-                            const previewSpan = el('span', 'review-my-disc-collapsed-preview');
-                            const previewText = stripMarkdownToPlainPreview(rootNote.body || '');
-                            previewSpan.title = `${rootNote.authorName}: ${previewText}`;
-                            previewSpan.append(
-                                buildNoteAvatarElement(rootNote, allUsers, { xs: true }),
-                                el('strong', 'review-my-disc-preview-author', rootNote.authorName),
-                                el('span', 'review-my-disc-preview-text', previewText),
-                            );
-                            metaRow.appendChild(previewSpan);
-                        }
-
-                        const actionsWrap = el('div', 'review-my-disc-actions');
-                        if (crViewer && thread.resolvable && thread.discussionId) {
-                            const resolveBtn = el('button', 'btn btn-ghost btn-xs review-disc-resolve-btn');
-                            resolveBtn.type = 'button';
-                            resolveBtn.textContent = busyKey === `resolve:${thread.discussionId}`
-                                ? (thread.resolved ? 'Reopening…' : 'Resolving…')
-                                : (thread.resolved ? 'Unresolve' : 'Resolve');
-                            resolveBtn.disabled = isBusy;
-                            resolveBtn.addEventListener('click', async (e) => {
-                                e.stopPropagation();
-                                confirmDeleteAll = false;
-                                confirmDeleteNoteKey = null;
-                                inlineError = '';
-                                const nextResolved = !thread.resolved;
-                                busyKey = `resolve:${thread.discussionId}`;
-                                renderMyDiscussionsSection();
-                                const res = await crViewer.setDiscussionResolvedById(thread.discussionId, nextResolved);
-                                busyKey = null;
-                                if (res.ok) {
-                                    modalCollapsedOverrides.set(discKey, nextResolved);
-                                } else {
-                                    inlineError = res.error || 'Failed to update discussion.';
-                                }
-                                renderMyDiscussionsSection();
-                            });
-                            actionsWrap.appendChild(resolveBtn);
-                        }
-                        metaRow.appendChild(actionsWrap);
-                        row.appendChild(metaRow);
-
-                        if (!collapsed) {
-                            const notesList = el('div', 'review-my-disc-notes');
-                            thread.notes.forEach((note, idx) => {
-                                const noteKey = `${thread.discussionId}::${note.id}`;
-                                const isConfirmingDel = confirmDeleteNoteKey === noteKey;
-                                const noteEl = el('div', `review-my-disc-note${idx > 0 ? ' is-reply' : ''}`);
-                                noteEl.dataset.noteId = note.id;
-
-                                const noteHead = el('div', 'review-my-disc-note-head');
-                                const avatarEl = buildNoteAvatarElement(note, allUsers, { xs: true });
-                                const authorEl = el('strong', 'review-my-disc-note-author');
-                                authorEl.textContent = note.authorName;
-                                noteHead.append(avatarEl, authorEl);
-                                if (note.createdAt) {
-                                    const tsEl = el('span', 'muted-xs mono-xs');
-                                    tsEl.textContent = note.createdAt.slice(0, 16).replace('T', ' ');
-                                    noteHead.appendChild(tsEl);
-                                }
-
-                                const noteActions = el('div', 'review-my-disc-note-actions');
-                                if (note.webUrl) {
-                                    const link = el('a', 'review-my-disc-link mono-xs');
-                                    link.textContent = `#note_${note.id} ↗`;
-                                    link.href = note.webUrl;
-                                    link.target = '_blank';
-                                    link.rel = 'noopener noreferrer';
-                                    noteActions.appendChild(link);
-                                }
-                                if (crViewer && note.isOwn && thread.discussionId && note.id) {
-                                    const delBtn = el('button', 'btn btn-ghost btn-xs note-action-danger review-disc-delete-btn');
-                                    delBtn.type = 'button';
-                                    delBtn.textContent = 'Delete';
-                                    delBtn.disabled = isBusy;
-                                    delBtn.addEventListener('click', () => {
-                                        confirmDeleteAll = false;
-                                        confirmDeleteNoteKey = isConfirmingDel ? null : noteKey;
-                                        inlineError = '';
-                                        renderMyDiscussionsSection();
-                                    });
-                                    noteActions.appendChild(delBtn);
-                                }
-                                noteHead.appendChild(noteActions);
-
-                                const bodyPreview = el('div', 'review-my-disc-body cr-md-content');
-                                const projectId = Number(mr?.project?.id || mr?.project_id || 0) || null;
-                                bodyPreview.innerHTML = renderMarkdown(note.body || '', {
-                                    externalLinks: true,
-                                    highlightCode: true,
-                                    renderImages: true,
-                                    projectId,
-                                });
-                                noteEl.append(noteHead, bodyPreview);
-
-                                if (isConfirmingDel && crViewer) {
-                                    const confirmBar = el('div', 'inline-note-delete-confirm review-disc-delete-confirm');
-                                    const lbl = el('span', 'inline-note-delete-label');
-                                    lbl.textContent = 'Delete?';
-                                    const confirmBtn = el('button', 'btn btn-danger-outline btn-xs review-disc-delete-confirm-btn');
-                                    confirmBtn.type = 'button';
-                                    confirmBtn.textContent = busyKey === `delete:${noteKey}` ? 'Deleting…' : 'Confirm';
-                                    confirmBtn.disabled = isBusy;
-                                    const cancelBtn = el('button', 'btn btn-ghost btn-xs review-disc-delete-cancel-btn');
-                                    cancelBtn.type = 'button';
-                                    cancelBtn.textContent = 'Cancel';
-                                    cancelBtn.disabled = isBusy;
-
-                                    cancelBtn.addEventListener('click', () => {
-                                        confirmDeleteNoteKey = null;
-                                        inlineError = '';
-                                        renderMyDiscussionsSection();
-                                    });
-                                    confirmBtn.addEventListener('click', async () => {
-                                        inlineError = '';
-                                        busyKey = `delete:${noteKey}`;
-                                        renderMyDiscussionsSection();
-                                        const res = await crViewer.deleteDiscussionNoteById(thread.discussionId, note.id);
-                                        busyKey = null;
-                                        if (res.ok) {
-                                            confirmDeleteNoteKey = null;
-                                        } else {
-                                            inlineError = res.error || 'Failed to delete note.';
-                                        }
-                                        renderMyDiscussionsSection();
-                                    });
-                                    confirmBar.append(lbl, confirmBtn, cancelBtn);
-                                    noteEl.appendChild(confirmBar);
-                                }
-
-                                notesList.appendChild(noteEl);
-                            });
-
-                            row.appendChild(notesList);
-                        }
-                        listEl.appendChild(row);
-                    }
-                    myDiscWrap.appendChild(listEl);
-                }
-            };
-
-            renderMyDiscussionsSection();
+            renderThreadedDiscussionsPanel(myDiscWrap, {
+                mr,
+                mode: 'mine',
+                idPrefix: 'review',
+            });
         } else {
             myDiscWrap.hidden = true;
             myDiscWrap.textContent = '';
@@ -4259,8 +4389,12 @@ async function executeOptimisticReviewSubmission(snapshot) {
     const token = (cfg.token || '').trim();
     const willPostToggl = logToToggl && Boolean(token);
 
-    // 1. Immediately close BOTH modal and CR Viewer (zero spinner wait!)
+    // 1. Immediately close BOTH modal and CR Viewer (zero spinner wait!) and
+    //    optimistically move the Kanban card into Approved / Rejected BEFORE the GitLab call finishes.
     closeTogglModal();
+    if (isReviewAction && !gitlabDone && loadPersonalPat().trim()) {
+        beginOptimisticKanbanMove(mr, action);
+    }
     if (isReviewAction && crViewer && crViewer.isOpen()) {
         await crViewer.close({ immediate: true });
     }
@@ -4283,6 +4417,7 @@ async function executeOptimisticReviewSubmission(snapshot) {
             openSettingsOnAuthError: false,
         });
         if (!glResult.ok) {
+            clearOptimisticKanbanMove(mr.id, { rerender: true });
             recoverFailedReviewSubmission(snapshot, {
                 gitlabDone: false,
                 mrState: glResult.mrState || null,
@@ -4472,12 +4607,23 @@ document.addEventListener('DOMContentLoaded', () => {
             getJiraUrl: () => state.jiraUrl || '',
             togglTimer,
             onClose: ({ historyMode = 'push' } = {}) => {
+                closeDiscussionsModal();
                 syncUrlMr(null, { mode: historyMode });
                 if (state.view === VIEW_KANBAN && chartData) {
                     renderKanban();
                 }
             },
+            onOpenDiscussions: (mr) => {
+                openDiscussionsModal(mr);
+            },
+            onDiscussionsUpdated: () => {
+                const modal = document.getElementById('cr-discussions-modal');
+                if (modal && !modal.hidden && activeDiscussionsModalRenderer && activeDiscussionsModalMr) {
+                    activeDiscussionsModalRenderer();
+                }
+            },
             onReviewAction: (mr, action) => {
+                closeDiscussionsModal();
                 openTogglLogModal(mr, action);
             },
             onOpenTargetMr: (targetMr) => openTargetMrByRef(targetMr),
@@ -4529,6 +4675,27 @@ document.addEventListener('DOMContentLoaded', () => {
                 closeTogglModal();
             }
         });
+    }
+
+    const discModalEl = document.getElementById('cr-discussions-modal');
+    if (discModalEl) {
+        let discDownOnBackdrop = false;
+        const onDiscBackdropDown = (e) => {
+            discDownOnBackdrop = e.target === discModalEl;
+        };
+        discModalEl.addEventListener('pointerdown', onDiscBackdropDown);
+        discModalEl.addEventListener('mousedown', onDiscBackdropDown);
+        discModalEl.addEventListener('click', (e) => {
+            const shouldClose = discDownOnBackdrop && e.target === discModalEl;
+            discDownOnBackdrop = false;
+            if (shouldClose) {
+                closeDiscussionsModal();
+            }
+        });
+    }
+    const discModalCloseBtn = document.getElementById('btn-cr-discussions-close');
+    if (discModalCloseBtn) {
+        discModalCloseBtn.addEventListener('click', closeDiscussionsModal);
     }
 
     const togglClose = document.getElementById('btn-toggl-close');
@@ -4762,6 +4929,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             closeAllPopovers();
+            const discModal = document.getElementById('cr-discussions-modal');
+            if (discModal && !discModal.hidden) {
+                closeDiscussionsModal();
+            }
             const togglModal = document.getElementById('toggl-modal');
             if (togglModal && !togglModal.hidden) {
                 closeTogglModal();
@@ -4833,6 +5004,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.addEventListener('popstate', async () => {
         const token = ++popstateToken;
         pendingInitialMrRef = null;
+        closeDiscussionsModal();
         closeTogglModal();
         const targetRef = readMrRefFromUrl();
         if (targetRef === null) {

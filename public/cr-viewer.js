@@ -140,6 +140,7 @@ const NOTE_EXTERNAL_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill=
 const NOTE_COPY_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v1"/></svg>';
 const NOTE_CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>';
 const COMMIT_CHEVRON_SVG = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L7.8 6 4.2 9.5"/></svg>';
+const DISCUSSIONS_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6.2l-3 2.5V12H2.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/></svg>';
 
 /**
  * Counts unresolved resolvable discussion threads on the active MR.
@@ -158,20 +159,33 @@ export function countUnresolvedDiscussions(discussions) {
 }
 
 /**
- * Formats the CR Viewer "Request changes" button label and tooltip using
- * the current unresolved discussion count.
+ * Formats the CR Viewer top-bar Discussions icon+count button metadata.
  */
-export function formatRequestChangesButton(unresolvedCount) {
-    const n = Number.isFinite(Number(unresolvedCount)) ? Math.max(0, Math.floor(Number(unresolvedCount))) : 0;
-    if (n <= 0) {
-        return {
-            label: 'Request changes',
-            title: 'Request changes',
-        };
-    }
+export function formatDiscussionsButton(unresolvedCount, totalCount = null) {
+    const unresolved = Number.isFinite(Number(unresolvedCount))
+        ? Math.max(0, Math.floor(Number(unresolvedCount)))
+        : 0;
+    const rawTotal = totalCount == null ? unresolved : Number(totalCount);
+    const total = Number.isFinite(rawTotal) ? Math.max(unresolved, Math.floor(rawTotal)) : unresolved;
+    const title = total === 0
+        ? 'No discussions yet — click to view'
+        : `${unresolved} unresolved discussion${unresolved === 1 ? '' : 's'} (${total} total) — click to view all`;
     return {
-        label: `Request changes (${n})`,
-        title: `Request changes · ${n} unresolved discussion${n === 1 ? '' : 's'}`,
+        count: unresolved,
+        total,
+        hasUnresolved: unresolved > 0,
+        title,
+    };
+}
+
+/**
+ * Formats the CR Viewer "Request changes" button label and tooltip (plain label;
+ * the live unresolved count lives in the dedicated Discussions button).
+ */
+export function formatRequestChangesButton() {
+    return {
+        label: 'Request changes',
+        title: 'Request changes',
     };
 }
 
@@ -239,6 +253,67 @@ export function collectMyDiscussions(discussions, currentUser = null, sessionNot
     return items;
 }
 
+function normalizeDiscussionThread(disc, currentUser, sessionNoteIds, mrWebUrl) {
+    if (!disc || !Array.isArray(disc.notes) || disc.notes.length === 0) return null;
+    const normalizedNotes = disc.notes.map((note) => {
+        const author = note && typeof note.author === 'object' && note.author ? note.author : {};
+        return {
+            id: String(note?.id || ''),
+            body: String(note?.body || ''),
+            authorId: Number(author.id) || 0,
+            authorName: String(author.name || 'Reviewer'),
+            authorUsername: String(author.username || ''),
+            authorAvatarUrl: typeof author.avatar_url === 'string' && author.avatar_url.trim() !== ''
+                ? author.avatar_url.trim()
+                : null,
+            createdAt: String(note?.created_at || ''),
+            updatedAt: String(note?.updated_at || ''),
+            webUrl: resolveNoteWebUrl(note, mrWebUrl),
+            isOwn: isOwnDiscussionNote(note, currentUser, sessionNoteIds),
+        };
+    });
+    const ownNotes = normalizedNotes.filter((n) => n.isOwn);
+    const filePath = typeof disc.file_path === 'string' && disc.file_path.trim() !== ''
+        ? disc.file_path.trim()
+        : null;
+    const lineNo = disc.new_line ?? disc.old_line ?? disc.line_no ?? null;
+    const locationLabel = filePath
+        ? `${filePath}${lineNo != null ? `:${lineNo}` : ''}`
+        : 'General comment';
+
+    return {
+        discussionId: String(disc.id || ''),
+        filePath,
+        lineNo,
+        locationLabel,
+        resolvable: disc.resolvable !== false,
+        resolved: Boolean(disc.resolved),
+        webUrl: normalizedNotes[0]?.webUrl || null,
+        notes: normalizedNotes,
+        ownNotes,
+    };
+}
+
+/**
+ * Collects ALL human discussion threads on an MR (with unresolved threads
+ * ordered ahead of resolved ones) for the top-bar Discussions modal.
+ */
+export function collectAllDiscussionThreads(discussions, currentUser = null, sessionNoteIds = null, mrWebUrl = '') {
+    if (!Array.isArray(discussions) || discussions.length === 0) return [];
+    const unresolved = [];
+    const resolved = [];
+    for (const disc of discussions) {
+        const thread = normalizeDiscussionThread(disc, currentUser, sessionNoteIds, mrWebUrl);
+        if (!thread) continue;
+        if (thread.resolved) {
+            resolved.push(thread);
+        } else {
+            unresolved.push(thread);
+        }
+    }
+    return [...unresolved, ...resolved];
+}
+
 /**
  * Collects all discussion threads where the current reviewer authored at least
  * one note (root or reply), preserving the full chronological `notes[]` list
@@ -248,46 +323,9 @@ export function collectMyDiscussionThreads(discussions, currentUser = null, sess
     if (!Array.isArray(discussions) || discussions.length === 0) return [];
     const threads = [];
     for (const disc of discussions) {
-        if (!disc || !Array.isArray(disc.notes) || disc.notes.length === 0) continue;
-        const normalizedNotes = disc.notes.map((note) => {
-            const author = note && typeof note.author === 'object' && note.author ? note.author : {};
-            return {
-                id: String(note?.id || ''),
-                body: String(note?.body || ''),
-                authorId: Number(author.id) || 0,
-                authorName: String(author.name || 'Reviewer'),
-                authorUsername: String(author.username || ''),
-                authorAvatarUrl: typeof author.avatar_url === 'string' && author.avatar_url.trim() !== ''
-                    ? author.avatar_url.trim()
-                    : null,
-                createdAt: String(note?.created_at || ''),
-                updatedAt: String(note?.updated_at || ''),
-                webUrl: resolveNoteWebUrl(note, mrWebUrl),
-                isOwn: isOwnDiscussionNote(note, currentUser, sessionNoteIds),
-            };
-        });
-        const ownNotes = normalizedNotes.filter((n) => n.isOwn);
-        if (ownNotes.length === 0) continue;
-
-        const filePath = typeof disc.file_path === 'string' && disc.file_path.trim() !== ''
-            ? disc.file_path.trim()
-            : null;
-        const lineNo = disc.new_line ?? disc.old_line ?? disc.line_no ?? null;
-        const locationLabel = filePath
-            ? `${filePath}${lineNo != null ? `:${lineNo}` : ''}`
-            : 'General comment';
-
-        threads.push({
-            discussionId: String(disc.id || ''),
-            filePath,
-            lineNo,
-            locationLabel,
-            resolvable: disc.resolvable !== false,
-            resolved: Boolean(disc.resolved),
-            webUrl: normalizedNotes[0]?.webUrl || null,
-            notes: normalizedNotes,
-            ownNotes,
-        });
+        const thread = normalizeDiscussionThread(disc, currentUser, sessionNoteIds, mrWebUrl);
+        if (!thread || thread.ownNotes.length === 0) continue;
+        threads.push(thread);
     }
     return threads;
 }
@@ -2563,6 +2601,17 @@ export class CrViewerController {
         // Right header controls
         const right = el('div', 'cr-header-right');
 
+        const discBtn = el('button', 'btn btn-secondary cr-discussions-btn');
+        discBtn.id = 'btn-cr-discussions';
+        discBtn.type = 'button';
+        discBtn.innerHTML = `${DISCUSSIONS_ICON_SVG}<span class="cr-discussions-count mono-sm">0</span>`;
+        discBtn.setAttribute('aria-label', 'View discussions');
+        discBtn.addEventListener('click', () => {
+            if (this.deps.onOpenDiscussions) {
+                this.deps.onOpenDiscussions(this.mr);
+            }
+        });
+
         const reqChangesBtn = el('button', 'btn btn-danger-outline');
         reqChangesBtn.id = 'btn-cr-request-changes';
         reqChangesBtn.type = 'button';
@@ -2587,7 +2636,7 @@ export class CrViewerController {
             }
         });
 
-        right.append(reqChangesBtn, approveBtn, settingsBtn);
+        right.append(discBtn, reqChangesBtn, approveBtn, settingsBtn);
         header.append(left, right);
         this.root.appendChild(header);
 
@@ -2800,10 +2849,26 @@ export class CrViewerController {
             }
         }
 
-        const count = this.discussionsLoaded
+        const unresolvedCount = this.discussionsLoaded
             ? countUnresolvedDiscussions(this.discussions)
             : Math.max(0, Number(this.mr?.unresolved_discussions) || 0);
-        const formatted = formatRequestChangesButton(count);
+        const totalCount = this.discussionsLoaded
+            ? (Array.isArray(this.discussions) ? this.discussions.filter((d) => d && Array.isArray(d.notes) && d.notes.length > 0).length : 0)
+            : unresolvedCount;
+        const discInfo = formatDiscussionsButton(unresolvedCount, totalCount);
+
+        const discBtn = this.root.querySelector('#btn-cr-discussions');
+        if (discBtn) {
+            const countSpan = discBtn.querySelector('.cr-discussions-count');
+            if (countSpan) countSpan.textContent = String(discInfo.count);
+            discBtn.classList.toggle('has-unresolved', discInfo.hasUnresolved);
+            discBtn.dataset.unresolvedCount = String(discInfo.count);
+            discBtn.dataset.totalCount = String(discInfo.total);
+            discBtn.title = discInfo.title;
+            discBtn.setAttribute('aria-label', discInfo.title);
+        }
+
+        const formatted = formatRequestChangesButton();
 
         if (reqBtn) {
             reqBtn.textContent = formatted.label;
@@ -2821,6 +2886,9 @@ export class CrViewerController {
                 : isClosed
                     ? 'This MR is already closed on GitLab and cannot be approved.'
                     : 'Approve merge request';
+        }
+        if (this.deps.onDiscussionsUpdated) {
+            this.deps.onDiscussionsUpdated();
         }
     }
 
@@ -5282,6 +5350,42 @@ export class CrViewerController {
                 this.deps.onToast(`${!currentlySeen ? 'Marked seen' : 'Unmarked'}: ${cur.path}`, 'info');
             }
         }
+    }
+
+    jumpToDiscussionLocation(filePath, lineNo = null) {
+        if (!filePath || !Array.isArray(this.virtualItems) || this.virtualItems.length === 0) {
+            return false;
+        }
+        const normalized = String(filePath).trim();
+        let idx = this.virtualItems.findIndex((item) => item && item.path === normalized);
+        if (idx === -1) {
+            idx = this.virtualItems.findIndex((item) => item && item.oldPath === normalized);
+        }
+        if (idx === -1) return false;
+
+        this.jumpToFile(idx);
+        const target = this.virtualItems[idx];
+        const scroller = this.root.querySelector('#cr-diff-scroll');
+        if (lineNo != null && target && target.cardEl && scroller) {
+            const targetLine = String(lineNo);
+            const focusLine = () => {
+                const lineEl = target.cardEl.querySelector(
+                    `.diff-line[data-new-line="${targetLine}"], .diff-line[data-old-line="${targetLine}"]`,
+                );
+                if (!lineEl) return false;
+                const scrollerRect = scroller.getBoundingClientRect();
+                const lineRect = lineEl.getBoundingClientRect();
+                const stickyOffset = this.getStickyOffsetForCard(target.cardEl) + 42;
+                scroller.scrollTop = Math.max(0, scroller.scrollTop + (lineRect.top - scrollerRect.top) - stickyOffset);
+                lineEl.classList.add('is-vim-flash');
+                setTimeout(() => lineEl.classList.remove('is-vim-flash'), 900);
+                return true;
+            };
+            if (!focusLine()) {
+                setTimeout(() => { focusLine(); }, 250);
+            }
+        }
+        return true;
     }
 
     jumpToFile(idx) {

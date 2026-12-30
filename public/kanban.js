@@ -109,6 +109,123 @@ export function saveWorkspaceView(view, storage = getLocalStorage()) {
 }
 
 /**
+ * Finds an MR's current Kanban column and index in a server kanban payload so
+ * an optimistic move can record its original placement for rollback.
+ */
+export function snapshotKanbanPlacement(kanbanPayload, mrId) {
+    const targetId = Number(mrId);
+    if (!kanbanPayload || typeof kanbanPayload !== 'object' || !targetId) {
+        return { originalCol: null, originalIndex: -1, mr: null };
+    }
+    const sources = [
+        ['rejected', kanbanPayload.rejected],
+        ['needs_review', kanbanPayload.needs_review],
+        ['approved', kanbanPayload.approved_standup],
+        ['merged', kanbanPayload.merged],
+    ];
+    for (const [colKey, list] of sources) {
+        if (!Array.isArray(list)) continue;
+        const idx = list.findIndex((item) => item && Number(item.id) === targetId);
+        if (idx !== -1) {
+            return { originalCol: colKey, originalIndex: idx, mr: list[idx] };
+        }
+    }
+    return { originalCol: null, originalIndex: -1, mr: null };
+}
+
+function getPendingMovesForUser(pendingMoves, activeUserId) {
+    if (!pendingMoves) return [];
+    const entries = pendingMoves instanceof Map
+        ? Array.from(pendingMoves.values())
+        : (Array.isArray(pendingMoves) ? pendingMoves : Object.values(pendingMoves));
+    return entries.filter((entry) => {
+        if (!entry || !entry.mr || entry.mr.id == null) return false;
+        if (entry.targetCol !== 'approved' && entry.targetCol !== 'rejected') return false;
+        if (activeUserId != null && String(activeUserId) !== '' && entry.userId != null && String(entry.userId) !== '') {
+            return String(entry.userId) === String(activeUserId);
+        }
+        return true;
+    });
+}
+
+function hasOptimisticMoveForUser(pendingMoves, mrId, activeUserId) {
+    if (!pendingMoves || mrId == null) return false;
+    const entry = pendingMoves instanceof Map
+        ? (pendingMoves.get(Number(mrId)) || pendingMoves.get(String(mrId)))
+        : pendingMoves[mrId];
+    if (!entry) return false;
+    if (activeUserId != null && String(activeUserId) !== '' && entry.userId != null && String(entry.userId) !== '') {
+        return String(entry.userId) === String(activeUserId);
+    }
+    return true;
+}
+
+/**
+ * Pure non-mutating overlay that applies in-flight optimistic Approve / Request
+ * changes moves onto a server `/api/kanban` payload. Preserves optimistic
+ * placement across background SSE refreshes until the GitLab call settles, and
+ * makes rollback instant & exact simply by removing the entry from `pendingMoves`.
+ */
+export function applyOptimisticKanbanMoves(kanbanPayload, pendingMoves, activeUserId = null) {
+    if (!kanbanPayload || typeof kanbanPayload !== 'object') {
+        return kanbanPayload;
+    }
+    const activeMoves = getPendingMovesForUser(pendingMoves, activeUserId);
+    if (activeMoves.length === 0) {
+        return kanbanPayload;
+    }
+
+    let rejected = Array.isArray(kanbanPayload.rejected) ? [...kanbanPayload.rejected] : [];
+    let needsReview = Array.isArray(kanbanPayload.needs_review) ? [...kanbanPayload.needs_review] : [];
+    let approvedStandup = Array.isArray(kanbanPayload.approved_standup) ? [...kanbanPayload.approved_standup] : [];
+    let merged = Array.isArray(kanbanPayload.merged) ? [...kanbanPayload.merged] : [];
+
+    for (const move of activeMoves) {
+        const moveId = Number(move.mr.id);
+        let freshest = null;
+        for (const list of [rejected, needsReview, approvedStandup, merged]) {
+            const found = list.find((item) => item && Number(item.id) === moveId);
+            if (found) {
+                freshest = found;
+                break;
+            }
+        }
+        rejected = rejected.filter((item) => !item || Number(item.id) !== moveId);
+        needsReview = needsReview.filter((item) => !item || Number(item.id) !== moveId);
+        approvedStandup = approvedStandup.filter((item) => !item || Number(item.id) !== moveId);
+        merged = merged.filter((item) => !item || Number(item.id) !== moveId);
+
+        const baseMr = freshest ? { ...move.mr, ...freshest } : { ...move.mr };
+        if (move.targetCol === 'approved') {
+            approvedStandup.unshift({
+                ...baseMr,
+                returned_after_changes: false,
+                new_commits_since_review: 0,
+                approved_by_me: true,
+                reviewed_by_me: true,
+            });
+        } else if (move.targetCol === 'rejected') {
+            rejected.unshift({
+                ...baseMr,
+                returned_after_changes: false,
+                new_commits_since_review: 0,
+                approved_by_me: false,
+                reviewed_by_me: true,
+                reviewer_requested_changes: true,
+            });
+        }
+    }
+
+    return {
+        ...kanbanPayload,
+        rejected,
+        needs_review: needsReview,
+        approved_standup: approvedStandup,
+        merged,
+    };
+}
+
+/**
  * Pure helper to prepare 4-column Kanban columns from an API `/api/data` or
  * `/api/kanban` payload for given `hideDrafts`, `showStale`, and `showMyMrs`
  * settings. Guarantees:
@@ -296,6 +413,7 @@ export function restoreScrollAnchor(scrollEl, snapshot, itemSelector = '.k-card[
 function buildCardSignature(mr, variant, {
     jiraUrl,
     busy = false,
+    optimisticPending = false,
     refreshQueued = false,
     refreshFetching = false,
     elapsedSec = 0,
@@ -333,6 +451,7 @@ function buildCardSignature(mr, variant, {
         ci ? [ci.label, ci.cls, ci.running, mr.pipeline_url || (mr.pipeline && mr.pipeline.url) || ''] : null,
         mr.is_non_default_target ? [mr.target_branch || '', targetMr ? [targetMr.id, targetMr.iid, targetMr.title || ''] : null] : null,
         Boolean(busy),
+        Boolean(optimisticPending),
         Boolean(refreshQueued),
         Boolean(refreshFetching),
         seenCount || 0,
@@ -478,6 +597,7 @@ export function renderKanbanBoard(container, {
     showAuthoredStrip,
     jiraUrl,
     busyMrIds,
+    optimisticMoves = null,
     refreshQueuedIds,
     refreshFetchingIds,
     onSelectUser,
@@ -535,8 +655,9 @@ export function renderKanbanBoard(container, {
         name: `User #${userId}`,
     };
 
+    const effectiveKanban = applyOptimisticKanbanMoves(data && data.kanban, optimisticMoves, userId);
     const cols = prepareKanbanColumns(
-        data && data.kanban,
+        effectiveKanban,
         hideDrafts,
         showStale,
         showAuthoredStrip !== false,
@@ -546,6 +667,7 @@ export function renderKanbanBoard(container, {
     const cardOpts = (mr) => ({
         jiraUrl,
         busy: busyMrIds && busyMrIds.has(mr.id),
+        optimisticPending: hasOptimisticMoveForUser(optimisticMoves, mr.id, userId),
         refreshQueued: refreshQueuedIds && refreshQueuedIds.has(String(mr.id)),
         refreshFetching: refreshFetchingIds && refreshFetchingIds.has(String(mr.id)),
         onApproveMr,
@@ -874,6 +996,7 @@ export function formatCiPill(pipeline) {
 
 function buildKanbanCard(mr, variant, {
     jiraUrl,
+    optimisticPending = false,
     refreshQueued = false,
     refreshFetching = false,
     onOpenMr,
@@ -883,12 +1006,16 @@ function buildKanbanCard(mr, variant, {
     avatarImage,
 }) {
     const refreshCls = refreshFetching ? ' refresh-fetching' : (refreshQueued ? ' refresh-queued' : '');
+    const optimisticCls = optimisticPending ? ' is-optimistic-pending' : '';
     const card = el(
         'article',
-        `k-card k-variant-${variant}${mr.state === 'merged' ? ' is-merged' : ''}${refreshCls}`,
+        `k-card k-variant-${variant}${mr.state === 'merged' ? ' is-merged' : ''}${refreshCls}${optimisticCls}`,
     );
     card.dataset.mrId = String(mr.id);
     card.dataset.variant = variant;
+    if (optimisticPending) {
+        card.dataset.optimisticPending = 'true';
+    }
     card.tabIndex = 0;
 
     if (onOpenMr) {

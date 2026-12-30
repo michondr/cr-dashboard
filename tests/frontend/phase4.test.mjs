@@ -59,9 +59,11 @@ import {
     buildFileDisplaySegments,
     isOwnDiscussionNote,
     collectMyDiscussions,
+    collectAllDiscussionThreads,
     collectMyDiscussionThreads,
     classifyDiscussionPlacements,
     countUnresolvedDiscussions,
+    formatDiscussionsButton,
     formatRequestChangesButton,
 } from '../../public/cr-viewer.js';
 import {
@@ -1204,27 +1206,52 @@ test('normalizeJiraBrowseBaseUrl and buildJiraIssueUrl normalize /browse/<KEY> a
     assert.equal(buildJiraIssueUrl('javascript:alert(1)', 'PROJ-123'), null);
 });
 
-test('countUnresolvedDiscussions and formatRequestChangesButton count resolvable open threads and format suffix cleanly', () => {
+test('countUnresolvedDiscussions, formatDiscussionsButton, formatRequestChangesButton, and collectAllDiscussionThreads handle counts and ordering cleanly', () => {
+    const sample = [
+        { id: 'd1', resolvable: true, resolved: true, file_path: 'src/Old.php', new_line: 10, notes: [{ id: '1', body: 'Already done', author: { id: 9, name: 'Other', username: 'other' } }] },
+        { id: 'd2', resolvable: true, resolved: false, file_path: 'src/App.php', new_line: 42, notes: [{ id: '2', body: 'Open review issue', author: { id: 9, name: 'Other', username: 'other' } }, { id: '3', body: 'Author reply', author: { id: 2, name: 'John', username: 'jroe' } }] },
+        { id: 'd3', resolvable: false, resolved: false, notes: [{ id: '4', body: 'General note', author: { id: 9, name: 'Other', username: 'other' } }] },
+        { id: 'd4', resolvable: true, resolved: false, notes: [] },
+        { id: 'd5', resolved: false, notes: [{ id: '5', body: 'Second unresolved', author: { id: 2, name: 'John', username: 'jroe' } }] },
+    ];
     assert.equal(countUnresolvedDiscussions([]), 0);
     assert.equal(countUnresolvedDiscussions(null), 0);
-    assert.equal(countUnresolvedDiscussions([
-        { id: 'd1', resolvable: true, resolved: false, notes: [{ id: '1' }] },
-        { id: 'd2', resolvable: true, resolved: true, notes: [{ id: '2' }] },
-        { id: 'd3', resolvable: false, resolved: false, notes: [{ id: '3' }] },
-        { id: 'd4', resolvable: true, resolved: false, notes: [] },
-        { id: 'd5', resolved: false, notes: [{ id: '5' }] },
-    ]), 2);
+    assert.equal(countUnresolvedDiscussions(sample), 2);
 
-    assert.deepEqual(formatRequestChangesButton(0), {
+    assert.deepEqual(formatRequestChangesButton(), {
         label: 'Request changes',
         title: 'Request changes',
     });
-    assert.deepEqual(formatRequestChangesButton(1), {
-        label: 'Request changes (1)',
-        title: 'Request changes · 1 unresolved discussion',
+
+    assert.deepEqual(formatDiscussionsButton(0, 0), {
+        count: 0,
+        total: 0,
+        hasUnresolved: false,
+        title: 'No discussions yet — click to view',
     });
-    assert.deepEqual(formatRequestChangesButton(3), {
-        label: 'Request changes (3)',
-        title: 'Request changes · 3 unresolved discussions',
+    assert.deepEqual(formatDiscussionsButton(0, 3), {
+        count: 0,
+        total: 3,
+        hasUnresolved: false,
+        title: '0 unresolved discussions (3 total) — click to view all',
     });
+    assert.deepEqual(formatDiscussionsButton(1, 4), {
+        count: 1,
+        total: 4,
+        hasUnresolved: true,
+        title: '1 unresolved discussion (4 total) — click to view all',
+    });
+    assert.deepEqual(formatDiscussionsButton(2, 5), {
+        count: 2,
+        total: 5,
+        hasUnresolved: true,
+        title: '2 unresolved discussions (5 total) — click to view all',
+    });
+
+    // collectAllDiscussionThreads includes everyone's threads and puts unresolved ahead of resolved
+    const allThreads = collectAllDiscussionThreads(sample, { id: 2, username: 'jroe' }, null, 'https://gitlab.example/mr/1');
+    assert.deepEqual(allThreads.map((t) => t.discussionId), ['d2', 'd3', 'd5', 'd1']);
+    assert.equal(allThreads[0].notes.length, 2);
+    assert.equal(allThreads[0].locationLabel, 'src/App.php:42');
+    assert.equal(allThreads[3].resolved, true);
 });

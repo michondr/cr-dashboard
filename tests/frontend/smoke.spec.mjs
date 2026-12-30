@@ -4835,10 +4835,13 @@ test('Approve and Request changes optimistically close CR Viewer immediately on 
     await page.locator('#view-switch [data-view="kanban"]').click();
     await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(1);
 
-    // --- 1. Delayed Success Path (450ms GitLab delay): modal & CR Viewer close IMMEDIATELY before response finishes ---
+    const needsCountBeforeApprove = Number(await page.locator('.kanban-col[data-col="needs_review"] .col-count').textContent());
+    const approvedCountBeforeApprove = Number(await page.locator('.kanban-col[data-col="approved"] .col-count').textContent());
+
+    // --- 1. Delayed Success Path (550ms GitLab delay): modal, CR Viewer close AND Kanban card moves IMMEDIATELY before response finishes ---
     await request.post('/__test/state', {
         data: {
-            reviewActionBehavior: { delayMs: 450 },
+            reviewActionBehavior: { delayMs: 550 },
             togglBehavior: null,
         },
     });
@@ -4858,19 +4861,33 @@ test('Approve and Request changes optimistically close CR Viewer immediately on 
 
     await page.locator('#btn-toggl-submit').click();
 
-    // Both modal and CR Viewer MUST already be hidden BEFORE the 450ms GitLab HTTP response returns!
+    // Modal, CR Viewer, AND Kanban card move MUST happen BEFORE the 550ms GitLab HTTP response returns!
     await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 250 });
     await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 250 });
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1, { timeout: 250 });
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveClass(/is-optimistic-pending/);
+    await expect(page.locator('.kanban-col[data-col="approved"] .col-count')).toHaveText(String(approvedCountBeforeApprove + 1));
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .col-count')).toHaveText(String(needsCountBeforeApprove - 1));
+    expect(approveResponseFinished).toBe(false);
+
+    // Even if a background reload / SSE refresh arrives mid-flight, card 207 stays optimistically in Approved without flickering back!
+    await page.evaluate(() => window.__crDashboardReload && window.__crDashboardReload());
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1);
     expect(approveResponseFinished).toBe(false);
 
     await approveRespPromise;
     await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('.kanban-col[data-col="approved"] .k-card[data-mr-id="207"]')).not.toHaveClass(/is-optimistic-pending/, { timeout: 5000 });
     await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="207"]')).toHaveCount(0);
 
-    // --- 2. GitLab Failure Path (HTTP 500): closes immediately, then reopens CR Viewer + modal with preserved inputs & timer ---
+    // --- 2. GitLab Failure Path (HTTP 500, 450ms delay): card moves optimistically to Rejected, then ROLLS BACK to Needs my review on failure ---
+    const needsCountBeforeRejectFail = Number(await page.locator('.kanban-col[data-col="needs_review"] .col-count').textContent());
+    const rejectedCountBeforeRejectFail = Number(await page.locator('.kanban-col[data-col="rejected"] .col-count').textContent());
+
     await request.post('/__test/state', {
         data: {
-            reviewActionBehavior: { delayMs: 250, status: 500, error: 'GitLab upstream timeout' },
+            reviewActionBehavior: { delayMs: 450, status: 500, error: 'GitLab upstream timeout' },
             togglBehavior: null,
         },
     });
@@ -4893,11 +4910,22 @@ test('Approve and Request changes optimistically close CR Viewer immediately on 
         });
 
     await page.locator('#btn-toggl-submit').click();
-    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 200 });
-    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 200 });
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 250 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 250 });
+    // Card 205 is ALREADY optimistically moved to Rejected before HTTP 500 arrives!
+    await expect(page.locator('.kanban-col[data-col="rejected"] .k-card[data-mr-id="205"]')).toHaveCount(1, { timeout: 250 });
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="205"]')).toHaveCount(0);
+    await expect(page.locator('.kanban-col[data-col="rejected"] .col-count')).toHaveText(String(rejectedCountBeforeRejectFail + 1));
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .col-count')).toHaveText(String(needsCountBeforeRejectFail - 1));
     expect(failRespFinished).toBe(false);
 
     await failRespPromise;
+    // On GitLab 500 failure, card 205 rolls back to exact original column (Needs my review) with restored counts!
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="205"]')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('.kanban-col[data-col="rejected"] .k-card[data-mr-id="205"]')).toHaveCount(0);
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .col-count')).toHaveText(String(needsCountBeforeRejectFail));
+    await expect(page.locator('.kanban-col[data-col="rejected"] .col-count')).toHaveText(String(rejectedCountBeforeRejectFail));
+
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 5000 });
     await expect(page.locator('.cr-header .cr-iid')).toHaveText('!205');
     await expect(page.locator('#toggl-modal')).toBeVisible({ timeout: 5000 });
@@ -4906,7 +4934,7 @@ test('Approve and Request changes optimistically close CR Viewer immediately on 
     await expect(page.locator('#toggl-minutes-input')).toHaveValue('22');
     await expect(page.locator('#btn-toggl-submit')).toHaveText('Request Changes & Log');
 
-    // --- 3. Partial Failure Guard (GitLab 200 OK, Toggl 403 fail): retry ONLY calls Toggl without double-calling GitLab ---
+    // --- 3. Partial Failure Guard (GitLab 200 OK, Toggl 403 fail): card STAYS in Rejected (no rollback!) & retry only calls Toggl ---
     await request.post('/__test/state', {
         data: {
             reviewActionBehavior: null,
@@ -4915,12 +4943,15 @@ test('Approve and Request changes optimistically close CR Viewer immediately on 
     });
 
     await page.locator('#btn-toggl-submit').click();
-    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 200 });
-    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 200 });
+    await expect(page.locator('#toggl-modal')).toBeHidden({ timeout: 250 });
+    await expect(page.locator('#cr-viewer-overlay')).toBeHidden({ timeout: 250 });
 
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible({ timeout: 5000 });
     await expect(page.locator('#toggl-modal')).toBeVisible({ timeout: 5000 });
     await expect(page.locator('#toggl-modal-error')).toContainText('Requested changes on GitLab, but Toggl failed: Toggl workspace permission denied');
+    // GitLab succeeded so card 205 MUST remain in Rejected (no rollback on Toggl-only error!)
+    await expect(page.locator('.kanban-col[data-col="rejected"] .k-card[data-mr-id="205"]')).toHaveCount(1);
+    await expect(page.locator('.kanban-col[data-col="needs_review"] .k-card[data-mr-id="205"]')).toHaveCount(0);
     await expect(page.locator('#btn-toggl-submit')).toHaveText('Retry Toggl log');
     await expect(page.locator('#btn-toggl-skip')).toHaveText('Skip Toggl');
     await expect(page.locator('#toggl-desc-input')).toHaveValue('Custom rollback review note');
@@ -5089,7 +5120,7 @@ test('CR Viewer syncs ?mr=<id> to URL, auto-reopens on full page reload with che
     expect(errors).toEqual([]);
 });
 
-test('CR Viewer Request changes button shows live unresolved discussion count suffix across add, resolve, unresolve, and delete', async ({ page, request }) => {
+test('CR Viewer top-bar Discussions icon+count button sits left of plain Request changes button, updates live, and opens threaded Discussions modal', async ({ page, request }) => {
     const errors = [];
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     page.on('pageerror', (e) => errors.push(String(e)));
@@ -5106,55 +5137,88 @@ test('CR Viewer Request changes button shows live unresolved discussion count su
     await expect(page.locator('#test-pat-out')).toContainText('Verified as John Roe');
     await page.locator('#btn-settings-done').click();
 
-    // Open MR 205 (starts with 0 discussions -> plain "Request changes")
+    // Open MR 205 (starts with 0 discussions -> plain "Request changes" & Discussions button shows 0 directly to its left)
     await page.locator('.mr-row[data-mr-id="205"] .col-title a').click();
     await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
     await expect(page.locator('#cr-cache-status')).toHaveText('100% cached', { timeout: 10000 });
 
+    const discBtn = page.locator('#btn-cr-discussions');
+    const discCount = discBtn.locator('.cr-discussions-count');
     const reqBtn = page.locator('#btn-cr-request-changes');
-    await expect(reqBtn).toHaveText('Request changes');
-    await expect(reqBtn).toHaveAttribute('title', 'Request changes');
+    const approveBtn = page.locator('#btn-cr-approve');
 
-    // 1. Post first inline discussion -> "Request changes (1)"
+    await expect(reqBtn).toHaveText('Request changes');
+    await expect(discCount).toHaveText('0');
+    await expect(discBtn).not.toHaveClass(/has-unresolved/);
+
+    // Verify Discussions button sits strictly to the LEFT of Request changes & Approve
+    const headerOrder = await page.evaluate(() => {
+        const d = document.getElementById('btn-cr-discussions').getBoundingClientRect();
+        const r = document.getElementById('btn-cr-request-changes').getBoundingClientRect();
+        const a = document.getElementById('btn-cr-approve').getBoundingClientRect();
+        return { discLeftOfReq: d.right <= r.left + 2, reqLeftOfApprove: r.right <= a.left + 2 };
+    });
+    expect(headerOrder).toEqual({ discLeftOfReq: true, reqLeftOfApprove: true });
+    await expect(approveBtn).toBeVisible();
+
+    // 1. Post first inline discussion -> Discussions button shows 1 + highlighted, Request changes stays plain!
     const firstFile = page.locator('.cr-file-card').first();
     const commentTriggers = firstFile.locator('.diff-line.diff-add .diff-comment-trigger');
     await commentTriggers.nth(0).click();
-    await page.locator('.inline-composer textarea').fill('First unresolved review comment');
+    await page.locator('.inline-composer textarea').fill('First `unresolved` review comment');
     await page.locator('.inline-composer textarea').press('Control+Enter');
-    await expect(reqBtn).toHaveText('Request changes (1)');
-    await expect(reqBtn).toHaveAttribute('title', 'Request changes · 1 unresolved discussion');
+    await expect(discCount).toHaveText('1');
+    await expect(discBtn).toHaveClass(/has-unresolved/);
+    await expect(reqBtn).toHaveText('Request changes');
 
-    // 2. Post second inline discussion -> "Request changes (2)"
+    // 2. Post second inline discussion -> Discussions button shows 2, Request changes stays plain!
     await commentTriggers.nth(1).click();
     await page.locator('.inline-composer textarea').fill('Second unresolved review comment');
     await page.locator('.inline-composer textarea').press('Control+Enter');
-    await expect(reqBtn).toHaveText('Request changes (2)');
-    await expect(reqBtn).toHaveAttribute('title', 'Request changes · 2 unresolved discussions');
-
-    // 3. Resolve first thread inline -> "Request changes (1)"; unresolve -> "Request changes (2)"
-    const firstThread = firstFile.locator('.inline-disc').first();
-    await firstThread.locator('.disc-resolve-btn').click();
-    await expect(reqBtn).toHaveText('Request changes (1)');
-
-    await firstThread.locator('.disc-resolve-btn').click();
-    await expect(reqBtn).toHaveText('Request changes (2)');
-
-    // 4. Open Request changes modal -> Resolve all -> button updates live to "Request changes"
-    await reqBtn.click();
-    await expect(page.locator('#toggl-modal')).toBeVisible();
-    await page.locator('#btn-review-resolve-all').click();
+    await expect(discCount).toHaveText('2');
+    await expect(discBtn).toHaveAttribute('title', /2 unresolved discussions \(2 total\)/);
     await expect(reqBtn).toHaveText('Request changes');
 
-    // 5. Unresolve 1 thread inside modal -> "Request changes (1)", then delete it -> "Request changes"
-    const firstModalThread = page.locator('#toggl-my-discussions .review-my-disc-item').first();
+    // 3. Resolve & unresolve inline -> badge updates 2 -> 1 -> 2
+    const firstThread = firstFile.locator('.inline-disc').first();
+    await firstThread.locator('.disc-resolve-btn').click();
+    await expect(discCount).toHaveText('1');
+
+    await firstThread.locator('.disc-resolve-btn').click();
+    await expect(discCount).toHaveText('2');
+
+    // 4. Click top-bar Discussions button -> opens dedicated Discussions modal with Markdown, avatars, file:line jump, Resolve all & Delete!
+    await discBtn.click();
+    const discModal = page.locator('#cr-discussions-modal');
+    await expect(discModal).toBeVisible();
+    await expect(discModal.locator('.review-my-disc-head')).toContainText('Discussions (2 unresolved / 2 total)');
+    await expect(discModal.locator('.review-my-disc-item')).toHaveCount(2);
+    await expect(discModal.locator('.review-my-disc-body code').first()).toHaveText('unresolved');
+    await expect(discModal.locator('.review-my-disc-loc-btn').first()).toBeVisible();
+
+    // Resolve all inside Discussions modal -> live-syncs top-bar badge to 0 AND collapses threads!
+    await page.locator('#btn-disc-modal-resolve-all').click();
+    await expect(discCount).toHaveText('0');
+    await expect(discBtn).not.toHaveClass(/has-unresolved/);
+    await expect(discModal.locator('.review-my-disc-head')).toContainText('Discussions (0 unresolved / 2 total)');
+    await expect(discModal.locator('.review-my-disc-item.is-collapsed')).toHaveCount(2);
+
+    // Unresolve 1 thread inside Discussions modal -> badge updates to 1, then delete it -> badge returns to 0!
+    const firstModalThread = discModal.locator('.review-my-disc-item').first();
     await firstModalThread.locator('.review-disc-resolve-btn').click();
-    await expect(reqBtn).toHaveText('Request changes (1)');
+    await expect(discCount).toHaveText('1');
+    await expect(firstModalThread).not.toHaveClass(/is-collapsed/);
 
     await firstModalThread.locator('.review-disc-delete-btn').click();
     await firstModalThread.locator('.review-disc-delete-confirm-btn').click();
-    await expect(reqBtn).toHaveText('Request changes');
+    await expect(discCount).toHaveText('0');
+    await expect(discModal.locator('.review-my-disc-item')).toHaveCount(1);
 
-    await page.locator('#btn-toggl-close').click();
+    // Clicking outside on backdrop closes Discussions modal cleanly (while keeping CR Viewer open!)
+    await discModal.click({ position: { x: 8, y: 8 } });
+    await expect(discModal).toBeHidden();
+    await expect(page.locator('#cr-viewer-overlay')).toBeVisible();
+
     await page.locator('#btn-cr-back').click();
     await request.post('/__test/state', { data: { resetPhase3: true, resetPhase4: true } });
     expect(errors).toEqual([]);

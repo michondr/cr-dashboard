@@ -20,6 +20,8 @@ import {
     loadHideDraftsPref,
     saveHideDraftsPref,
     prepareKanbanColumns,
+    snapshotKanbanPlacement,
+    applyOptimisticKanbanMoves,
     formatCiPill,
 } from '../../public/kanban.js';
 import {
@@ -341,4 +343,77 @@ test('Sidebar width clamping and state persistence work reliably', () => {
         tab: SIDEBAR_TAB_GRAPHS,
         showNeutral: false,
     });
+});
+
+test('snapshotKanbanPlacement and applyOptimisticKanbanMoves move cards immediately, survive SSE refresh, isolate by userId, and roll back cleanly', () => {
+    const serverPayload = {
+        user_id: 2,
+        rejected: [{ id: 10, state: 'opened', title: 'Rejected MR' }],
+        needs_review: [
+            { id: 20, state: 'opened', title: 'Returned MR', returned_after_changes: true, new_commits_since_review: 3 },
+            { id: 21, state: 'opened', title: 'Fresh MR', returned_after_changes: false },
+        ],
+        approved_standup: [{ id: 30, state: 'opened', title: 'Already approved' }],
+        merged: [{ id: 40, state: 'merged', title: 'Merged MR' }],
+    };
+
+    assert.deepEqual(snapshotKanbanPlacement(serverPayload, 20), {
+        originalCol: 'needs_review',
+        originalIndex: 0,
+        mr: serverPayload.needs_review[0],
+    });
+    assert.deepEqual(snapshotKanbanPlacement(serverPayload, 40), {
+        originalCol: 'merged',
+        originalIndex: 0,
+        mr: serverPayload.merged[0],
+    });
+    assert.deepEqual(snapshotKanbanPlacement(serverPayload, 999), {
+        originalCol: null,
+        originalIndex: -1,
+        mr: null,
+    });
+
+    // 1. Optimistic Approve moves MR 20 -> approved_standup without mutating serverPayload
+    const moves = new Map();
+    moves.set(20, {
+        mr: serverPayload.needs_review[0],
+        action: 'approve',
+        targetCol: 'approved',
+        userId: '2',
+        originalCol: 'needs_review',
+        originalIndex: 0,
+    });
+    const afterApprove = applyOptimisticKanbanMoves(serverPayload, moves, '2');
+    assert.deepEqual(afterApprove.needs_review.map((m) => m.id), [21]);
+    assert.deepEqual(afterApprove.approved_standup.map((m) => m.id), [20, 30]);
+    assert.equal(afterApprove.approved_standup[0].approved_by_me, true);
+    assert.equal(afterApprove.approved_standup[0].returned_after_changes, false);
+    // Original server payload remains completely untouched for instant exact rollback!
+    assert.deepEqual(serverPayload.needs_review.map((m) => m.id), [20, 21]);
+
+    // 2. Optimistic Request changes moves MR 21 -> rejected and clears returned flag
+    moves.set(21, {
+        mr: serverPayload.needs_review[1],
+        action: 'request_changes',
+        targetCol: 'rejected',
+        userId: '2',
+        originalCol: 'needs_review',
+        originalIndex: 1,
+    });
+    const afterBoth = applyOptimisticKanbanMoves(serverPayload, moves, '2');
+    assert.deepEqual(afterBoth.needs_review.map((m) => m.id), []);
+    assert.deepEqual(afterBoth.rejected.map((m) => m.id), [21, 10]);
+    assert.equal(afterBoth.rejected[0].reviewer_requested_changes, true);
+
+    // 3. Different userId does NOT see user 2's in-flight optimistic moves
+    const forOtherUser = applyOptimisticKanbanMoves(serverPayload, moves, '9');
+    assert.deepEqual(forOtherUser.needs_review.map((m) => m.id), [20, 21]);
+
+    // 4. Clearing the map entry rolls back to exact original server placement
+    moves.delete(20);
+    moves.delete(21);
+    const rolledBack = applyOptimisticKanbanMoves(serverPayload, moves, '2');
+    assert.deepEqual(rolledBack.needs_review.map((m) => m.id), [20, 21]);
+    assert.deepEqual(rolledBack.approved_standup.map((m) => m.id), [30]);
+    assert.deepEqual(rolledBack.rejected.map((m) => m.id), [10]);
 });

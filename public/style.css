@@ -1120,6 +1120,31 @@ body:has(.system-banner-slot:not([hidden])) .workspace {
 .k-card.is-merged {
     opacity: 0.82;
 }
+.k-card.is-optimistic-pending {
+    opacity: 0.92;
+    border-color: transparent;
+    background:
+        linear-gradient(
+            color-mix(in srgb, var(--accent) 8%, var(--panel)),
+            color-mix(in srgb, var(--accent) 8%, var(--panel))
+        ) padding-box,
+        conic-gradient(
+            from var(--ci-border-angle),
+            color-mix(in srgb, var(--accent) 22%, transparent) 0deg,
+            color-mix(in srgb, var(--accent) 22%, transparent) 215deg,
+            var(--accent) 295deg,
+            color-mix(in srgb, var(--accent) 55%, #ffffff) 345deg,
+            color-mix(in srgb, var(--accent) 22%, transparent) 360deg
+        ) border-box;
+    animation: ciBorderSpin 1.4s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    .k-card.is-optimistic-pending {
+        animation: none;
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+    }
+}
 
 .k-card-main {
     flex: 1;
@@ -4190,6 +4215,63 @@ kbd {
     display: flex;
     flex-direction: column;
     gap: 12px;
+}
+#cr-discussions-modal .modal-dialog {
+    width: min(1080px, 95vw);
+    max-width: 1080px;
+    height: auto;
+    max-height: 92vh;
+    display: flex;
+    flex-direction: column;
+}
+#cr-discussions-modal .modal-body {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.cr-discussions-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    color: var(--text-dim);
+    border-color: var(--border);
+    background: var(--panel);
+}
+.cr-discussions-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+}
+.cr-discussions-btn.has-unresolved {
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
+    background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+}
+.cr-discussions-btn.has-unresolved:hover {
+    border-color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 22%, var(--panel));
+}
+.cr-discussions-count {
+    font-weight: 700;
+    line-height: 1;
+}
+.review-my-disc-loc-btn {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: var(--accent);
+    text-align: left;
+}
+.review-my-disc-loc-btn:hover {
+    text-decoration: underline;
+}
+.review-disc-copy-link-btn {
+    font-size: 11px;
+    padding: 1px 6px;
 }
 .review-my-discussions {
     padding: 12px 14px;
